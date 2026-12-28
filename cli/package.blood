@@ -3,5 +3,8 @@ Package {
     version: "2.0.0"
     entry: "bgit.cli.main"
     caps: [.Clock, .Env, .Fs, .Process, .Stdio]
-    deps: [Dep { name: "bgit", caps: [.Fs] }]
+    deps: [
+        Dep { name: "bgit", caps: [.Fs] }
+        Dep { name: "bsafe", source: .Git { url: "https://github.com/vilmerfrost/bsafe.git", rev: "bd21c96f58007b7b8d8dda26775241bd849f531b" }, caps: [.Fs] }
+    ]
 }
