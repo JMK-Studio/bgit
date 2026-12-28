@@ -213,7 +213,9 @@ Its functions are `status`, `log`, `refs`, `show`, `show_file`, `diff`, `diff_st
 ## The fourteen checks
 
 `bgit torture-check --all` makes its fixtures with stock `git` in the folder for temporary files, and asks stock `git` for the
-right answers. No check fails for being slow; a child that hangs for two minutes is stopped.
+right answers. Use Git 2.98.0 for these comparisons on Linux and macOS. Git 2.43.0 prints UTC dates differently,
+accepts a numeric prefix in malformed marker sizes and can detect renames even with `-X no-renames`.
+No check fails for being slow. A child that hangs for two minutes is stopped.
 
 | | Check |
 |---|---|
@@ -226,7 +228,7 @@ right answers. No check fails for being slow; a child that hangs for two minutes
 | 7 | Objects under a wrong id |
 | 8 | 50,000 packed refs, read once |
 | 9 | Criss-cross merges: both merge bases, Git's trees, the conflict kinds, nothing written |
-| 10 | Names in another case and untracked folders |
+| 10 | Names in another case and untracked folders, including distinct `Lib`, `LIB` and `lib` on case-sensitive disks |
 | 11 | 18 odd states and random histories: the same answers as Git, byte for byte |
 | 12 | Unrelated histories: refused as Git refuses them, merged like Git with `--allow-unrelated-histories` |
 | 13 | `conflict-marker-size`: 17 rules, valid and odd, give Git's trees |

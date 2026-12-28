@@ -452,7 +452,7 @@ fn cases(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Pr
     let folds = bgit.cli.lab.sh(l, r#"touch probe; if [ -e PROBE ]; then echo yes; else echo no; fi"#, [])?.trim() == "yes"
     let _ = bgit.cli.lab.sh(l, r#"git init -q -b main c; cd c; mkdir -p Src/Deep docs Lib; echo 1 > Src/Main.txt; echo 2 > Src/Deep/x; echo 3 > docs/a; echo 4 > README; echo 5 > Lib/z; echo '*.LOG' > .gitignore; echo 'Build/' >> .gitignore; git add .; git commit -qm c
 mv Src src2; mv src2 src; mv README tmp; mv tmp readme; mkdir -p src/deep/New SRC/other new/Folder/x empty/in build Tools/.hidden; echo u > src/deep/New/f; echo u > SRC/other/g; echo u > new/Folder/x/y; echo l > a.log; echo l > src/B.Log; echo b > build/o; echo t > Tools/.hidden/t; echo more >> docs/a
-mkdir -p LIB/sub; echo u > LIB/sub/f; echo u > lib/Z2; echo 'é' > 'né.txt'; mkdir 'Ünder'; echo u > 'Ünder/ä'; echo s > 'with space'"#, [])?
+mkdir -p LIB/sub lib; echo u > LIB/sub/f; echo u > lib/Z2; echo 'é' > 'né.txt'; mkdir 'Ünder'; echo u > 'Ünder/ä'; echo s > 'with space'"#, [])?
     let n: u64 = 0
     for icase in ["true", "false"] {
         let _ = bgit.cli.lab.sh(l, r#"git -C c config core.ignorecase $1"#, [icase.clone()])?
