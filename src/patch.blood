@@ -1,0 +1,163 @@
+namespace bgit.patch
+
+// The text of `git diff --full-index --no-renames` for one file.
+
+const CONTEXT: u64 = 3
+
+/// One side of a file: its mode (0: no such file), the id of its content, and the content.
+pub struct Side { pub mode: u32, pub oid: bgit.util.Oid, pub data: std.bytes.Bytes }
+
+fn octal(mode: u32) -> str {
+    if mode == bgit.tree.EXEC { "100755" } else if mode == bgit.tree.LINK { "120000" } else if mode == bgit.tree.GITLINK { "160000" } else { "100644" }
+}
+
+fn quoted(mut out: std.bytes.Bytes, lead: str, path: str) {
+    bgit.util.push_quoted(mut out, "$lead$path")
+}
+
+/// def_ff: a line that starts like a name can head a hunk.
+fn heads(line: [u8]) -> bool { line.len() > 0 && (line[0] == '_' || line[0] == '$' || (bgit.util.low(line[0]) >= 'a' && bgit.util.low(line[0]) <= 'z')) }
+
+fn span(mut out: std.bytes.Bytes, sign: u8, from: u64, n: u64) {
+    out.push_byte(sign)
+    out.push_u64(if n == 0 { from } else { from + 1 })
+    if n != 1 { out.push_byte(','); out.push_u64(n) }
+}
+
+fn lines(mut out: std.bytes.Bytes, sign: u8, b: [u8], at: Vec<u64>, from: u64, to: u64) {
+    for i in from..to {
+        out.push_byte(sign)
+        out.push_bytes(b[at[i]..at[i + 1]])
+        if b[at[i + 1] - 1] != '\n' { out.push_str("\n\\ No newline at end of file\n") }
+    }
+}
+
+fn hunks(mut out: std.bytes.Bytes, a: [u8], b: [u8], algorithm: bgit.xdiff.Algorithm) {
+    let at1 = bgit.xdiff.starts(a)
+    let at2 = bgit.xdiff.starts(b)
+    let n1 = at1.len() - 1
+    let all = bgit.xdiff.between(a, b, at1, at2, algorithm)
+    let i: u64 = 0
+    // The nearest line above that can head a hunk; it carries over when a hunk finds none of its own.
+    let looked: u64 = 0
+    let title: u64 = std.u64.MAX
+    while i < all.len() {
+        let last = i
+        while last + 1 < all.len() && all[last + 1].i1 - (all[last].i1 + all[last].n1) <= 2 * CONTEXT { last += 1 }
+        let lead = std.num.min(all[i].i1, CONTEXT)
+        let s1 = all[i].i1 - lead
+        let s2 = all[i].i2 - lead
+        let end1 = all[last].i1 + all[last].n1
+        let tail = std.num.min(n1 - end1, CONTEXT)
+        let e1 = end1 + tail
+        let e2 = all[last].i2 + all[last].n2 + tail
+        let k = s1
+        while k > looked { k -= 1; if heads(a[at1[k]..at1[k + 1]]) { title = k; break } }
+        looked = s1
+        out.push_str("@@ ")
+        span(mut out, '-', s1, e1 - s1)
+        out.push_byte(' ')
+        span(mut out, '+', s2, e2 - s2)
+        out.push_str(" @@")
+        if title != std.u64.MAX {
+            let line = a[at1[title]..at1[title + 1]]
+            if line.len() > 80 { line = line[..80] }
+            let to = line.len()
+            while to > 0 && bgit.util.is_space(line[to - 1]) { to -= 1 }
+            // Git ends the line at the first byte that is not UTF-8, such as a letter that the limit cut in two.
+            let whole: u64 = 0
+            while whole < to { whole += std.bytes.utf8_step(line[..to], whole) catch { std.Malformed { .. } => break } }
+            if to > 0 { out.push_byte(' '); out.push_bytes(line[..whole]) }
+        }
+        out.push_byte('\n')
+        let from = s1
+        for c in all.view_of()[i..last + 1] {
+            lines(mut out, ' ', a, at1, from, c.i1)
+            lines(mut out, '-', a, at1, c.i1, c.i1 + c.n1)
+            lines(mut out, '+', b, at2, c.i2, c.i2 + c.n2)
+            from = c.i1 + c.n1
+        }
+        lines(mut out, ' ', a, at1, from, e1)
+        i = last + 1
+    }
+}
+
+/// The lines before the hunks. `body`: there are lines that differ, or it is binary.
+fn header(mut out: std.bytes.Bytes, path: str, old: Side, new: Side) {
+    out.push_str("diff --git ")
+    quoted(mut out, "a/", path)
+    out.push_byte(' ')
+    quoted(mut out, "b/", path)
+    out.push_byte('\n')
+    if old.mode == 0 { out.push_str("new file mode ${octal(new.mode)}\n") }
+    else if new.mode == 0 { out.push_str("deleted file mode ${octal(old.mode)}\n") }
+    else if old.mode != new.mode { out.push_str("old mode ${octal(old.mode)}\nnew mode ${octal(new.mode)}\n") }
+    if old.oid == new.oid { return }
+    out.push_str("index ")
+    old.oid.push_hex(mut out)
+    out.push_str("..")
+    new.oid.push_hex(mut out)
+    if old.mode == new.mode { out.push_str(" ${octal(old.mode)}") }
+    out.push_byte('\n')
+}
+
+fn name_line(mut out: std.bytes.Bytes, sign: str, lead: str, path: str, there: bool) {
+    out.push_str("$sign ")
+    if there { quoted(mut out, lead, path); if path.contains(" ") { out.push_byte('\t') } } else { out.push_str("/dev/null") }
+    out.push_byte('\n')
+}
+
+/// Append the patch of one file. `binary`: what the attributes say; none lets the content decide.
+pub fn file(mut out: std.bytes.Bytes, path: str, old: Side, new: Side, binary: Option<bool>, algorithm: bgit.xdiff.Algorithm) {
+    if old.mode != 0 && new.mode != 0 && old.mode & 61440 != new.mode & 61440 {
+        // Another type of file: Git shows the old one deleted and the new one added.
+        let none = Side { mode: 0, oid: bgit.util.zero(), data: std.bytes.Bytes.new() }
+        file(mut out, path, old, none, binary, algorithm)
+        file(mut out, path, none, new, binary, algorithm)
+        return
+    }
+    header(mut out, path, old, new)
+    if old.oid == new.oid || (old.data.len() == 0 && new.data.len() == 0) { return }
+    let regular = (old.mode | new.mode) & 61440 == 32768
+    let dark = bgit.util.is_binary(old.data) || bgit.util.is_binary(new.data)
+    if regular && binary is .Some(yes) { dark = yes }
+    if dark {
+        out.push_str("Binary files ")
+        if old.mode == 0 { out.push_str("/dev/null") } else { quoted(mut out, "a/", path) }
+        out.push_str(" and ")
+        if new.mode == 0 { out.push_str("/dev/null") } else { quoted(mut out, "b/", path) }
+        out.push_str(" differ\n")
+        return
+    }
+    name_line(mut out, "---", "a/", path, old.mode != 0)
+    name_line(mut out, "+++", "b/", path, new.mode != 0)
+    hunks(mut out, old.data, new.data, algorithm)
+}
+
+priv fn side(text: str, mode: u32) -> Side {
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    Side { mode, oid: if mode == 0 { bgit.util.zero() } else { bgit.util.object_id("blob", text) }, data: b }
+}
+
+test "a patch" {
+    let out = std.bytes.Bytes.new()
+    file(mut out, "a b", side("fn x\n1\n2\n3\n4\n5\n6\n", bgit.tree.FILE), side("fn x\n1\n2\n3\n4\n5\nsix", bgit.tree.FILE), .None, .Myers)
+    let text = bgit.util.text(out)
+    assert text.starts_with("diff --git a/a b b/a b\nindex ") && text.ends_with(" 100644\n--- a/a b\t\n+++ b/a b\t\n@@ -4,4 +4,4 @@ fn x\n 3\n 4\n 5\n-6\n+six\n\\ No newline at end of file\n")
+    out.clear()
+    file(mut out, "n", side("", 0), side("x\n", bgit.tree.EXEC), .None, .Myers)
+    assert bgit.util.text(out).ends_with("--- /dev/null\n+++ b/n\n@@ -0,0 +1 @@\n+x\n") && bgit.util.text(out).contains("new file mode 100755\n")
+    out.clear()
+    file(mut out, "n", side("a\u{0}", bgit.tree.FILE), side("x\n", bgit.tree.LINK), .None, .Myers)
+    assert bgit.util.text(out).contains("deleted file mode 100644\n") && bgit.util.text(out).contains("Binary files a/n and /dev/null differ\n") && bgit.util.text(out).contains("new file mode 120000\n")
+}
+
+test "a title ends before a byte that is not UTF-8" {
+    let lead = "x".repeat(78)
+    for (letter, end) in [("é", "é"), ("→", "")] {
+        let out = std.bytes.Bytes.new()
+        file(mut out, "n", side("$lead$letter more\n1\n2\n3\n4\n", bgit.tree.FILE), side("$lead$letter more\n1\n2\n3\n5\n", bgit.tree.FILE), .None, .Myers)
+        assert bgit.util.text(out).contains(" @@ $lead$end\n")
+    }
+}

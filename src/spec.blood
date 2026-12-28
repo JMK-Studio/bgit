@@ -1,0 +1,43 @@
+namespace bgit.spec
+
+// Which paths a caller asks for: literal files and folders below the top, none for the whole checkout.
+
+pub struct Spec { pub paths: Vec<str> }
+
+/// The paths of a caller, without `./` and a slash at the end. One that leaves the checkout is an error.
+pub fn from_paths(given: Vec<str>) -> Spec fails { bgit.GitError } {
+    let out: Vec<str> = []
+    for p in given {
+        let n = bgit.util.norm(p)
+        if p.len() == 0 || p.starts_with("/") || n == ".." || n.starts_with("../") || p.contains("\0") { fail bgit.bad_args("a path has to be relative to the top of the repository and stay in it") }
+        if n == "." { return Spec { paths: [] } }
+        out.push(n)
+    }
+    Spec { paths: out }
+}
+
+fn below(path: str, folder: str) -> bool { path.len() > folder.len() && path.starts_with(folder) && std.text.byte(path, folder.len()) == '/' }
+
+/// Whether the caller asked for `path` (a folder ends with a slash).
+pub fn Spec.covers(s: Spec, path: str) -> bool {
+    if s.paths.len() == 0 { return true }
+    for p in s.paths { if path == p || below(path, p) { return true } }
+    false
+}
+
+/// Whether a caller's path lies below the folder `dir`, which has no slash at its end.
+pub fn Spec.leads(s: Spec, dir: str) -> bool {
+    for p in s.paths { if below(p, dir) { return true } }
+    false
+}
+
+/// Whether anything at or below `dir` can be named.
+pub fn Spec.enters(s: Spec, dir: str) -> bool { dir.len() == 0 || s.covers(dir) || s.leads(dir) }
+
+test "pathspecs" {
+    let s = from_paths(["./a//b/", "c"])?
+    assert s.covers("a/b") && s.covers("a/b/x") && !s.covers("a/bc") && s.leads("a") && !s.leads("a/b") && !s.leads("ab")
+    assert s.enters("") && s.enters("a") && s.enters("c/d") && !s.enters("d") && s.covers("c/")
+    assert from_paths([])?.covers("a") && from_paths(["x", "."])?.covers("a")
+    for bad in ["", "/a", "..", "a/../../b"] { assert try { let _ = from_paths([bad.clone()])?; false } catch { bgit.GitError { code, .. } => code == .BadArgs } }
+}

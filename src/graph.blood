@@ -1,0 +1,567 @@
+namespace bgit.graph
+
+// Commits: their fields, the names of revisions, merge bases, how two tips differ, and the walk of `git log`. Parents, tree
+// and date come from the commit-graph file when it has the commit, else from the commit itself.
+
+pub struct Commit { pub tree: bgit.util.Oid, pub parents: Vec<bgit.util.Oid>, pub date: u64 }
+
+pub struct Node {
+    pub oid: bgit.util.Oid
+    pub tree: bgit.util.Oid
+    pub date: u64
+    pub parents: Vec<u32>
+    parsed: bool
+    flags: u32
+    /// How many times the node stands in the queue.
+    queued: u32
+    /// Of a simplified history: the one parent that counts, else NONE.
+    only: u32
+    /// Where the commit-graph has it, once that is known.
+    place: u32
+}
+
+const NONE: u32 = 4294967295
+/// A graph over this many commits starts again with the next request.
+const NODES_MAX: u64 = 2000000
+
+pub linear struct Graph {
+    pub nodes: Vec<Node>
+    ids: Map<bgit.util.Oid, u32>
+    /// Commits whose parents a shallow clone does not have.
+    shallow: Set<bgit.util.Oid>
+    files: bgit.cgraph.CommitGraph
+    /// Commits that were read without the commit-graph.
+    pub unpacked: u64
+    buf: Vec<u8>
+}
+
+pub fn graph() -> Graph { Graph { nodes: [], ids: Map.new(), shallow: Set.new(), files: bgit.cgraph.commit_graph(), unpacked: 0, buf: [] } }
+
+pub fn close(move g: Graph) {
+    let Graph { nodes: _, ids: _, shallow: _, files, unpacked: _, buf: _ } = move g
+    bgit.cgraph.close(move files)
+}
+
+fn broken() -> bgit.GitError { bgit.corrupt("a commit is not in Git's usual form") }
+
+/// The seconds after the last `>` of a `committer`, `author` or `tagger` line.
+pub fn seconds(line: [u8]) -> Option<u64> {
+    let at = std.bytes.rfind_byte(line, '>') ?? line.len()
+    let i = at + 1
+    while i < line.len() && line[i] == ' ' { i += 1 }
+    if i >= line.len() { return .None }
+    let end = i
+    while end < line.len() && bgit.util.is_digit(line[end]) { end += 1 }
+    bgit.util.decimal(line[i..end])
+}
+
+pub fn decode(b: [u8]) -> Commit fails { bgit.GitError } {
+    if !bgit.util.at(b, 0, "tree ") || b.len() < 46 || b[45] != '\n' { fail broken() }
+    let .Some(tree) = bgit.util.oid_hex(b, 5) else { fail broken() }
+    let i: u64 = 46
+    let parents: Vec<bgit.util.Oid> = []
+    while bgit.util.at(b, i, "parent ") {
+        let .Some(p) = bgit.util.oid_hex(b, i + 7) else { fail broken() }
+        if i + 47 >= b.len() || b[i + 47] != '\n' { fail broken() }
+        parents.push(p)
+        i += 48
+    }
+    if !bgit.util.at(b, i, "author ") { fail broken() }
+    i = bgit.util.find(b, i, '\n') + 1
+    if i >= b.len() || !bgit.util.at(b, i, "committer ") { fail broken() }
+    let .Some(date) = seconds(b[i..bgit.util.find(b, i, '\n')]) else { fail broken() }
+    Commit { tree, parents, date }
+}
+
+/// Forget what a former request marked, and read which commits a shallow clone cuts. `swapped`: refs/replace is in use.
+pub fn Graph.open(mut g: Graph, common: str, swapped: bool) needs { std.sys.Fs } fails { bgit.GitError } {
+    if bgit.disk.look("$common/info/grafts") is .Some(_) { fail bgit.unsupported("the repository has grafts") }
+    let raw = bgit.disk.admin_file("$common/shallow", 1 << 24, .Any)?
+    let cut: Set<bgit.util.Oid> = Set.new()
+    if raw is .Some(b) {
+        let i: u64 = 0
+        while i < b.len() {
+            let .Some(o) = bgit.util.oid_hex(b, i) else { fail bgit.corrupt("the list of shallow commits is broken") }
+            cut.insert(o)
+            i += 41
+        }
+    }
+    let other = false
+    // The commit-graph knows neither cuts nor replacements.
+    if swapped || cut.len() > 0 { other = true; g.files.drop() } else { other = g.files.open(common)? }
+    // Parents and places are kept with each commit, so another set of files needs another graph.
+    if other || g.shallow.len() > 0 || g.nodes.len() > NODES_MAX { g.nodes.clear(); g.ids.clear() }
+    g.shallow = move cut
+    g.fresh()
+}
+
+pub fn Graph.fresh(mut g: Graph) { for n in mut g.nodes { n.flags = 0; n.only = NONE; n.queued = 0 } }
+
+fn node(mut g: Graph, o: bgit.util.Oid, place: u32) -> u32 {
+    if g.ids.lookup(o) is .Some(i) { return i }
+    let i = g.nodes.len().to_u32()
+    g.nodes.push(Node { oid: o, tree: bgit.util.zero(), date: 0, parents: [], parsed: false, flags: 0, queued: 0, only: NONE, place })
+    g.ids.insert(o, i)
+    i
+}
+
+/// Take a commit from the commit-graph; false when the files do not have it whole.
+fn filed(mut g: Graph, at: u64) -> bool {
+    if g.files.is_empty() { return false }
+    let place = if g.nodes[at].place != NONE { g.nodes[at].place } else { g.files.find(g.nodes[at].oid) }
+    if place == NONE { return false }
+    let .Some(e) = g.files.entry(place) else { return false }
+    let parents: Vec<u32> = []
+    for p in e.parents { let .Some(o) = g.files.oid(p) else { return false }; parents.push(node(mut g, o, p)) }
+    g.nodes[at].tree = e.tree
+    g.nodes[at].date = e.date
+    g.nodes[at].parents = move parents
+    g.nodes[at].parsed = true
+    true
+}
+
+fn parse(mut g: Graph, mut s: bgit.odb.Store, i: u32) needs { std.sys.Fs } fails { bgit.GitError } {
+    let at = i.to_u64()
+    if g.nodes[at].parsed || filed(mut g, at) { return }
+    let o = g.nodes[at].oid
+    let buf = std.mem.take(mut g.buf)
+    s.want(o, bgit.odb.COMMIT, mut buf)?
+    g.unpacked += 1
+    let c = decode(buf)?
+    g.buf = move buf
+    let parents: Vec<u32> = []
+    if !g.shallow.contains(o) { for p in c.parents { parents.push(node(mut g, p, NONE)) } }
+    g.nodes[at].tree = c.tree
+    g.nodes[at].date = c.date
+    g.nodes[at].parents = move parents
+    g.nodes[at].parsed = true
+}
+
+/// The node of a commit id, parsed.
+pub fn Graph.at(mut g: Graph, mut s: bgit.odb.Store, o: bgit.util.Oid) -> u32 needs { std.sys.Fs } fails { bgit.GitError } {
+    let i = node(mut g, o, NONE)
+    parse(mut g, mut s, i)?
+    i
+}
+
+pub fn Graph.tree(mut g: Graph, mut s: bgit.odb.Store, o: bgit.util.Oid) -> bgit.util.Oid needs { std.sys.Fs } fails { bgit.GitError } {
+    let i = g.at(mut s, o)?
+    g.nodes[i.to_u64()].tree
+}
+
+/// A commit that stands for the merge of two others and exists in this graph only: the virtual ancestor of a criss-cross.
+pub fn Graph.join(mut g: Graph, tree: bgit.util.Oid, left: bgit.util.Oid, right: bgit.util.Oid) -> bgit.util.Oid {
+    let o = bgit.util.object_id("virtual", "${tree.hex()} ${left.hex()} ${right.hex()}")
+    let a = node(mut g, left, NONE)
+    let b = node(mut g, right, NONE)
+    let i = node(mut g, o, NONE).to_u64()
+    g.nodes[i].tree = tree
+    g.nodes[i].parents = [a, b]
+    g.nodes[i].parsed = true
+    o
+}
+
+// ---- revisions --------------------------------------------------------------------------------------------------------
+
+test "tags" {
+    let o: str = "0123456789abcdef0123456789abcdef01234567"
+    assert tag_target("object $o\ntype commit\ntag v1\n")?.hex() == o
+    for bad in ["object $o\ntype commat\ntag v1\n", "object $o\ntype commit\nname v1\n", "object $o", "object $o\ntype commit", "", "tree $o\ntype commit\ntag v1\n"] {
+        assert try { tag_target(bad)?; false } catch { bgit.GitError { .. } => true }
+    }
+}
+
+/// The object that an annotated tag names.
+pub fn tag_target(b: [u8]) -> bgit.util.Oid fails { bgit.GitError } {
+    let odd = bgit.corrupt("a tag is not in Git's usual form")
+    if !bgit.util.at(b, 0, "object ") || !bgit.util.at(b, 47, "\ntype ") { fail odd }
+    let .Some(o) = bgit.util.oid_hex(b, 7) else { fail odd }
+    let end = bgit.util.find(b, 53, '\n')
+    let known = false
+    for kind in ["commit", "tree", "blob", "tag"] { if end == 53 + kind.len() && bgit.util.at(b, 53, kind) { known = true } }
+    if !known || !bgit.util.at(b, end + 1, "tag ") { fail odd }
+    o
+}
+
+/// What an annotated tag leads to in the end, whatever its kind; none for an object that is no tag.
+pub fn under_tag(mut s: bgit.odb.Store, o: bgit.util.Oid) -> Option<bgit.util.Oid> needs { std.sys.Fs } fails { bgit.GitError } {
+    let cur = o
+    let b: Vec<u8> = []
+    for _ in 0u64..16 {
+        if s.read(cur, mut b)? != bgit.odb.TAG { return if cur == o { .None } else { .Some(cur) } }
+        cur = tag_target(b)?
+    }
+    fail bgit.unsupported("a tag has too many steps")
+}
+
+/// The commit that an object leads to through tags; none for a tree, a blob or a missing object.
+fn peel(mut s: bgit.odb.Store, o: bgit.util.Oid) -> Option<bgit.util.Oid> needs { std.sys.Fs } fails { bgit.GitError } {
+    let cur = o
+    let b: Vec<u8> = []
+    for _ in 0u64..16 {
+        let kind = s.read(cur, mut b)?
+        if kind == bgit.odb.COMMIT { return .Some(cur) }
+        if kind != bgit.odb.TAG { return .None }
+        cur = tag_target(b)?
+    }
+    fail bgit.unsupported("a tag has too many steps")
+}
+
+fn all_hex(b: [u8]) -> bool { for c in b { if bgit.util.nibble(c) > 15 { return false } }; true }
+
+/// The commit that a caller's revision names, as `git rev-parse --verify <rev>^{commit}` finds it.
+pub fn Graph.name(mut g: Graph, mut s: bgit.odb.Store, mut r: bgit.refs.Refs, rev: str) -> Option<bgit.util.Oid> needs { std.sys.Fs } fails { bgit.GitError } {
+    let b: [u8] = rev
+    let i = b.len()
+    while i > 0 && bgit.util.is_digit(b[i - 1]) { i -= 1 }
+    if i > 1 && (b[i - 1] == '~' || b[i - 1] == '^') {
+        let n: u64 = 1
+        if i < b.len() {
+            let .Some(d) = bgit.util.decimal(b[i..]) else { fail bgit.unsupported("a revision has a long number") }
+            n = d
+        }
+        let head: str = rev[0..i - 1].clone()
+        let .Some(o) = g.name(mut s, mut r, head)? else { return .None }
+        let at = g.at(mut s, o)?
+        if b[i - 1] == '^' {
+            if n == 0 { return .Some(o) }
+            let ps = g.nodes[at.to_u64()].parents.clone()
+            if n > ps.len() { return .None }
+            return .Some(g.nodes[ps[n - 1].to_u64()].oid)
+        }
+        while n > 0 {
+            parse(mut g, mut s, at)?
+            if g.nodes[at.to_u64()].parents.len() == 0 { return .None }
+            at = g.nodes[at.to_u64()].parents[0]
+            n -= 1
+        }
+        parse(mut g, mut s, at)?
+        return .Some(g.nodes[at.to_u64()].oid)
+    }
+    if rev.contains("^") || rev.contains("~") || rev.contains(":") || rev.contains("@{") || rev.contains("..") { fail bgit.unsupported("a revision has a form that only git reads") }
+    if b.len() == 40 && all_hex(b) {
+        let o = bgit.util.oid_hex(b, 0) ?? bgit.util.zero()
+        return peel(mut s, o)?
+    }
+    if r.dwim(if rev == "@" { "HEAD" } else { rev })? is .Some(o) { return peel(mut s, o)? }
+    if b.len() >= 4 && b.len() < 40 && all_hex(b) {
+        let found = s.prefixed(rev)?
+        if found.len() == 0 { return .None }
+        if found.len() == 1 { return peel(mut s, found[0])? }
+        // Of several objects only commits, and tags of commits, count.
+        let hit: Option<bgit.util.Oid> = .None
+        let commits: u64 = 0
+        for o in found { if peel(mut s, o)? is .Some(c) { commits += 1; hit = .Some(c) } }
+        return if commits == 1 { hit } else { .None }
+    }
+    // `v1.2-3-gabcdef` names a commit through its short id.
+    let k = b.len()
+    while k > 0 && bgit.util.nibble(b[k - 1]) < 16 { k -= 1 }
+    if k > 1 && b.len() - k >= 4 && b[k - 1] == 'g' && b[k - 2] == '-' { fail bgit.unsupported("a revision is written as git describe does") }
+    .None
+}
+
+// ---- a queue by date ----------------------------------------------------------------------------------------------------
+
+/// The newest commit first; of two with one date, the one that came first (Git's prio_queue and commit lists agree). It
+/// counts the commits without the `dead` flag, so no step has to look through the whole queue for a live one.
+struct Queue { heap: Vec<Item>, count: u64, live: u64, dead: u32 }
+@derive(Copy)
+struct Item { date: u64, turn: u64, node: u32 }
+
+fn queue(dead: u32) -> Queue { Queue { heap: [], count: 0, live: 0, dead } }
+
+fn ahead(a: Item, b: Item) -> bool { a.date > b.date || (a.date == b.date && a.turn < b.turn) }
+
+fn Queue.add(mut q: Queue, date: u64, node: u32) {
+    q.heap.push(Item { date, turn: q.count, node })
+    q.count += 1
+    let i = q.heap.len() - 1
+    while i > 0 {
+        let up = (i - 1) / 2
+        if !ahead(q.heap[i], q.heap[up]) { break }
+        q.heap.swap(i, up)
+        i = up
+    }
+}
+
+/// The caller has checked that the queue holds something.
+fn Queue.take(mut q: Queue) -> u32 {
+    let top = q.heap[0].node
+    let last = q.heap.len() - 1
+    q.heap.swap(0, last)
+    q.heap.truncate(last)
+    let i: u64 = 0
+    loop {
+        let best = i
+        for c in 2 * i + 1..2 * i + 3 { if c < last && ahead(q.heap[c], q.heap[best]) { best = c } }
+        if best == i { break }
+        q.heap.swap(i, best)
+        i = best
+    }
+    top
+}
+
+fn push(mut g: Graph, mut q: Queue, i: u32) {
+    let n = i.to_u64()
+    if g.nodes[n].flags & q.dead == 0 { q.live += 1 }
+    g.nodes[n].queued += 1
+    q.add(g.nodes[n].date, i)
+}
+
+fn pop(mut g: Graph, mut q: Queue) -> u32 {
+    let i = q.take()
+    let n = i.to_u64()
+    if g.nodes[n].flags & q.dead == 0 { q.live -= 1 }
+    g.nodes[n].queued -= 1
+    i
+}
+
+/// Set flags, and keep the count of live commits right for one that dies in the queue.
+fn mark(mut g: Graph, mut q: Queue, i: u32, flags: u32) {
+    let n = i.to_u64()
+    if g.nodes[n].flags & q.dead == 0 && flags & q.dead != 0 { q.live -= g.nodes[n].queued.to_u64() }
+    g.nodes[n].flags |= flags
+}
+
+// ---- merge bases ------------------------------------------------------------------------------------------------------------
+
+const LEFT: u32 = 1
+const RIGHT: u32 = 2
+const STALE: u32 = 4
+const RESULT: u32 = 8
+const BOTH: u32 = 3
+
+/// paint_down_to_common: mark what each side reaches; the common commits that no other common commit reaches come back.
+/// With `exact`, go on until no commit of one side alone could still turn out to be common.
+fn paint(mut g: Graph, mut s: bgit.odb.Store, left: u32, right: u32, exact: bool) -> Vec<u32> needs { std.sys.Fs } fails { bgit.GitError } {
+    g.fresh()
+    let out: Vec<u32> = []
+    let q = queue(STALE)
+    g.nodes[left.to_u64()].flags |= LEFT
+    g.nodes[right.to_u64()].flags |= RIGHT
+    push(mut g, mut q, left)
+    push(mut g, mut q, right)
+    let oldest: u64 = std.u64.MAX
+    while q.heap.len() > 0 {
+        if q.live == 0 && (!exact || q.heap[0].date < oldest) { break }
+        let i = pop(mut g, mut q)
+        let flags = g.nodes[i.to_u64()].flags & 7
+        if flags == BOTH {
+            if g.nodes[i.to_u64()].flags & RESULT == 0 { g.nodes[i.to_u64()].flags |= RESULT; out.push(i) }
+            flags |= STALE
+        } else if flags & STALE == 0 && g.nodes[i.to_u64()].date < oldest { oldest = g.nodes[i.to_u64()].date }
+        for p in g.nodes[i.to_u64()].parents.clone() {
+            if g.nodes[p.to_u64()].flags & flags == flags { continue }
+            mark(mut g, mut q, p, flags)
+            parse(mut g, mut s, p)?
+            push(mut g, mut q, p)
+        }
+    }
+    out.retain { i => g.nodes[i.to_u64()].flags & STALE == 0 }
+    out
+}
+
+/// `git merge-base --all left right`: the best common ancestors, the newest first.
+pub fn Graph.merge_bases(mut g: Graph, mut s: bgit.odb.Store, left: bgit.util.Oid, right: bgit.util.Oid) -> Vec<bgit.util.Oid> needs { std.sys.Fs } fails { bgit.GitError } {
+    if left == right { return [left] }
+    let a = g.at(mut s, left)?
+    let b = g.at(mut s, right)?
+    let found = paint(mut g, mut s, a, b, false)?
+    if found.len() > 1 {
+        // Drop each base that another one reaches.
+        let gone: Vec<bool> = Vec.filled(found.len(), false)
+        for i in 0..found.len() {
+            for j in 0..found.len() {
+                if i == j || gone[i] || gone[j] { continue }
+                let shared = paint(mut g, mut s, found[i], found[j], false)?
+                if shared.len() == 1 && shared[0] == found[i] { gone[i] = true }
+            }
+        }
+        found = [found[i] for i in 0..found.len() if !gone[i]]
+        found.sort_by { x, y => std.Ord.cmp(g.nodes[y.to_u64()].date, g.nodes[x.to_u64()].date) }
+    }
+    [g.nodes[i.to_u64()].oid for i in found]
+}
+
+/// How many commits only `left` reaches, and how many only `right`.
+pub fn Graph.apart(mut g: Graph, mut s: bgit.odb.Store, left: bgit.util.Oid, right: bgit.util.Oid) -> (u64, u64) needs { std.sys.Fs } fails { bgit.GitError } {
+    if left == right { return (0, 0) }
+    let a = g.at(mut s, left)?
+    let b = g.at(mut s, right)?
+    let _ = paint(mut g, mut s, a, b, true)?
+    let l: u64 = 0
+    let r: u64 = 0
+    for n in g.nodes {
+        if n.flags & BOTH == LEFT { l += 1 }
+        if n.flags & BOTH == RIGHT { r += 1 }
+    }
+    (l, r)
+}
+
+// ---- log ----------------------------------------------------------------------------------------------------------------------
+
+const SEEN: u32 = 1
+const DULL: u32 = 2        // UNINTERESTING
+const BOTTOM: u32 = 4
+const SAME: u32 = 8        // TREESAME
+const ADDED: u32 = 16
+
+/// The entries of the caller's paths in one tree, to tell whether a commit changed one of them.
+struct Paths { list: Vec<str>, at: Map<bgit.util.Oid, Vec<bgit.tree.Ent>> }
+
+fn entries(mut s: bgit.odb.Store, mut p: Paths, tree: bgit.util.Oid) -> Vec<bgit.tree.Ent> needs { std.sys.Fs } fails { bgit.GitError } {
+    if p.at.lookup(tree) is .Some(known) { return known }
+    let out: Vec<bgit.tree.Ent> = []
+    for path in p.list { out.push(bgit.tree.lookup(mut s, tree, path)? ?? bgit.tree.Ent { mode: 0, oid: bgit.util.zero() }) }
+    if p.at.len() > 4096 { p.at.clear() }
+    p.at.insert(tree, out.clone())
+    out
+}
+
+/// Git looks inside two folders that differ and stops at a broken one.
+fn sound(mut s: bgit.odb.Store, e: bgit.tree.Ent) needs { std.sys.Fs } fails { bgit.GitError } {
+    if e.mode != bgit.tree.DIR { return }
+    let b: Vec<u8> = []
+    bgit.tree.read(mut s, e.oid, mut b)?
+}
+
+fn same_tree(mut s: bgit.odb.Store, mut p: Paths, a: bgit.util.Oid, b: bgit.util.Oid) -> bool needs { std.sys.Fs } fails { bgit.GitError } {
+    if a == b { return true }
+    let x = entries(mut s, mut p, a)?
+    let y = entries(mut s, mut p, b)?
+    for i in 0..x.len() { if x[i].mode != y[i].mode || x[i].oid != y[i].oid { sound(mut s, x[i])?; sound(mut s, y[i])?; return false } }
+    true
+}
+
+fn has(g: Graph, i: u32, flag: u32) -> bool { g.nodes[i.to_u64()].flags & flag != 0 }
+
+fn parents_of(g: Graph, i: u32) -> Vec<u32> {
+    let n = i.to_u64()
+    if g.nodes[n].only != NONE { [g.nodes[n].only] } else { g.nodes[n].parents.clone() }
+}
+
+fn relevant(g: Graph, i: u32) -> bool { g.nodes[i.to_u64()].flags & (DULL | BOTTOM) != DULL }
+
+/// try_to_simplify_commit, for a dense history without merges of parents.
+fn simplify(mut g: Graph, mut s: bgit.odb.Store, mut p: Paths, i: u32) needs { std.sys.Fs } fails { bgit.GitError } {
+    if p.list.len() == 0 { return }
+    let n = i.to_u64()
+    let tree = g.nodes[n].tree
+    let ps = parents_of(g, i)
+    if ps.len() == 0 {
+        let none = true
+        for e in entries(mut s, mut p, tree)? { if e.mode != 0 { none = false } }
+        if none { g.nodes[n].flags |= SAME }
+        return
+    }
+    let near = false
+    let near_change = false
+    let far_change = false
+    for q in ps {
+        parse(mut g, mut s, q)?
+        let counts = relevant(g, q)
+        if counts { near = true }
+        if same_tree(mut s, mut p, g.nodes[q.to_u64()].tree, tree)? {
+            if !counts { continue }
+            g.nodes[n].only = q
+            g.nodes[n].flags |= SAME
+            return
+        }
+        if counts { near_change = true } else { far_change = true }
+    }
+    if if near { !near_change } else { !far_change } { g.nodes[n].flags |= SAME }
+}
+
+/// mark_parents_uninteresting.
+fn dull_parents(mut g: Graph, mut q: Queue, i: u32) {
+    let todo = parents_of(g, i)
+    while todo.len() > 0 {
+        let at = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        if has(g, at, DULL) { continue }
+        mark(mut g, mut q, at, DULL)
+        if g.nodes[at.to_u64()].parsed { todo.append_move(parents_of(g, at)) }
+    }
+}
+
+fn enqueue(mut g: Graph, mut q: Queue, i: u32) {
+    g.nodes[i.to_u64()].flags |= SEEN
+    push(mut g, mut q, i)
+}
+
+/// process_parents.
+fn expand(mut g: Graph, mut s: bgit.odb.Store, mut p: Paths, mut q: Queue, i: u32) needs { std.sys.Fs } fails { bgit.GitError } {
+    if has(g, i, ADDED) { return }
+    g.nodes[i.to_u64()].flags |= ADDED
+    let dull = has(g, i, DULL)
+    if !dull { simplify(mut g, mut s, mut p, i)? }
+    for at in parents_of(g, i) {
+        if dull { mark(mut g, mut q, at, DULL) }
+        parse(mut g, mut s, at)?
+        if dull { dull_parents(mut g, mut q, at) }
+        if !has(g, at, SEEN) { enqueue(mut g, mut q, at) }
+    }
+}
+
+/// The first `most` commits of `git log <tip>` or `git log <base>..<tip>`, with or without literal paths.
+pub fn Graph.log(mut g: Graph, mut s: bgit.odb.Store, tip: bgit.util.Oid, base: Option<bgit.util.Oid>, paths: Vec<str>, most: u64) -> Vec<bgit.util.Oid> needs { std.sys.Fs } fails { bgit.GitError } {
+    g.fresh()
+    let out: Vec<bgit.util.Oid> = []
+    let p = Paths { list: paths.clone(), at: Map.new() }
+    let q = queue(DULL)
+    let top = g.at(mut s, tip)?
+    let .Some(b) = base else {
+        enqueue(mut g, mut q, top)
+        while q.heap.len() > 0 && out.len() < most {
+            let i = pop(mut g, mut q)
+            expand(mut g, mut s, mut p, mut q, i)?
+            if !has(g, i, SAME) { out.push(g.nodes[i.to_u64()].oid) }
+        }
+        return out
+    }
+    if b == tip { return out }
+    let low = g.at(mut s, b)?
+    g.nodes[low.to_u64()].flags |= DULL | BOTTOM
+    dull_parents(mut g, mut q, low)
+    enqueue(mut g, mut q, low)
+    enqueue(mut g, mut q, top)
+    // limit_list: go on past the base for a while, as dates can lie.
+    let found: Vec<u32> = []
+    let slop: u64 = 5
+    let date: u64 = std.u64.MAX
+    while q.heap.len() > 0 {
+        let i = pop(mut g, mut q)
+        expand(mut g, mut s, mut p, mut q, i)?
+        if has(g, i, DULL) {
+            dull_parents(mut g, mut q, i)
+            if q.heap.len() == 0 { break }
+            let more = date <= q.heap[0].date || q.live > 0
+            slop = if more { 5 } else { slop - 1 }
+            if slop == 0 { break }
+            continue
+        }
+        date = g.nodes[i.to_u64()].date
+        found.push(i)
+    }
+    for i in found { if !has(g, i, DULL) && !has(g, i, SAME) && out.len() < most { out.push(g.nodes[i.to_u64()].oid) } }
+    out
+}
+
+test "commit fields" {
+    let a: str = "0123456789abcdef0123456789abcdef01234567"
+    let c = decode("tree $a\nparent $a\nparent $a\nauthor A <a@b> 1 +0000\ncommitter C <c> d> 1700000000 +0100\n\nhi\n")?
+    assert c.parents.len() == 2 && c.date == 1700000000 && c.tree.hex() == a
+    for bad in ["", "tree $a", "tree $a\nparent $a", "tree $a\nauthor A\n", "tree $a\nauthor A\ncommitter C\n\n", "tree $a\nauthor A\ncommitter C <c> x\n\n"] {
+        assert try { decode(bad)?; false } catch { bgit.GitError { .. } => true }
+    }
+}
+
+test "the queue keeps Git's order" {
+    let q = queue(DULL)
+    let dates: [u64; 7] = [5, 9, 5, 1, 9, 7, 5]
+    for i in 0..dates.len() { q.add(dates[i], i.to_u32()) }
+    let got: Vec<u32> = []
+    while q.heap.len() > 0 { got.push(q.take()) }
+    assert got == [1, 4, 5, 0, 2, 6, 3]
+}

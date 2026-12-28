@@ -1,0 +1,278 @@
+namespace bgit.merge_tree
+
+// `git merge-tree --write-tree` without the write: merges two commits over their merge base in memory and says what
+// conflicts. The result trees and blobs are kept by the store of this process, never on the disk. The rules are those of
+// merge-ort without rename detection (`-X no-renames`): a renamed file counts as deleted and added.
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// Both sides changed the same lines.
+    TextConflict,
+    /// Both sides added the path with different contents.
+    AddAdd,
+    /// One side changed what the other one deleted.
+    ModifyDelete,
+    /// Both sides changed a binary file.
+    Binary,
+    /// Both sides changed the executable bit of a file in different ways.
+    Mode,
+    /// Both sides point a symbolic link elsewhere.
+    Symlink,
+    /// Both sides moved a submodule. bgit does not look into it for a fast-forward.
+    Submodule,
+    /// The sides have a file, a link or a submodule in the same place.
+    TypeChange,
+    /// One side has a file where the other one has a folder.
+    FileDirectory,
+}
+
+pub fn Kind.slug(k: Kind) -> str {
+    match k {
+        .TextConflict => "TEXT_CONFLICT", .AddAdd => "ADD_ADD", .ModifyDelete => "MODIFY_DELETE", .Binary => "BINARY", .Mode => "MODE",
+        .Symlink => "SYMLINK", .Submodule => "SUBMODULE", .TypeChange => "TYPE_CHANGE", .FileDirectory => "FILE_DIRECTORY",
+    }
+}
+
+pub struct Conflict {
+    pub path: str
+    pub kind: Kind
+    /// The three versions; mode 0 where a side has none.
+    pub base: bgit.tree.Ent
+    pub ours: bgit.tree.Ent
+    pub theirs: bgit.tree.Ent
+    /// Where the result has the file, when it could not stay at `path`.
+    pub moved: Vec<str>
+    /// The number of conflicting regions in the text.
+    pub hunks: u64
+}
+
+pub struct Merge {
+    /// The merged tree, conflict markers included. `Store.read` gives its objects until the next merge.
+    pub tree: bgit.util.Oid
+    pub conflicts: Vec<Conflict>
+    /// The files whose text was merged from both sides without a conflict.
+    pub merged: Vec<str>
+    /// The merge bases that the merge started from. More than one: they were merged first, as `git merge` does.
+    pub bases: Vec<bgit.util.Oid>
+}
+
+pub fn Merge.is_clean(m: Merge) -> bool { m.conflicts.len() == 0 }
+
+/// What the merge reads and what it finds. `depth` is above 0 while merge bases are merged with each other.
+struct Job { ours: str, theirs: str, depth: u64, conflicts: Vec<Conflict>, merged: Vec<str> }
+
+/// What says how a file is merged.
+pub struct Rules { pub attrs: bgit.attr.Attrs, pub conf: bgit.config.Conf }
+
+/// The longest conflict marker that bgit writes: a line of an attributes file must not decide how much memory a merge takes.
+const MARKER_MAX: u64 = 65536
+
+const NONE: bgit.tree.Ent = bgit.tree.Ent { mode: 0, oid: bgit.util.Oid { a: 0, b: 0, c: 0 } }
+
+struct Entry { name: str, ent: bgit.tree.Ent }
+
+fn is_dir(e: bgit.tree.Ent) -> bool { e.mode == bgit.tree.DIR }
+
+fn kind_of(mode: u32) -> u32 { mode & 61440 }
+
+fn only_file(e: bgit.tree.Ent) -> bgit.tree.Ent { if is_dir(e) { NONE } else { e } }
+
+/// The names of three trees, each once and in the order of their bytes, with what each tree has there.
+struct Row { name: str, side: u64, ent: bgit.tree.Ent }
+
+fn gather(mut s: bgit.odb.Store, trees: [Option<bgit.util.Oid>; 3]) -> Vec<Row> needs { std.sys.Fs } fails { bgit.GitError } {
+    let out: Vec<Row> = []
+    let b: Vec<u8> = []
+    for side in 0u64..3 {
+        let .Some(o) = trees[side] else { continue }
+        bgit.tree.read(mut s, o, mut b)?
+        let i: u64 = 0
+        while i < b.len() {
+            let it = bgit.tree.item(b, i)?
+            i = it.next
+            out.push(Row { name: bgit.util.name(b.view_of()[it.from..it.to])?, side, ent: it.ent })
+        }
+    }
+    out.sort_by { x, y => std.text.cmp(x.name, y.name) }
+    out
+}
+
+/// A name for a file that cannot stay at its own: `name~branch`, as merge-ort's unique_path makes it.
+fn unique(name: str, branch: str, taken: Set<str>) -> str {
+    let base = "$name~${branch.replace("/", "_")}"
+    let out: str = base.clone()
+    let n: u64 = 0
+    while taken.contains(out) { out = "${base}_$n"; n += 1 }
+    out
+}
+
+/// Write a tree in the memory of the store; none when it is empty.
+fn put_tree(mut s: bgit.odb.Store, mut list: Vec<Entry>) -> Option<bgit.util.Oid> {
+    if list.len() == 0 { return .None }
+    list.sort_by { x, y => bgit.tree.order(x.name, x.ent.mode, y.name, y.ent.mode) }
+    let out = std.bytes.Bytes.new()
+    for e in list {
+        out.push_str(if e.ent.mode == bgit.tree.DIR { "40000" } else if e.ent.mode == bgit.tree.EXEC { "100755" } else if e.ent.mode == bgit.tree.LINK { "120000" } else if e.ent.mode == bgit.tree.GITLINK { "160000" } else { "100644" })
+        out.push_byte(' ')
+        out.push_str(e.name)
+        out.push_byte(0)
+        e.ent.oid.push_raw(mut out)
+    }
+    .Some(s.make(bgit.odb.TREE, out.into_vec()))
+}
+
+fn blob(mut s: bgit.odb.Store, e: bgit.tree.Ent, mut out: Vec<u8>) needs { std.sys.Fs } fails { bgit.GitError } {
+    if e.mode == 0 { out.clear(); return }
+    s.want(e.oid, bgit.odb.BLOB, mut out)?
+}
+
+/// What came out of two versions of one file. `kind` is none for a clean merge.
+@derive(Copy)
+struct Outcome { ent: bgit.tree.Ent, kind: Option<Kind>, hunks: u64 }
+
+/// handle_content_merge: both sides have the same type of file at `path`, with different contents or modes.
+fn content(mut s: bgit.odb.Store, mut r: Rules, mut j: Job, path: str, o: bgit.tree.Ent, a: bgit.tree.Ent, b: bgit.tree.Ent) -> Outcome needs { std.sys.Fs } fails { bgit.GitError } {
+    let out = Outcome { ent: NONE, kind: .None, hunks: 0 }
+    if a.mode == b.mode || a.mode == o.mode { out.ent.mode = b.mode } else { out.ent.mode = a.mode; if b.mode != o.mode { out.kind = .Some(.Mode) } }
+    if a.oid == b.oid || a.oid == o.oid { out.ent.oid = b.oid; return out }
+    if b.oid == o.oid { out.ent.oid = a.oid; return out }
+    if kind_of(a.mode) == bgit.tree.LINK || a.mode == bgit.tree.GITLINK {
+        if j.depth > 0 { return Outcome { ent: o, kind: .Some(.Symlink), hunks: 0 } }
+        out.ent.oid = a.oid
+        out.kind = .Some(if a.mode == bgit.tree.GITLINK { .Submodule } else { .Symlink })
+        return out
+    }
+    let base = if kind_of(o.mode) == kind_of(a.mode) { o } else { NONE }
+    let says = r.attrs.of(r.conf, path)?
+    if says.merge == .Driver { fail bgit.unsupported("a file has a merge driver, which is another program") }
+    let x: Vec<u8> = []
+    let y: Vec<u8> = []
+    let z: Vec<u8> = []
+    blob(mut s, base, mut x)?
+    blob(mut s, a, mut y)?
+    blob(mut s, b, mut z)?
+    if says.merge == .Binary || bgit.util.is_binary(x) || bgit.util.is_binary(y) || bgit.util.is_binary(z) {
+        // Between merge bases the common version stands for both; at the end ours does, and it is a conflict.
+        if j.depth > 0 { out.ent.oid = if base.mode == 0 { bgit.odb.EMPTY_BLOB } else { base.oid }; return out }
+        out.ent.oid = a.oid
+        out.kind = .Some(.Binary)
+        return out
+    }
+    // Without a conflict the length means nothing, so a huge one matters only when a marker is written.
+    let size = std.num.min(says.markers, MARKER_MAX)
+    let m = bgit.merge3.merge(x, y, z, bgit.merge3.Marks { ours: j.ours.clone(), theirs: j.theirs.clone(), size: size + 2 * j.depth }, says.merge == .Union)
+    if m.conflicts > 0 && says.markers > MARKER_MAX { fail bgit.unsupported("the attributes ask for conflict markers of more than $MARKER_MAX characters") }
+    out.hunks = m.conflicts
+    if m.conflicts > 0 { out.kind = .Some(.TextConflict) } else { j.merged.push(path.clone()) }
+    out.ent.oid = s.make(bgit.odb.BLOB, m.text.into_vec())
+    out
+}
+
+/// One name on which all three trees differ.
+fn clash(mut s: bgit.odb.Store, mut r: Rules, mut j: Job, dir: str, name: str, all: [bgit.tree.Ent; 3], taken: Set<str>, depth: u64, mut out: Vec<Entry>) needs { std.sys.Fs } fails { bgit.GitError } {
+    let path = bgit.util.join(dir, name)
+    let place = name.clone()
+    let shared = false
+    if is_dir(all[1]) || is_dir(all[2]) {
+        let below: [Option<bgit.util.Oid>; 3] = [if is_dir(all[0]) { .Some(all[0].oid) } else { .None }, if is_dir(all[1]) { .Some(all[1].oid) } else { .None }, if is_dir(all[2]) { .Some(all[2].oid) } else { .None }]
+        if folder(mut s, mut r, mut j, below, path, depth + 1)? is .Some(t) {
+            out.push(Entry { name: name.clone(), ent: bgit.tree.Ent { mode: bgit.tree.DIR, oid: t } })
+            shared = true
+        }
+    }
+    let o = only_file(all[0])
+    let a = only_file(all[1])
+    let b = only_file(all[2])
+    if a.mode == 0 && b.mode == 0 { return }
+    // A folder keeps the name, and the file moves beside it.
+    if shared { place = unique(name, if is_dir(all[1]) { j.theirs } else { j.ours }, taken) }
+    let moved: Vec<str> = if shared { [bgit.util.join(dir, place)] } else { [] }
+    if a.mode != 0 && b.mode != 0 {
+        if kind_of(a.mode) != kind_of(b.mode) {
+            if j.depth > 0 { if o.mode != 0 { out.push(Entry { name: place, ent: o }) } }
+            else {
+                let regular = kind_of(a.mode) == 32768
+                let one = if regular || kind_of(b.mode) != 32768 { unique(name, j.ours, taken) } else { name.clone() }
+                let two = if !regular { unique(name, j.theirs, taken) } else { name.clone() }
+                moved = [bgit.util.join(dir, n) for n in [one.clone(), two.clone()] if n != name]
+                out.push(Entry { name: one, ent: a })
+                out.push(Entry { name: two, ent: b })
+            }
+            j.conflicts.push(Conflict { path, kind: .TypeChange, base: o, ours: a, theirs: b, moved, hunks: 0 })
+            return
+        }
+        let got = content(mut s, mut r, mut j, path, o, a, b)?
+        if got.ent.mode != 0 { out.push(Entry { name: place, ent: got.ent }) }
+        if got.kind is .Some(k) { j.conflicts.push(Conflict { path, kind: if o.mode == 0 && k is .TextConflict | .Binary { Kind.AddAdd } else { k }, base: o, ours: a, theirs: b, moved, hunks: got.hunks }) }
+        return
+    }
+    let side = if a.mode != 0 { a } else { b }
+    if o.mode != 0 {
+        out.push(Entry { name: place, ent: if j.depth > 0 { o } else { side } })
+        j.conflicts.push(Conflict { path, kind: .ModifyDelete, base: o, ours: a, theirs: b, moved, hunks: 0 })
+        return
+    }
+    out.push(Entry { name: place, ent: side })
+    if shared { j.conflicts.push(Conflict { path, kind: .FileDirectory, base: o, ours: a, theirs: b, moved, hunks: 0 }) }
+}
+
+/// Merge three folders; none when nothing is left. A side that has no such folder has none.
+fn folder(mut s: bgit.odb.Store, mut r: Rules, mut j: Job, trees: [Option<bgit.util.Oid>; 3], dir: str, depth: u64) -> Option<bgit.util.Oid> needs { std.sys.Fs } fails { bgit.GitError } {
+    if depth > 400 { fail bgit.unsupported("the folders are nested too deeply") }
+    if trees[1] == trees[2] || trees[0] == trees[1] { return trees[2] }
+    if trees[0] == trees[2] { return trees[1] }
+    let rows = gather(mut s, trees)?
+    let out: Vec<Entry> = []
+    let taken: Set<str> = Set.new()
+    let i: u64 = 0
+    while i < rows.len() {
+        let all: [bgit.tree.Ent; 3] = [NONE, NONE, NONE]
+        let first = i
+        while i < rows.len() && rows[i].name == rows[first].name { all[rows[i].side] = rows[i].ent; i += 1 }
+        if all[1] == all[2] || all[0] == all[1] { if all[2].mode != 0 { out.push(Entry { name: rows[first].name.clone(), ent: all[2] }) }; continue }
+        if all[0] == all[2] { if all[1].mode != 0 { out.push(Entry { name: rows[first].name.clone(), ent: all[1] }) }; continue }
+        if taken.len() == 0 { for row in rows { taken.insert(row.name.clone()) } }
+        clash(mut s, mut r, mut j, dir, rows[first].name, all, taken, depth, mut out)?
+    }
+    put_tree(mut s, mut out)
+}
+
+fn root(o: Option<bgit.util.Oid>) -> bgit.util.Oid { o ?? bgit.odb.EMPTY_TREE }
+
+/// Merge two trees over a third one, all by their ids.
+pub fn trees(mut s: bgit.odb.Store, mut r: Rules, base: bgit.util.Oid, ours: bgit.util.Oid, theirs: bgit.util.Oid, names: (str, str), depth: u64) -> Merge needs { std.sys.Fs } fails { bgit.GitError } {
+    let j = Job { ours: names.0.clone(), theirs: names.1.clone(), depth, conflicts: [], merged: [] }
+    let t = folder(mut s, mut r, mut j, [.Some(base), .Some(ours), .Some(theirs)], "", 0)?
+    j.conflicts.sort_by { x, y => std.text.cmp(x.path, y.path) }
+    Merge { tree: root(t), conflicts: std.mem.take(mut j.conflicts), merged: std.mem.take(mut j.merged), bases: [] }
+}
+
+/// The tree to merge two commits over. Several merge bases are merged with each other first, the oldest ones to begin with.
+fn ancestor(mut s: bgit.odb.Store, mut g: bgit.graph.Graph, mut r: Rules, bases: Vec<bgit.util.Oid>, depth: u64) -> bgit.util.Oid needs { std.sys.Fs } fails { bgit.GitError } {
+    if bases.len() == 0 { return bgit.odb.EMPTY_TREE }
+    if depth > 200 { fail bgit.unsupported("the merge bases of merge bases go too deep") }
+    let i = bases.len() - 1
+    let before = bases[i]
+    while i > 0 {
+        i -= 1
+        let more = g.merge_bases(mut s, before, bases[i])?
+        let under = ancestor(mut s, mut g, mut r, more, depth + 1)?
+        let left = g.tree(mut s, before)?
+        let right = g.tree(mut s, bases[i])?
+        let m = trees(mut s, mut r, under, left, right, ("Temporary merge branch 1", "Temporary merge branch 2"), depth + 1)?
+        before = g.join(m.tree, before, bases[i])
+    }
+    g.tree(mut s, before)?
+}
+
+/// `git merge-tree --write-tree ours theirs`. The names stand on the conflict markers. Two commits without a
+/// common ancestor are refused, unless `unrelated` says to merge them over an empty tree.
+pub fn commits(mut s: bgit.odb.Store, mut g: bgit.graph.Graph, mut r: Rules, ours: bgit.util.Oid, theirs: bgit.util.Oid, names: (str, str), unrelated: bool) -> Merge needs { std.sys.Fs } fails { bgit.GitError } {
+    s.forget()
+    let bases = g.merge_bases(mut s, ours, theirs)?
+    if bases.len() == 0 && !unrelated { fail bgit.refused("refusing to merge unrelated histories") }
+    let base = ancestor(mut s, mut g, mut r, bases, 0)?
+    let a = g.tree(mut s, ours)?
+    let b = g.tree(mut s, theirs)?
+    Merge { bases, ..trees(mut s, mut r, base, a, b, names, 0)? }
+}

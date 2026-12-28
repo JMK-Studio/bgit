@@ -1,0 +1,347 @@
+namespace bgit.work
+
+// The checkout against the index: which entries are gone or changed, and which files are not tracked. Files are read through
+// bsafe: the open descriptor is proven to be the file at that path below the top. Only a name with a backslash, which bsafe
+// does not open, goes through `bgit.disk.checkout_file`.
+
+const FILE_MAX: u64 = 1073741824
+
+/// One checkout, open for one request.
+pub struct Tree {
+    pub top: str
+    pub conf: bgit.config.Conf
+    pub attrs: bgit.attr.Attrs
+    common: str
+    settings: str
+    /// What the caller may see of a file; comparisons alone show nothing and pass it.
+    guard: Option<bsafe.fence.FencePolicy>
+    buf: std.bytes.Bytes
+    /// Whether a file that is untracked in a submodule makes the submodule differ: for `git status`, not for `git diff`.
+    pub news: bool
+}
+
+/// Open the checkout at `top`. Attribute files that only the index has are taken from there.
+pub fn tree(top: str, common: str, settings: str, move conf: bgit.config.Conf, guard: Option<bsafe.fence.FencePolicy>, ix: bgit.index.Index, mut s: bgit.odb.Store) -> Tree needs { std.sys.Fs } fails { bgit.GitError } {
+    conf.follow()?
+    let attrs = bgit.attr.attrs(top, common, settings, conf.icase)?
+    for i in 0..ix.rows.len() {
+        let path = ix.path(i)
+        if !path.ends_with(".gitattributes") || bgit.util.base(path) != ".gitattributes" || !(bgit.disk.look("$top/$path") is .None) { continue }
+        let b: Vec<u8> = []
+        s.want(ix.rows[i].ent.oid, bgit.odb.BLOB, mut b)?
+        attrs.staged.insert(path.to_owned(), move b)
+    }
+    Tree { top: top.clone(), conf: move conf, attrs: move attrs, common: common.clone(), settings: settings.clone(), guard: guard.clone(), buf: std.bytes.Bytes.new(), news: false }
+}
+
+/// Of an entry whose file is not as the index has it.
+@derive(Copy)
+pub struct Dirty {
+    /// The row of the index.
+    pub row: u64
+    pub gone: bool
+    /// The mode of the file now, when it is there.
+    pub mode: u32
+    /// The size or the kind differs, so the content does too; without it the file may only have been touched.
+    pub sure: bool
+    /// Of a submodule: the commit that is checked out in it, and whether it has changes of its own.
+    pub commit: bgit.util.Oid
+    pub soiled: bool
+}
+
+/// create_ce_mode of what lstat gave. Without core.filemode the executable bit is the index's.
+fn mode_of(st: std.sys.Stat, was: u32, modes: bool) -> u32 {
+    if st.kind is .Symlink { return bgit.tree.LINK }
+    if !modes && was & 61440 == 32768 { return was }
+    if modes && st.mode & 64 != 0 { bgit.tree.EXEC } else { bgit.tree.FILE }
+}
+
+fn secs(t: std.time.Timestamp) -> u32 { (std.i64.div_floor(t.ns, 1000000000) & 4294967295).to_u32() }
+
+fn unread(e: bsafe.pinned.PinnedError) -> bgit.GitError {
+    match e {
+        .Changed | .NotFound => bgit.busy("a file changed while it was read"),
+        .TooLarge { .. } => bgit.too_large("a changed file is over 1 GiB"),
+        .Fenced { reason } => bgit.refused("behind the fence: $reason"),
+        .HardLinked { .. } => bgit.refused("the file has a second hard link"),
+        .Escapes | .BadPath { .. } | .BadRoot | .NotRegular => bgit.refused("a file is not inside the checkout or no regular file"),
+        .Io { kind: _ } => bgit.io("a changed file cannot be read"),
+    }
+}
+
+/// Why the content of `path` must not be shown, by its name.
+pub fn Tree.barred(t: Tree, path: str) -> Option<str> {
+    if t.guard is .Some(policy) { if bsafe.fence.check_path(policy, path) is .Deny { reason } { return .Some(reason.clone()) } }
+    .None
+}
+
+/// The content that Git would compare: of a file its bytes as Git stores them, of a link its target. `old` is what the
+/// index has for the path. With `shown` the caller gives the content away, so the fence and the rule against second hard
+/// links count.
+pub fn Tree.content(mut t: Tree, mut s: bgit.odb.Store, old: bgit.util.Oid, path: str, mode: u32, shown: bool, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { bgit.GitError } {
+    if shown { if t.barred(path) is .Some(why) { fail bgit.refused("behind the fence: $why") } }
+    if mode == bgit.tree.LINK {
+        let to = try { std.sys.Fs.read_link("${t.top}/$path")? } catch { std.sys.IoError { path: _, kind: _ } => fail bgit.busy("a link changed while it was read") }
+        out.clear()
+        out.push_str(to)
+        return
+    }
+    let loose = bsafe.fence.FencePolicy { allow_exact_paths: [path.clone()], reject_hardlinks: false }
+    let policy: bsafe.fence.FencePolicy = if shown { if t.guard is .Some(g) { g.clone() } else { loose } } else { loose }
+    if path.contains("\\") {
+        // A legal name that bsafe does not open. The fence has judged the name above; the rules for the file hold here too.
+        let one = if shown { if t.guard is .Some(g) { g.reject_hardlinks } else { false } } else { false }
+        out = bgit.disk.checkout_file(t.top, path, FILE_MAX, if one { .One } else { .Any })?
+    } else {
+        let file = bsafe.pinned.read_file_safe(policy, t.top, path, FILE_MAX) catch { e => fail unread(e) }
+        out = std.bytes.Bytes.from_vec(file.bytes.clone())
+    }
+    let says = t.attrs.of(t.conf, path)?
+    let before: Vec<u8> = []
+    if !old.is_zero() && (says.filter == "lfs" || says.asks_index(out)) { if s.read(old, mut before)? != bgit.odb.BLOB { before.clear() } }
+    says.clean(t.conf, mut out, before)?
+    if says.filter == "lfs" && bgit.util.at(before, 0, "version https://git-lfs") && !bgit.util.same(out, before) {
+        let p = bgit.attr.lfs_pointer(out)
+        out.clear()
+        out.push_str(p)
+    }
+}
+
+/// ce_modified_check_fs: whether the content differs from the entry's.
+fn differs(mut t: Tree, mut s: bgit.odb.Store, ix: bgit.index.Index, row: u64, mode: u32) -> bool needs { std.sys.Fs } fails { bgit.GitError } {
+    let buf = std.mem.take(mut t.buf)
+    let path = ix.path(row).to_owned()
+    t.content(mut s, ix.rows[row].ent.oid, path, mode, false, mut buf)?
+    let same = bgit.util.object_id("blob", buf) == ix.rows[row].ent.oid
+    t.buf = move buf
+    !same
+}
+
+/// Whether a dirty entry really differs, as `git status` decides (ie_modified).
+pub fn Tree.changed(mut t: Tree, mut s: bgit.odb.Store, ix: bgit.index.Index, d: Dirty) -> bool needs { std.sys.Fs } fails { bgit.GitError } {
+    let ent = ix.rows[d.row].ent
+    if ix.rows[d.row].intent || d.gone || d.mode != ent.mode || ent.mode == bgit.tree.GITLINK { return true }
+    // Another size is another content, unless Git converts the file first.
+    if d.sure { let path = ix.path(d.row).to_owned(); let says = t.attrs.of(t.conf, path)?; if d.mode == bgit.tree.LINK || (says.eol == .Keep && !says.ident && says.filter.len() == 0 && !says.encoded) { return true } }
+    differs(mut t, mut s, ix, d.row, d.mode)?
+}
+
+/// The folders on the way to an entry that are real folders, for one sorted pass over the index.
+struct Way { dir: str, good: bool }
+
+/// Whether every folder of `dir` is a real one (a link on the way means that git sees no file).
+fn walkable(top: str, mut w: Way, dir: str) -> bool needs { std.sys.Fs } fails { bgit.GitError } {
+    if dir == w.dir { return w.good }
+    let shared: u64 = 0
+    let b: [u8] = dir
+    // The part that the last folder had in common was checked with it.
+    if w.good {
+        let a: [u8] = w.dir
+        let i: u64 = 0
+        while i < a.len() && i < b.len() && a[i] == b[i] { i += 1; if i < a.len() && a[i] == '/' && i < b.len() && b[i] == '/' { shared = i } }
+        if i == a.len() && i < b.len() && b[i] == '/' { shared = i }
+        if i == b.len() && i < a.len() && a[i] == '/' { shared = i }
+    }
+    let good = true
+    let at = shared
+    while good && at < b.len() {
+        at = bgit.util.find(b, at + 1, '/')
+        match bgit.disk.see("$top/${dir[..at]}") {
+            .Gone => { good = false }
+            .Lost => fail bgit.io("a folder of the checkout cannot be read")
+            .Here(st) => { good = st.kind is .Dir }
+        }
+    }
+    w.dir = dir.clone()
+    w.good = good
+    good
+}
+
+/// Every entry in `spec` whose file is gone, or whose lstat data differ (ie_match_stat), in the order of the index.
+pub fn Tree.scan(mut t: Tree, mut s: bgit.odb.Store, ix: bgit.index.Index, spec: bgit.spec.Spec) -> Vec<Dirty> needs { std.sys.Fs } fails { bgit.GitError } {
+    let out: Vec<Dirty> = []
+    let way = Way { dir: "", good: true }
+    let zero = bgit.util.zero()
+    let abs = std.bytes.Bytes.new()
+    abs.push_str(t.top)
+    abs.push_byte('/')
+    let lead = abs.len()
+    for i in ix.picked(spec.paths) {
+        let path = ix.path(i)
+        let r = ix.rows[i]
+        if r.skip { continue }
+        let gone = Dirty { row: i, gone: true, mode: 0, sure: true, commit: zero, soiled: false }
+        let folder = bgit.util.dir(path).to_owned()
+        if !walkable(t.top, mut way, folder)? { out.push(gone); continue }
+        abs.truncate(lead)
+        abs.push_str(path)
+        let here = bgit.util.text(abs)
+        let st = match bgit.disk.see(here) {
+            .Gone => { out.push(gone); continue }
+            .Lost => fail bgit.io("a file of the checkout cannot be read")
+            .Here(x) => x
+        }
+        if r.ent.mode == bgit.tree.GITLINK {
+            if !(st.kind is .Dir) { out.push(Dirty { row: i, gone: false, mode: mode_of(st, 0, t.conf.modes), sure: true, commit: zero, soiled: false }); continue }
+            let (commit, soiled) = bgit.submodule(here, t.settings, t.news)?
+            // One that nobody has checked out is as the index has it.
+            if commit.is_zero() || (commit == r.ent.oid && !soiled) { continue }
+            out.push(Dirty { row: i, gone: false, mode: bgit.tree.GITLINK, sure: true, commit, soiled })
+            continue
+        }
+        if st.kind is .Dir { out.push(gone); continue }
+        // A FIFO or a device in the place of a file: Git cannot read it either.
+        if st.kind is .Other { fail bgit.refused("a tracked path is no regular file") }
+        let mode = mode_of(st, r.ent.mode, t.conf.modes)
+        // Git keeps the low 32 bits of the size, and 0 for a file that was written in the same second as the index.
+        let size = r.size != (st.len & 4294967295).to_u32()
+        let sure = mode != r.ent.mode || (size && r.size != 0)
+        let moved = !t.conf.minimal && ((t.conf.ctime && r.ctime != secs(st.changed)) || r.inode != (st.inode & 4294967295).to_u32())
+        let touched = r.intent || r.mtime != secs(st.modified) || moved || size || (r.size == 0 && !empty(r.ent.oid))
+        if sure || touched { out.push(Dirty { row: i, gone: false, mode, sure, commit: zero, soiled: false }); continue }
+        // Racily clean: the file may have changed after the index was written, within one second.
+        if ix.written != 0 && ix.written <= r.mtime.to_i64() && differs(mut t, mut s, ix, i, mode)? { out.push(Dirty { row: i, gone: false, mode, sure: true, commit: zero, soiled: false }) }
+    }
+    out
+}
+
+/// The blob of an empty file.
+fn empty(o: bgit.util.Oid) -> bool { o.a == 0xe69de29bb2d1d643 && o.b == 0x4b8b29ae775ad8c2 && o.c == 0xe48c5391 }
+
+// ---- untracked files ----------------------------------------------------------------------------------------------------
+
+/// The names of the index without regard to case, as the checkout of a file system that ignores case needs them.
+struct Folded { files: Set<str>, dirs: Set<str> }
+
+struct Hunt { rules: bgit.ignore.Rules, spec: bgit.spec.Spec, out: Vec<str>, folded: Option<Folded>, whole: bool }
+
+fn folded(ix: bgit.index.Index) -> Folded {
+    let f = Folded { files: Set.new(), dirs: Set.new() }
+    let last: str = ""
+    for i in 0..ix.rows.len() {
+        let low = std.text.ascii_lower_str(ix.path(i).to_owned())
+        let dir = bgit.util.dir(low).to_owned()
+        f.files.insert(low.clone())
+        if dir == last { continue }
+        last = dir.clone()
+        // Once a folder is known, so are the ones above it.
+        while dir.len() > 0 && f.dirs.insert(dir.clone()) { dir = bgit.util.dir(dir).to_owned() }
+    }
+    f
+}
+
+/// Whether the index has the file `path`, in a checkout that ignores case under any spelling. The folded names are made
+/// when the first file asks for them: in a clean checkout none does.
+fn has_file(mut h: Hunt, ix: bgit.index.Index, icase: bool, path: str) -> bool {
+    for c in ix.conflicts { if c.path == path || (icase && std.text.ascii_lower_str(c.path) == std.text.ascii_lower_str(path)) { return true } }
+    if !icase { return false }
+    if h.folded is .None { h.folded = .Some(folded(ix)) }
+    if h.folded is .Some(f) { f.files.contains(std.text.ascii_lower_str(path)) } else { false }
+}
+
+fn has_dir(mut h: Hunt, ix: bgit.index.Index, icase: bool, path: str) -> bool {
+    if ix.disputed(path) { return true }
+    if !icase { return false }
+    if h.folded is .None { h.folded = .Some(folded(ix)) }
+    if h.folded is .Some(f) { f.dirs.contains(std.text.ascii_lower_str(path)) } else { false }
+}
+
+/// Whether another repository lives in the folder: git names such a folder and never looks into it. Only names are looked at.
+fn nested(dir: str) -> bool needs { std.sys.Fs } fails { bgit.GitError } {
+    let dot = match bgit.disk.see("$dir/.git") {
+        .Gone => return false
+        .Lost => fail bgit.io("a folder of the checkout cannot be read")
+        .Here(st) => st
+    }
+    let admin = "$dir/.git"
+    if dot.kind is .File {
+        let .Some(raw) = bgit.disk.admin_file(admin, 65536, .Any)? else { return false }
+        if !bgit.util.at(raw, 0, "gitdir: ") { return false }
+        let to = bgit.util.name(bgit.util.trim(raw.view_of()[8..]))?
+        admin = if to.starts_with("/") { to } else { "$dir/$to" }
+    } else if !(dot.kind is .Dir) { return false }
+    if bgit.disk.look("$admin/HEAD") is .None { return false }
+    // The objects and refs of a linked worktree stand in the shared folder.
+    if bgit.disk.look("$admin/commondir") is .Some(_) { return true }
+    bgit.disk.is_dir("$admin/objects") && bgit.disk.is_dir("$admin/refs")
+}
+
+fn linked(ix: bgit.index.Index, path: str) -> bool { if ix.find(path) is .Some(i) { ix.rows[i].ent.mode == bgit.tree.GITLINK } else { false } }
+
+/// read_directory_recursive. `lo..hi` are the entries below `dir`. With `probe`, stop at the first untracked file and
+/// keep no names; says whether there is one.
+fn hunt(mut t: Tree, mut h: Hunt, ix: bgit.index.Index, dir: str, lo: u64, hi: u64, probe: bool, depth: u64) -> bool needs { std.sys.Fs } fails { bgit.GitError } {
+    if depth > 400 { fail bgit.unsupported("the folders are nested too deeply") }
+    let abs = if dir.len() == 0 { t.top.clone() } else { "${t.top}/$dir" }
+    let list = try { std.sys.Fs.list_lossless(abs)? } catch {
+        // Gone since its parent was listed.
+        std.sys.IoError { path: _, kind } => { if (kind is .NotFound || kind is .NotDir) && depth > 0 { return false }; fail bgit.io("a folder of the checkout cannot be read") }
+    }
+    if list.invalid.len() > 0 { fail bgit.unsupported("a file name in the checkout is not UTF-8") }
+    let own = false
+    for e in list.entries { if e.name == ".gitignore" { own = h.rules.enter(t.top, dir)? } }
+    let found = false
+    for e in list.entries {
+        if e.name == ".git" || (t.conf.icase && std.text.ascii_lower_str(e.name) == ".git") { continue }
+        if e.kind is .Other { continue }
+        let leaf = e.name.clone()
+        if t.conf.unicode && !std.bytes.is_ascii(leaf) {
+            let .Some(one) = bgit.nfc.compose(leaf) else { fail bgit.unsupported("a file name in the checkout is decomposed Unicode outside the Latin letters") }
+            leaf = one
+        }
+        let path = bgit.util.join(dir, leaf)
+        if !(e.kind is .Dir) {
+            if ix.within(path, lo, hi) || !h.spec.covers(path) || h.rules.ignores(path, false)? || has_file(mut h, ix, t.conf.icase, path) { continue }
+            found = true
+            if probe { break }
+            h.out.push(path)
+            continue
+        }
+        if !h.spec.enters(path) || h.rules.ignores(path, true)? { continue }
+        let span = ix.span(path, lo, hi)
+        if span.0 < span.1 || has_dir(mut h, ix, t.conf.icase, path) {
+            if hunt(mut t, mut h, ix, path, span.0, span.1, probe, depth + 1)? { found = true }
+            if probe && found { break }
+            continue
+        }
+        // A submodule is an entry of its own.
+        let leads = h.spec.leads(path)
+        if ix.within(path, lo, hi) {
+            // A folder in the place of a tracked file: Git names its files only when it names every file.
+            if !(h.whole || leads) || linked(ix, path) { continue }
+        }
+        if nested("$abs/${e.name}")? {
+            if leads { continue }
+            found = true
+            if probe { break }
+            h.out.push("$path/")
+            continue
+        }
+        if h.whole || leads {
+            if hunt(mut t, mut h, ix, path, span.0, span.0, probe, depth + 1)? { found = true }
+        } else if hunt(mut t, mut h, ix, path, span.0, span.0, true, depth + 1)? {
+            found = true
+            if !probe { h.out.push("$path/") }
+        }
+        if probe && found { break }
+    }
+    if own { h.rules.leave() }
+    found
+}
+
+/// Which untracked files `untracked` names.
+@derive(Copy, Eq)
+pub enum Depth {
+    /// As `git status`: a folder without tracked files stands for its content.
+    Folders,
+    /// As `git ls-files --others` and `git status -uall`.
+    Files,
+}
+
+/// The untracked files in `spec` that no rule ignores, in the order of their names.
+pub fn Tree.untracked(mut t: Tree, ix: bgit.index.Index, spec: bgit.spec.Spec, depth: Depth) -> Vec<str> needs { std.sys.Fs } fails { bgit.GitError } {
+    let h = Hunt { rules: bgit.ignore.rules(t.common, t.settings, t.conf.icase)?, spec: bgit.spec.Spec { paths: spec.paths.clone() }, out: [], folded: .None, whole: depth == .Files }
+    let _ = hunt(mut t, mut h, ix, "", 0, ix.rows.len(), false, 0)?
+    h.out.sort_by { x, y => std.text.cmp(x, y) }
+    std.mem.take(mut h.out)
+}

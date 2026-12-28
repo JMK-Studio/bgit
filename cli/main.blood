@@ -1,0 +1,216 @@
+namespace bgit.cli
+
+// The command line. It reads the arguments, asks the library, and prints. Only `torture-check` starts other programs.
+
+const USAGE: str = "bgit 2.0.0: Git repositories read in pure Blood, without git
+
+Usage: bgit [-C <dir>] [--json] [--no-fence] <command> [arguments] [-- <path>...]
+
+  status [-uno|-uall]                    git status --porcelain --branch --no-renames
+  log [-n <count>] [<rev>|<base>..<tip>] id, date, author, subject; the newest first
+  show <rev> | <rev>:<path>              a commit with its patch, or one file
+  diff [--cached] [<rev>|<a> <b>|<a>..<b>|<a>...<b>]
+  diff-stat     (as diff)                added and deleted lines of each file
+  changed-files (as diff)                A, M, D or T and the path
+  refs [<folder>]                        refs, refs/heads, refs/tags, ...
+  merge-base [--all] <a> <b>
+  merge-tree [--allow-unrelated-histories] [<base>] <ours> <theirs>
+                                         merge in memory; nothing is written
+  call <function> <json>                 what a .bext extension answers, for tests
+  torture-check [--all] [--only <n>] [--seed <n>] [--rounds <n>]
+                                         fourteen hostile checks (needs git for its fixtures)
+
+Exit codes: 0 done, 1 no (conflicts, no merge base, a failed check), 2 bad arguments, 3 refused, 4 no answer.
+"
+
+pub struct Args { dir: str, json: bool, fence: bool, cached: bool, all: bool, unrelated: bool, untracked: bgit.Untracked, limit: u64, only: u64, seed: u64, rounds: u64, words: Vec<str>, paths: Vec<str> }
+
+pub struct Output { pub text: std.bytes.Bytes, pub code: u8 }
+
+fn number(list: Vec<str>, i: u64, flag: str) -> u64 fails { bgit.GitError } {
+    if i >= list.len() { fail bgit.bad_args("$flag needs a number") }
+    bgit.util.decimal(list[i]) ?? fail bgit.bad_args("$flag needs a number")
+}
+
+pub fn parse(list: Vec<str>) -> Args fails { bgit.GitError } {
+    let a = Args { dir: ".", json: false, fence: true, cached: false, all: false, unrelated: false, untracked: .Folders, limit: 50, only: 0, seed: 1, rounds: 4, words: [], paths: [] }
+    let i: u64 = 0
+    while i < list.len() {
+        let w = list[i].clone()
+        i += 1
+        if w == "--" { while i < list.len() { a.paths.push(list[i].clone()); i += 1 }; break }
+        if !w.starts_with("-") || w == "-" { a.words.push(w); continue }
+        if w == "--json" { a.json = true }
+        else if w == "--no-fence" { a.fence = false }
+        else if w == "--cached" || w == "--staged" { a.cached = true }
+        else if w == "--all" { a.all = true }
+        else if w == "--allow-unrelated-histories" { a.unrelated = true }
+        else if w == "-uno" || w == "--untracked-files=no" { a.untracked = .None }
+        else if w == "-uall" || w == "--untracked-files=all" { a.untracked = .Files }
+        else if w == "-unormal" || w == "--untracked-files=normal" { a.untracked = .Folders }
+        else if w == "-C" { if i >= list.len() { fail bgit.bad_args("-C needs a folder") }; a.dir = list[i].clone(); i += 1 }
+        else if w == "-n" { a.limit = number(list, i, w)?; i += 1 }
+        else if w == "--only" { a.only = number(list, i, w)?; i += 1 }
+        else if w == "--seed" { a.seed = number(list, i, w)?; i += 1 }
+        else if w == "--rounds" { a.rounds = number(list, i, w)?; i += 1 }
+        else if w == "--help" || w == "-h" { a.words = ["help"]; return a }
+        else if w == "--version" { a.words = ["version"]; return a }
+        else { fail bgit.bad_args("there is no option $w") }
+    }
+    a
+}
+
+/// The two sides that `diff` and its like compare.
+fn range(a: Args) -> bgit.Range fails { bgit.GitError } {
+    let n = a.words.len() - 1
+    if a.cached { if n > 0 { fail bgit.bad_args("--cached compares with HEAD and takes no revision") }; return .Staged }
+    if n == 0 { return .Checkout }
+    if n == 2 { return .Between { from: a.words[1].clone(), to: a.words[2].clone() } }
+    if n > 2 { fail bgit.bad_args("there are too many revisions; put paths behind --") }
+    let w = a.words[1].clone()
+    let at = w.find("..") ?? return .Since { rev: w }
+    let three = w[at..].starts_with("...")
+    let from: str = if at == 0 { "HEAD" } else { w[..at].clone() }
+    let rest: str = w[at + (if three { 3 } else { 2 })..].clone()
+    let to: str = if rest.len() == 0 { "HEAD" } else { rest }
+    if three { .Fork { from, to } } else { .Between { from, to } }
+}
+
+fn words(a: Args, least: u64, most: u64) fails { bgit.GitError } {
+    let n = a.words.len() - 1
+    if n < least { fail bgit.bad_args("${a.words[0]} needs more arguments; see bgit --help") }
+    if n > most { fail bgit.bad_args("${a.words[0]} takes fewer arguments; put paths behind --") }
+}
+
+fn answer(mut r: bgit.Repo, a: Args) -> Output needs { std.sys.Fs } fails { bgit.GitError } {
+    let out = std.bytes.Bytes.new()
+    let w = bgit.json.writer()
+    let code: u8 = 0
+    let cmd = a.words[0].clone()
+    if cmd == "status" {
+        words(a, 0, 0)?
+        let s = r.status(bgit.StatusOptions { paths: a.paths.clone(), untracked: a.untracked })?
+        if a.json { bgit.render.status_json(s, mut w) } else { bgit.render.status_text(s, mut out) }
+    } else if cmd == "log" {
+        words(a, 0, 1)?
+        let o = bgit.LogOptions { paths: a.paths.clone(), limit: a.limit }
+        if a.words.len() > 1 {
+            let at = a.words[1].find("..") ?? a.words[1].len()
+            if at < a.words[1].len() {
+                o.base = .Some(if at == 0 { "HEAD" } else { a.words[1][..at].clone() })
+                let to: str = a.words[1][at + 2..].clone()
+                if to.starts_with(".") { fail bgit.bad_args("log takes <base>..<tip>") }
+                if to.len() > 0 { o.tip = to }
+            } else { o.tip = a.words[1].clone() }
+        }
+        let l = r.log(o)?
+        if a.json { bgit.render.log_json(l, mut w) } else { bgit.render.log_text(l, mut out) }
+    } else if cmd == "show" {
+        words(a, 0, 1)?
+        let what: str = if a.words.len() > 1 { a.words[1].clone() } else { "HEAD" }
+        let at = what.find(":") ?? what.len()
+        if at < what.len() {
+            let f = r.show_file(if at == 0 { "HEAD" } else { what[..at].clone() }, what[at + 1..].clone())?
+            if a.json { bgit.render.file_json(f, mut w) } else { out.push_bytes(f.data) }
+        } else {
+            let s = r.show(what)?
+            if a.json { bgit.render.show_json(s, mut w) } else { bgit.render.show_text(s, mut out) }
+        }
+    } else if cmd == "diff" {
+        let d = r.diff(range(a)?, a.paths)?
+        if a.json { bgit.render.diff_json(d, mut w) } else { bgit.render.diff_text(d, mut out) }
+    } else if cmd == "diff-stat" {
+        let d = r.diff_stat(range(a)?, a.paths)?
+        if a.json { bgit.render.stat_json(d, mut w) } else { bgit.render.stat_text(d, mut out) }
+    } else if cmd == "changed-files" {
+        let list = r.changed_files(range(a)?, a.paths)?
+        if a.json { bgit.render.changed_json(list, mut w) } else { bgit.render.changed_text(list, mut out) }
+    } else if cmd == "refs" {
+        words(a, 0, 1)?
+        let list = r.refs(if a.words.len() > 1 { a.words[1] } else { "refs" })?
+        if a.json { bgit.render.refs_json(r.head()?, list, mut w) } else { bgit.render.refs_text(list, mut out) }
+    } else if cmd == "merge-base" {
+        words(a, 2, 2)?
+        let list = r.merge_bases(a.words[1], a.words[2])?
+        if list.len() == 0 { code = 1 }
+        if a.json { bgit.render.bases_json(list, mut w) } else { if !a.all && list.len() > 1 { list.truncate(1) }; bgit.render.bases_text(list, mut out) }
+    } else if cmd == "merge-tree" {
+        words(a, 2, 3)?
+        let m = if a.words.len() == 4 { r.merge_tree_over(a.words[1], a.words[2], a.words[3])? } else if a.unrelated { r.merge_tree_unrelated(a.words[1], a.words[2])? } else { r.merge_tree(a.words[1], a.words[2])? }
+        if !m.is_clean() { code = 1 }
+        if a.json { bgit.render.merge_json(m, mut w) } else { bgit.render.merge_text(m, mut out) }
+    } else { fail bgit.bad_args("there is no command $cmd; see bgit --help") }
+    if a.json { w.b.push_byte('\n'); return Output { text: std.mem.take(mut w.b), code } }
+    Output { text: out, code }
+}
+
+fn settings() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(x) { if x.starts_with("/") { return x.clone() } }
+    if std.sys.Env.var("HOME") is .Some(h) { if h.starts_with("/") { return "$h/.config" } }
+    ""
+}
+
+/// Open the repository, answer, close. `settings`: the folder with the user's `git/ignore`; "" for none.
+pub fn ask(a: Args, settings: str) -> Output needs { std.sys.Fs } fails { bgit.GitError } {
+    let r = bgit.open(a.dir, bgit.Options { settings: settings.clone(), fence: if a.fence { .Some(bsafe.fence.FencePolicy {}) } else { .None } })?
+    defer bgit.close(move r)
+    answer(mut r, a)?
+}
+
+pub fn exit_code(c: bgit.Code) -> u8 { match c { .BadArgs => 2, .Refused => 3, _ => 4 } }
+
+/// One call as an extension makes it. The arguments name the repository, so `-C` and `--no-fence` say nothing here.
+fn call(a: Args) -> Output needs { std.sys.Env, std.sys.Fs } fails { bgit.GitError } {
+    words(a, 2, 2)?
+    let b = bgit.bridge.call(a.words[1], a.words[2], bgit.Options { settings: settings() })?
+    b.push_byte('\n')
+    Output { text: b, code: 0 }
+}
+
+fn plain(text: str, code: u8) -> Output { let b = std.bytes.Bytes.new(); b.push_str(text); Output { text: b, code } }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let list = std.os.args()
+        let json = list.contains("--json")
+        let out = try {
+            let a = parse(list)?
+            if a.words.len() == 0 { fail bgit.bad_args("there is no command; see bgit --help") }
+            if a.words[0] == "help" { plain(USAGE, 0) }
+            else if a.words[0] == "version" { plain("bgit 2.0.0\n", 0) }
+            else if a.words[0] == "torture-check" { bgit.cli.torture.run(a)? }
+            else if a.words[0] == "call" { call(a)? }
+            else { ask(a, settings())? }
+        } catch { bgit.GitError { code, message } => {
+            if json {
+                let w = bgit.json.writer()
+                bgit.render.error_json(bgit.GitError { code, message }, mut w)
+                w.b.push_byte('\n')
+                Output { text: std.mem.take(mut w.b), code: exit_code(code) }
+            } else { std.sys.Stdio.eprintln("bgit: ${code.slug()}: $message"); Output { text: std.bytes.Bytes.new(), code: exit_code(code) } }
+        } }
+        // A reader that has gone away (`bgit log | head`) is no failure of the answer.
+        try { std.sys.Stdio.write_out(out.text)?; out.code } catch { std.sys.IoError { path: _, kind } => if kind is .BrokenPipe { out.code } else { 4 } }
+    }
+}
+
+test "files of the checkout with a backslash" {
+    // On the disk: MemFs takes a backslash for a slash. Kept in `bgit.cli` so the fetched `bgit` library stays Host-free.
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bgit-names")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let top = tmp.join("r")?
+        let out = tmp.join("out")?
+        for d in ["$top/d\\e", out.clone()] { std.sys.Fs.make_dir_all(d)? }
+        for p in ["$top/a\\b", "$top/d\\e/f", "$top/two\\names", "$out/f"] { std.sys.write_text(p, "text")? }
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$top/two\\names"), std.path.OsPath.from_str("$out/names"))?
+        std.sys.Fs.symlink(out, "$top/way\\out")?
+        std.sys.Fs.symlink("$out/f", "$top/link\\f")?
+        for p in ["a\\b", "d\\e/f"] { assert bgit.util.text(bgit.disk.checkout_file(top, p, 9, .One)?) == "text" }
+        assert bgit.disk.checkout_file(top, "two\\names", 9, .Any)?.len() == 4
+        for (p, want) in [("two\\names", bgit.Code.Refused), ("way\\out/f", .Refused), ("link\\f", .Refused), ("d\\e", .Refused), ("no\\ne", .Busy)] {
+            assert try { let _ = bgit.disk.checkout_file(top, p, 9, .One)?; false } catch { bgit.GitError { code, .. } => code == want }
+        }
+        assert try { let _ = bgit.disk.checkout_file(top, "a\\b", 3, .One)?; false } catch { bgit.GitError { code, .. } => code == .TooLarge }
+    }
+}

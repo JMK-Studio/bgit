@@ -1,0 +1,142 @@
+namespace bgit.disk
+
+// The files of a Git folder. Each is opened without following a link, and has to be a regular file. Ref files have to have
+// one name only: a second hard link means that something outside the Git folder can write them.
+
+pub fn look(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try { Option.Some(std.sys.Fs.lstat(path)?) } catch { std.sys.IoError { path: _, kind: _ } => .None }
+}
+
+pub enum Seen { Here { st: std.sys.Stat }, Gone, Lost }
+
+/// `Gone` as Git reads it (ENOENT or ENOTDIR); `Lost` for any other failure.
+pub fn see(path: str) -> Seen needs { std.sys.Fs } {
+    try { Seen.Here(std.sys.Fs.lstat(path)?) } catch {
+        std.sys.IoError { path: _, kind } => if kind is .NotFound || kind is .NotDir { Seen.Gone } else { Seen.Lost }
+    }
+}
+
+/// Whether a folder stands at `path` itself, not a link to one.
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } { if look(path) is .Some(st) { st.kind is .Dir } else { false } }
+
+/// What tells one version of a file from the next: its size, its times and its identity.
+@derive(Copy, Eq)
+pub struct Sig { len: u64, modified: i64, changed: i64, inode: u64 }
+
+pub fn sign(st: std.sys.Stat) -> Sig { Sig { len: st.len, modified: st.modified.ns, changed: st.changed.ns, inode: st.inode } }
+
+/// The version of the file at `path`; none when there is nothing.
+pub fn sig(path: str) -> Option<Sig> needs { std.sys.Fs } { if look(path) is .Some(st) { .Some(sign(st)) } else { .None } }
+
+/// How many names a file may have.
+@derive(Copy, Eq)
+pub enum Names { One, Any }
+
+fn drained(fd: std.os.Fd, len: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(len + 1)
+    loop { if std.sys.Fs.read_at(fd, out.len(), if out.len() < len { len - out.len() } else { 1 }, mut out)? == 0 || out.len() > len { break } }
+    out
+}
+
+/// Read a file of the Git folder, at most `cap` bytes. `.None` when it does not exist or is a folder. A link, a device or a
+/// file with a second name is refused.
+pub fn admin_file(path: str, cap: u64, names: Names) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { bgit.GitError } {
+    for _ in 0u64..8 {
+        let st = match see(path) {
+            .Gone => return .None
+            .Lost => fail bgit.io("a file of the Git folder cannot be read")
+            .Here(s) => s
+        }
+        if st.kind is .Dir { return .None }
+        if st.kind is .Symlink { fail bgit.refused("a file of the Git folder is a symbolic link") }
+        if !(st.kind is .File) { fail bgit.refused("a file of the Git folder is no regular file") }
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+            // Replaced by a rename, or gone, since the look: look again.
+            std.sys.IoError { path: _, kind } => { if kind is .Denied || kind is .NotPermitted { fail bgit.io("a file of the Git folder cannot be read") }; continue }
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        let now = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { path: _, kind: _ } => fail bgit.io("a file of the Git folder cannot be read") }
+        if !(now.kind is .File) { fail bgit.refused("a file of the Git folder is no regular file") }
+        if names is .One && now.nlink > 1 { fail bgit.refused("a ref or a file beside it has a second hard link") }
+        if now.len > cap { fail bgit.too_large("a file of the Git folder is too large") }
+        let out = drained(fd, now.len) catch { std.sys.IoError { path: _, kind: _ } => fail bgit.io("a file of the Git folder cannot be read") }
+        if out.len() == now.len { return .Some(out) }
+    }
+    fail bgit.busy("a file of the Git folder kept changing")
+}
+
+/// Map a file of the object store. `.None` when it is gone: a repack may have taken it away a moment ago.
+pub fn map(path: str) -> Option<std.ReadMap> needs { std.sys.Fs } fails { bgit.GitError } {
+    let st = match see(path) {
+        .Gone => return .None
+        .Lost => fail bgit.io("a file of the object store cannot be read")
+        .Here(s) => s
+    }
+    if !(st.kind is .File) { fail bgit.refused("a file of the object store is a link or no regular file") }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { path: _, kind } => { if kind is .NotFound { return .None }; fail bgit.io("a file of the object store cannot be opened") }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let now = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { path: _, kind: _ } => fail bgit.io("a file of the object store cannot be read") }
+    if !(now.kind is .File) { fail bgit.refused("a file of the object store is no regular file") }
+    let m = std.sys.Fs.mmap_ro_fd(fd) catch { std.sys.IoError { path: _, kind: _ } => fail bgit.io("a file of the object store cannot be mapped") }
+    .Some(move m)
+}
+
+/// Where a file of the user's own settings really stands: dotfiles are often links. The path itself when it does not exist.
+pub fn followed(path: str) -> str needs { std.sys.Fs } { try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { path: _, kind: _ } => path.clone() } }
+
+/// Whether every folder of `rel` below `root` is a folder and not a link. A missing one counts as plain.
+pub fn plain_way(root: str, rel: str) -> bool needs { std.sys.Fs } {
+    let b: [u8] = rel
+    let at: u64 = 0
+    loop {
+        at = bgit.util.find(b, at, '/')
+        if at >= b.len() { return true }
+        if look("$root/${rel[..at]}") is .Some(st) { if !(st.kind is .Dir) { return false } } else { return true }
+        at += 1
+    }
+}
+
+/// Read the regular file at `rel` below the checkout `top`, for the names that bsafe does not open: those with a backslash.
+/// No link is followed. After the read, the path has to lead to the open file still, and that file has to be unchanged.
+pub fn checkout_file(top: str, rel: str, cap: u64, names: Names) -> std.bytes.Bytes needs { std.sys.Fs } fails { bgit.GitError } {
+    let path = "$top/$rel"
+    for _ in 0u64..3 {
+        if !plain_way(top, rel) { fail bgit.refused("a file is not inside the checkout or no regular file") }
+        // Before the open, because opening a device can already do something.
+        match see(path) {
+            .Gone => continue
+            .Lost => fail bgit.io("a changed file cannot be read")
+            .Here(st) => if !(st.kind is .File) { fail bgit.refused("a file is not inside the checkout or no regular file") }
+        }
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+            std.sys.IoError { path: _, kind } => { if kind is .Denied || kind is .NotPermitted { fail bgit.io("a changed file cannot be read") }; continue }
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        let st = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { path: _, kind: _ } => fail bgit.io("a changed file cannot be read") }
+        if !(st.kind is .File) { fail bgit.refused("a file is not inside the checkout or no regular file") }
+        if names is .One && st.nlink > 1 { fail bgit.refused("the file has a second hard link") }
+        if st.len > cap { fail bgit.too_large("a changed file is over 1 GiB") }
+        let out = drained(fd, st.len) catch { std.sys.IoError { path: _, kind: _ } => fail bgit.io("a changed file cannot be read") }
+        let after = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { path: _, kind: _ } => fail bgit.io("a changed file cannot be read") }
+        if out.len() != st.len || sign(after) != sign(st) || after.nlink != st.nlink || !plain_way(top, rel) { continue }
+        if look(path) is .Some(now) { if now.file_id() == st.file_id() { return out } }
+    }
+    fail bgit.busy("a file changed while it was read")
+}
+
+test "MemFs: files of the Git folder" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/g/refs/heads")?
+        std.sys.Fs.write("/g/HEAD", b"ref: refs/heads/a\n")?
+        std.sys.Fs.symlink("/g/HEAD", "/g/link")?
+        std.sys.Fs.symlink("/out", "/g/refs/away")?
+        assert (admin_file("/g/HEAD", 99, .One)? ?? std.bytes.Bytes.new()).len() == 18
+        assert admin_file("/g/none", 9, .One)? is .None && admin_file("/g/refs", 9, .One)? is .None && admin_file("/g/HEAD/x", 9, .One)? is .None
+        assert try { admin_file("/g/link", 99, .Any)?; false } catch { bgit.GitError { code, .. } => code == .Refused }
+        assert try { admin_file("/g/HEAD", 4, .One)?; false } catch { bgit.GitError { code, .. } => code == .TooLarge }
+        assert plain_way("/g", "refs/heads/a") && plain_way("/g", "refs/none/a") && !plain_way("/g", "refs/away/a") && plain_way("/g", "a")
+        assert sig("/g/HEAD") == sig("/g/HEAD") && sig("/g/none") is .None && is_dir("/g/refs") && !is_dir("/g/refs/away")
+    }
+}

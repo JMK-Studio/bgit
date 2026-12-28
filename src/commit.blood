@@ -1,0 +1,130 @@
+namespace bgit.commit
+
+// What a commit says to a reader: who, when and why. A field in an odd form is shown as well as it can be, never refused:
+// one old commit must not hide a whole history.
+
+pub struct Person {
+    pub name: str
+    pub email: str
+    /// Seconds since 1970, and the same in ISO 8601 in the person's own zone; "" when Git could not read it either.
+    pub at: u64
+    pub date: str
+}
+
+pub struct Shown { pub author: Person, pub committer: Person, pub subject: str, pub message: str }
+
+fn two(mut out: std.bytes.Bytes, n: u64) { if n < 10 { out.push_byte('0') }; out.push_u64(n) }
+
+/// ISO 8601 as `%aI` writes it: the time in the person's own zone, which is given as Git writes it (+0130 is 130).
+pub fn iso(at: u64, zone: i64) -> str {
+    let far = if zone < 0 { 0 - zone } else { zone }
+    if at > 250000000000 || far > 9999 { return "" }
+    let minutes = far / 100 * 60 + far % 100
+    let local = at.to_i64() + (if zone < 0 { 0 - minutes } else { minutes }) * 60
+    if local < 0 { return "" }
+    let day = (local / 86400).to_u64()
+    let sec = (local % 86400).to_u64()
+    // Civil date from the days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = day + 719468
+    let era = z / 146097
+    let doe = z % 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    let out = std.bytes.Bytes.new()
+    out.push_u64(year)
+    out.push_byte('-')
+    two(mut out, month)
+    out.push_byte('-')
+    two(mut out, doy - (153 * mp + 2) / 5 + 1)
+    out.push_byte('T')
+    two(mut out, sec / 3600)
+    out.push_byte(':')
+    two(mut out, sec / 60 % 60)
+    out.push_byte(':')
+    two(mut out, sec % 60)
+    if far == 0 { out.push_byte('Z'); return bgit.util.text(out) }
+    out.push_byte(if zone < 0 { '-' } else { '+' })
+    two(mut out, far.to_u64() / 100)
+    out.push_byte(':')
+    two(mut out, far.to_u64() % 100)
+    bgit.util.text(out)
+}
+
+/// Text in the encoding of its commit. Git's default is UTF-8; Latin-1 is the other one that is common.
+fn text(b: [u8], encoding: str) -> str {
+    if encoding != "iso-8859-1" && encoding != "latin1" && encoding != "iso8859-1" { return bgit.util.text(b) }
+    let out = std.bytes.Bytes.new()
+    for c in b { let _ = out.push_scalar(c.to_u32()) }
+    bgit.util.text(out)
+}
+
+/// `Name <mail> seconds zone`.
+fn person(line: [u8], encoding: str) -> Person {
+    let open = bgit.util.find(line, 0, '<')
+    let shut = std.bytes.rfind_byte(line, '>') ?? line.len()
+    let out = Person { name: text(bgit.util.trim(line[..open]), encoding), email: "", at: 0, date: "" }
+    if open >= line.len() || shut >= line.len() || shut < open { return out }
+    out.email = text(line[open + 1..shut], encoding)
+    let rest = bgit.util.trim(line[shut + 1..])
+    let gap = bgit.util.find(rest, 0, ' ')
+    let .Some(at) = bgit.util.decimal(rest[..gap]) else { return out }
+    out.at = at
+    if gap >= rest.len() { out.date = iso(at, 0); return out }
+    let zone = bgit.util.trim(rest[gap..])
+    if zone.len() < 2 || (zone[0] != '+' && zone[0] != '-') { return out }
+    let .Some(z) = bgit.util.decimal(zone[1..]) else { return out }
+    out.date = iso(at, if zone[0] == '-' { 0 - z.to_i64() } else { z.to_i64() })
+    out
+}
+
+pub fn shown(b: [u8]) -> Shown {
+    // Git ends the text at the first NUL.
+    let end = bgit.util.find(b, 0, 0)
+    let author: (u64, u64) = (0, 0)
+    let committer: (u64, u64) = (0, 0)
+    let encoding: str = ""
+    let i: u64 = 0
+    while i < end {
+        let nl = std.num.min(bgit.util.find(b, i, '\n'), end)
+        if nl == i { i += 1; break }
+        if author.1 == 0 && bgit.util.at(b, i, "author ") { author = (i + 7, nl) }
+        if committer.1 == 0 && bgit.util.at(b, i, "committer ") { committer = (i + 10, nl) }
+        if bgit.util.at(b, i, "encoding ") { encoding = std.text.ascii_lower_str(bgit.util.text(b[i + 9..nl])).clone() }
+        i = nl + 1
+    }
+    if i > end { i = end }
+    let message = text(b[i..end], encoding)
+    let m: [u8] = message
+    // format_subject: the lines of the first paragraph, joined by one space.
+    let out = std.bytes.Bytes.new()
+    let started = false
+    let at: u64 = 0
+    while at < m.len() {
+        let nl = bgit.util.find(m, at, '\n')
+        let to = nl
+        while to > at && bgit.util.is_space(m[to - 1]) { to -= 1 }
+        if to == at { if started { break } }
+        else {
+            if started { out.push_byte(' ') }
+            out.push_bytes(m[at..to])
+            started = true
+        }
+        at = nl + 1
+    }
+    Shown { author: person(b[author.0..author.1], encoding), committer: person(b[committer.0..committer.1], encoding), subject: bgit.util.text(out), message }
+}
+
+test "what a commit shows" {
+    let a: str = "0123456789abcdef0123456789abcdef01234567"
+    let head: str = "tree $a\nauthor Åsa B  <a@b> 1700000000 +0130\ncommitter C <c@d> 1700000001 +0000\n"
+    let s = shown("$head\n\n  one \ntwo\t\n\nbody\n")
+    assert s.author.name == "Åsa B" && s.author.email == "a@b" && s.author.date == "2023-11-14T23:43:20+01:30" && s.subject == "  one two"
+    assert s.committer.name == "C" && s.committer.date == "2023-11-14T22:13:21Z" && s.message == "\n  one \ntwo\t\n\nbody\n"
+    assert shown("$head\n").subject == "" && shown("${head}\nx").subject == "x" && shown("${head}\nx\u{0}y").subject == "x"
+    assert iso(0, 0) == "1970-01-01T00:00:00Z" && iso(951782400, -500) == "2000-02-28T19:00:00-05:00" && iso(4102444799, 0) == "2099-12-31T23:59:59Z"
+    assert shown(b"tree x\nauthor J\xf6rg <j> 1 +0000\nencoding ISO-8859-1\n\n\xfcber\n").author.name == "Jörg"
+    for odd in ["", "tree $a", "tree $a\n\nx", "author a <b> x +0000\n\n", "author <b> 1 +0000\n\n", "author a> 1\n", "author a <b> 1 z\n\n"] { let _ = shown(odd) }
+}

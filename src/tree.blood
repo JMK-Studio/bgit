@@ -1,0 +1,126 @@
+namespace bgit.tree
+
+// Tree objects: their entries, the entry at a path, and what differs between two trees.
+
+pub const DIR: u32 = 16384       // 040000
+pub const FILE: u32 = 33188      // 100644
+pub const EXEC: u32 = 33261      // 100755
+pub const LINK: u32 = 40960      // 120000
+pub const GITLINK: u32 = 57344   // 160000
+
+@derive(Copy, Eq)
+pub struct Ent { pub mode: u32, pub oid: bgit.util.Oid }
+
+/// One entry of a tree object: its name is `b[from..to]`, the next entry starts at `next`.
+@derive(Copy)
+pub struct Item { pub ent: Ent, pub from: u64, pub to: u64, pub next: u64 }
+
+fn broken() -> bgit.GitError { bgit.corrupt("a tree object is broken") }
+
+/// canon_mode.
+fn canon(raw: u32) -> u32 {
+    let kind = raw & 61440
+    if kind == 32768 { if raw & 64 != 0 { EXEC } else { FILE } }
+    else if kind == LINK { LINK }
+    else if kind == DIR { DIR }
+    else { GITLINK }
+}
+
+pub fn item(b: [u8], at: u64) -> Item fails { bgit.GitError } {
+    let i = at
+    let mode: u32 = 0
+    while i < b.len() && b[i] >= '0' && b[i] <= '7' && i - at < 7 { mode = (mode << 3) | (b[i] - '0').to_u32(); i += 1 }
+    if i == at || i >= b.len() || b[i] != ' ' { fail broken() }
+    let from = i + 1
+    let to = bgit.util.find(b, from, 0)
+    if to >= b.len() || to == from { fail broken() }
+    let oid = bgit.util.oid_at(b, to + 1)?
+    Item { ent: Ent { mode: canon(mode), oid }, from, to, next: to + 21 }
+}
+
+/// The order of tree entries, which is also the order of full paths: a folder's name counts with a slash behind it.
+pub fn order(a: [u8], a_mode: u32, b: [u8], b_mode: u32) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let c = std.bytes.cmp(a[..n], b[..n])
+    if !(c is .Equal) { return c }
+    let x: u8 = if a.len() > n { a[n] } else if a_mode == DIR { '/' } else { 0 }
+    let y: u8 = if b.len() > n { b[n] } else if b_mode == DIR { '/' } else { 0 }
+    if x == y && a.len() != b.len() { return if a.len() < b.len() { .Less } else { .Greater } }
+    std.Ord.cmp(x, y)
+}
+
+/// Git stops looking at the first later name, so a tree out of order means something else to every command.
+fn after(b: [u8], last: Item, it: Item) fails { bgit.GitError } {
+    if !(order(b[last.from..last.to], last.ent.mode, b[it.from..it.to], it.ent.mode) is .Less) || bgit.util.same(b[last.from..last.to], b[it.from..it.to]) { fail broken() }
+}
+
+/// Reads a whole tree object into `b`: every entry is sound, and they are in order.
+pub fn read(mut s: bgit.odb.Store, tree: bgit.util.Oid, mut b: Vec<u8>) needs { std.sys.Fs } fails { bgit.GitError } {
+    s.want(tree, bgit.odb.TREE, mut b)?
+    let last: Option<Item> = .None
+    let i: u64 = 0
+    while i < b.len() {
+        let it = item(b, i)?
+        if last is .Some(l) { after(b, l, it)? }
+        last = .Some(it)
+        i = it.next
+    }
+}
+
+/// The entry of `path` (never "") below a tree, or none. Every entry on the way is read: Git refuses a broken tree.
+pub fn lookup(mut s: bgit.odb.Store, tree: bgit.util.Oid, path: str) -> Option<Ent> needs { std.sys.Fs } fails { bgit.GitError } {
+    let p: [u8] = path
+    let cur = tree
+    let b: Vec<u8> = []
+    let from: u64 = 0
+    loop {
+        s.want(cur, bgit.odb.TREE, mut b)?
+        let to = bgit.util.find(p, from, '/')
+        let i: u64 = 0
+        let hit: Option<Ent> = .None
+        let last: Option<Item> = .None
+        while i < b.len() {
+            let it = item(b, i)?
+            if last is .Some(l) { after(b, l, it)? }
+            last = .Some(it)
+            if hit is .None && it.to - it.from == to - from && bgit.util.same(b.view_of()[it.from..it.to], p[from..to]) { hit = .Some(it.ent) }
+            i = it.next
+        }
+        let .Some(e) = hit else { return .None }
+        if to >= p.len() { return .Some(e) }
+        if e.mode != DIR { return .None }
+        cur = e.oid
+        from = to + 1
+    }
+}
+
+test "entries" {
+    let b = std.bytes.Bytes.new()
+    let raw = b"01234567890123456789"
+    let o = bgit.util.oid_raw(raw, 0)
+    b.push_str("100664 a b")
+    b.push_byte(0)
+    b.push_bytes(raw)
+    let first = b.len()
+    b.push_str("40000 d")
+    b.push_byte(0)
+    b.push_bytes(raw)
+    let x = item(b, 0)?
+    assert x.ent.mode == FILE && x.next == first && x.ent.oid == o && bgit.util.text(b.view_of()[x.from..x.to]) == "a b"
+    assert item(b, first)?.ent.mode == DIR
+    for cut in [0u64, 3, 7, 9, 12, 30] { assert try { item(b.view_of()[..cut], 0)?; false } catch { bgit.GitError { .. } => true } }
+}
+
+test "the order of names" {
+    let b = std.bytes.Bytes.new()
+    for name in ["40000 a", "100644 a.c", "40000 a0"] { b.push_str(name); b.push_byte(0); b.push_bytes([0u8; 20]) }
+    let one = item(b, 0)?
+    let two = item(b, one.next)?
+    let three = item(b, two.next)?
+    assert try { after(b, one, two)?; false } catch { bgit.GitError { .. } => true }
+    assert try { after(b, one, one)?; false } catch { bgit.GitError { .. } => true }
+    after(b, two, one)?
+    after(b, one, three)?
+    assert order("a", FILE, "a.c", FILE) is .Less && order("a", DIR, "a.c", FILE) is .Greater && order("a", DIR, "a0", FILE) is .Less
+    assert order("a", DIR, "a", DIR) is .Equal && order("a", FILE, "a", DIR) is .Less && order("b", FILE, "a", DIR) is .Greater
+}

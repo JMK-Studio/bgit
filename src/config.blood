@@ -1,0 +1,233 @@
+namespace bgit.config
+
+// The repository's own Git config. System and user config do not count: an answer depends on the repository alone. A setting
+// that would change an answer in a way that bgit does not follow is an error for the calls that it matters to.
+
+pub struct Entry {
+    /// Section and name in lower case, the subsection as it is written: `remote.Origin.fetch`.
+    pub key: str
+    pub value: str
+    /// A name without `=`, which is true as a boolean.
+    pub bare: bool
+}
+
+/// core.autocrlf, or what the attributes say of line ends.
+@derive(Copy, Eq)
+pub enum Eol { Keep, Text, Auto }
+
+pub struct Conf {
+    pub entries: Vec<Entry>
+    pub icase: bool
+    /// core.precomposeunicode: names from the disk are composed before they are compared.
+    pub unicode: bool
+    /// core.filemode: the executable bit counts.
+    pub modes: bool
+    /// core.trustctime and core.checkStat.
+    pub ctime: bool
+    pub minimal: bool
+    pub eol: Eol
+    pub bare: bool
+    pub histogram: bool
+    pub worktree: Option<str>
+    /// extensions.worktreeConfig: config.worktree counts too.
+    pub per_worktree: bool
+    /// Settings that a comparison with the checkout cannot follow.
+    pub odd: Vec<str>
+}
+
+pub fn plain() -> Conf {
+    Conf { entries: [], icase: false, unicode: false, modes: true, ctime: true, minimal: false, eol: .Keep, bare: false, histogram: false, worktree: .None, per_worktree: false, odd: [] }
+}
+
+fn broken() -> bgit.GitError { bgit.corrupt("the Git config is broken") }
+
+fn is_name(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || bgit.util.is_digit(c) || c == '-' }
+
+fn past(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r') { i += 1 }
+    i
+}
+
+/// `[section]`, `[section "sub"]` or `[section.sub]` at `at`: the key prefix with its dot, and the end.
+fn section(b: [u8], at: u64) -> (str, u64) fails { bgit.GitError } {
+    let out = std.bytes.Bytes.new()
+    let i = at + 1
+    while i < b.len() && (is_name(b[i]) || b[i] == '.') { out.push_byte(bgit.util.low(b[i])); i += 1 }
+    if out.len() == 0 || i >= b.len() { fail broken() }
+    if b[i] == ' ' || b[i] == '\t' {
+        i = past(b, i)
+        if i >= b.len() || b[i] != '"' { fail broken() }
+        i += 1
+        out.push_byte('.')
+        loop {
+            if i >= b.len() || b[i] == '\n' { fail broken() }
+            if b[i] == '"' { break }
+            if b[i] == '\\' { i += 1; if i >= b.len() || b[i] == '\n' { fail broken() } }
+            out.push_byte(b[i])
+            i += 1
+        }
+        i += 1
+    }
+    if i >= b.len() || b[i] != ']' { fail broken() }
+    out.push_byte('.')
+    (bgit.util.name(out)?, i + 1)
+}
+
+/// The value at `at`, up to the end of its line, and where the next line starts.
+fn value(b: [u8], at: u64) -> (str, u64) fails { bgit.GitError } {
+    let out = std.bytes.Bytes.new()
+    let quoted = false
+    let gap: u64 = 0
+    let i = past(b, at)
+    while i < b.len() && b[i] != '\n' {
+        let c = b[i]
+        if !quoted && (c == ' ' || c == '\t' || c == '\r') { if out.len() > 0 { gap += 1 }; i += 1; continue }
+        if !quoted && (c == ';' || c == '#') { i = bgit.util.find(b, i, '\n'); break }
+        while gap > 0 { out.push_byte(' '); gap -= 1 }
+        if c == '"' { quoted = !quoted; i += 1; continue }
+        if c != '\\' { out.push_byte(c); i += 1; continue }
+        i += 1
+        if i < b.len() && b[i] == '\r' && i + 1 < b.len() && b[i + 1] == '\n' { i += 1 }
+        if i >= b.len() { fail broken() }
+        let e = b[i]
+        if e == '\n' { i += 1; continue }
+        if e == 'n' { out.push_byte('\n') }
+        else if e == 't' { out.push_byte('\t') }
+        else if e == 'b' { out.push_byte(8) }
+        else if e == '\\' || e == '"' { out.push_byte(e) }
+        else { fail broken() }
+        i += 1
+    }
+    if quoted { fail broken() }
+    (bgit.util.name(out)?, i + 1)
+}
+
+pub fn parse(b: [u8], mut into: Vec<Entry>) fails { bgit.GitError } {
+    let i: u64 = if bgit.util.at(b, 0, "\u{FEFF}") { 3 } else { 0 }
+    let prefix: str = ""
+    while i < b.len() {
+        let c = b[i]
+        if bgit.util.is_space(c) { i += 1; continue }
+        if c == '#' || c == ';' { i = bgit.util.find(b, i, '\n'); continue }
+        if c == '[' {
+            let (head, next) = section(b, i)?
+            prefix = head
+            i = next
+            continue
+        }
+        if !is_name(c) || bgit.util.is_digit(c) || c == '-' || prefix.len() == 0 { fail broken() }
+        let word = std.bytes.Bytes.new()
+        while i < b.len() && is_name(b[i]) { word.push_byte(bgit.util.low(b[i])); i += 1 }
+        i = past(b, i)
+        let key = "$prefix${bgit.util.text(word)}"
+        if i >= b.len() || b[i] == '\n' || b[i] == '#' || b[i] == ';' {
+            into.push(Entry { key, value: "", bare: true })
+            continue
+        }
+        if b[i] != '=' { fail broken() }
+        let (text, next) = value(b, i + 1)?
+        into.push(Entry { key, value: text, bare: false })
+        i = next
+    }
+}
+
+/// A Git boolean.
+fn truth(e: Entry) -> bool fails { bgit.GitError } {
+    if e.bare { return true }
+    let low = std.text.ascii_lower_str(e.value)
+    if low == "true" || low == "yes" || low == "on" { return true }
+    if low == "false" || low == "no" || low == "off" || low == "" { return false }
+    let .Some(n) = bgit.util.decimal(e.value) else { fail bgit.corrupt("the Git config has a bad boolean: ${e.key}") }
+    n != 0
+}
+
+/// What one setting means for the answers. Most mean nothing.
+fn judge(e: Entry, mut c: Conf) fails { bgit.GitError } {
+    let k: view str = e.key
+    let low = std.text.ascii_lower_str(e.value).clone()
+    if k == "core.repositoryformatversion" { if e.value != "0" && e.value != "1" { fail bgit.unsupported("the repository has an unknown format version") }; return }
+    if k == "extensions.worktreeconfig" { c.per_worktree = truth(e)?; return }
+    if k == "extensions.objectformat" || k == "extensions.compatobjectformat" { if low != "sha1" { fail bgit.unsupported("the repository uses SHA-256") }; return }
+    if k == "extensions.refstorage" { if low != "files" { fail bgit.unsupported("the repository keeps its refs in reftable") }; return }
+    if k == "core.ignorecase" { c.icase = truth(e)?; return }
+    if k == "core.precomposeunicode" { c.unicode = truth(e)?; return }
+    if k == "core.filemode" { c.modes = truth(e)?; return }
+    if k == "core.trustctime" { c.ctime = truth(e)?; return }
+    if k == "core.checkstat" { c.minimal = low == "minimal"; return }
+    if k == "core.bare" { c.bare = truth(e)?; return }
+    if k == "core.worktree" { c.worktree = .Some(e.value.clone()); return }
+    if k == "core.autocrlf" { c.eol = if low == "input" || truth(e)? { .Auto } else { .Keep }; return }
+    if k == "diff.algorithm" {
+        c.histogram = low == "histogram"
+        if low != "histogram" && low != "myers" && low != "default" { c.odd.push("diff.algorithm is ${e.value}") }
+        return
+    }
+    if k == "core.symlinks" { if !truth(e)? { c.odd.push("core.symlinks is off") }; return }
+    if k == "core.excludesfile" || k == "core.attributesfile" { c.odd.push("$k names a file outside the repository's own"); return }
+    if k == "include.path" || k.starts_with("includeif.") { c.odd.push("the config includes another file") }
+}
+
+pub fn load(gitdir: str, common: str) -> Conf needs { std.sys.Fs } fails { bgit.GitError } {
+    let c = plain()
+    let raw = bgit.disk.admin_file("$common/config", 1 << 22, .Any)?
+    if raw is .Some(b) { parse(b, mut c.entries)? }
+    let first = c.entries.clone()
+    for e in first { judge(e, mut c)? }
+    if c.per_worktree {
+        let more: Vec<Entry> = []
+        let own = bgit.disk.admin_file("$gitdir/config.worktree", 1 << 22, .Any)?
+        if own is .Some(b) { parse(b, mut more)? }
+        for e in more { judge(e, mut c)? }
+        c.entries.append_move(move more)
+    }
+    c
+}
+
+/// Fail when a setting stands in the way of a comparison with the checkout.
+pub fn Conf.follow(c: Conf) fails { bgit.GitError } { if c.odd.len() > 0 { fail bgit.unsupported("the Git config has a setting that bgit does not follow: ${c.odd[0]}") } }
+
+/// Every value of `key`, in order.
+pub fn Conf.all(c: Conf, key: str) -> Vec<str> { [e.value.clone() for e in c.entries if e.key == key] }
+
+pub fn Conf.has(c: Conf, key: str) -> bool { c.entries.any { e => e.key == key } }
+
+/// `diff.<name>.binary`, when it is a boolean.
+pub fn Conf.driver_binary(c: Conf, name: str) -> Option<bool> {
+    let out: Option<bool> = .None
+    for e in c.entries { if e.key == "diff.$name.binary" { out = try { Option.Some(truth(e)?) } catch { bgit.GitError { .. } => .None } } }
+    out
+}
+
+test "config syntax" {
+    let v: Vec<Entry> = []
+    parse(b"[core]\n\tbare = false ; no\n  Editor = \"a  b\" c\\\n d\n[remote \"Or\\\"igin\"]\n\turl = x#y\n fetch = +refs/heads/*:refs/remotes/o/*\n[a.B]\nflag\n", mut v)?
+    let got: Vec<str> = ["${e.key}=${e.value}/${e.bare}" for e in v]
+    assert got == ["core.bare=false/false", "core.editor=a  b c d/false", "remote.Or\"igin.url=x/false",
+                   "remote.Or\"igin.fetch=+refs/heads/*:refs/remotes/o/*/false", "a.b.flag=/true"]
+    for bad in ["[core\n", "x = 1\n", "[a]\n1x = 2\n", "[a]\nb = \"c\n", "[a]\nb = \\q\n", "[a \"b\n\"]\n", "[]\n", "[a]\nb c\n"] {
+        let w: Vec<Entry> = []
+        assert try { parse(bad, mut w)?; false } catch { bgit.GitError { .. } => true }
+    }
+}
+
+priv fn read(text: str) -> Conf fails { bgit.GitError } {
+    let v: Vec<Entry> = []
+    parse(text, mut v)?
+    let c = plain()
+    for e in v { judge(e, mut c)? }
+    c
+}
+
+test "settings" {
+    let c = read("[core]\nbare=false\nfilemode=0\nignorecase\nautocrlf=input\n[diff]\nalgorithm=histogram\n[user]\nname=x\n[mine]\nx=y\n[extensions]\nworktreeConfig=true\nobjectformat=sha1\n")?
+    assert c.icase && !c.modes && c.eol == .Auto && c.histogram && c.per_worktree && !c.bare && c.odd.len() == 0
+    c.follow()?
+    for text in ["[core]\nsymlinks=no", "[include]\npath=x", "[includeIf \"gitdir:x\"]\npath=y", "[diff]\nalgorithm=patience", "[core]\nexcludesfile=/x"] {
+        let d = read(text)?
+        assert try { d.follow()?; false } catch { bgit.GitError { code, .. } => code == .Unsupported }
+    }
+    for text in ["[extensions]\nobjectformat=sha256", "[extensions]\nrefstorage=reftable", "[core]\nrepositoryformatversion=2", "[core]\nbare=perhaps"] {
+        assert try { let _ = read(text)?; false } catch { bgit.GitError { .. } => true }
+    }
+}

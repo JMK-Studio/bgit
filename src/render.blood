@@ -1,0 +1,268 @@
+namespace bgit.render
+
+// The answers as text and as JSON. The text is what Git prints for the same question where Git has such a format.
+
+fn line_path(mut out: std.bytes.Bytes, path: str) { bgit.util.push_quoted(mut out, path); out.push_byte('\n') }
+
+/// `git status` puts a path with a space in quotes too.
+fn status_path(mut out: std.bytes.Bytes, path: str) {
+    let q = std.bytes.Bytes.new()
+    bgit.util.push_quoted(mut q, path)
+    if q.byte(0) != '"' && path.contains(" ") { out.push_byte('"'); out.push_bytes(q); out.push_byte('"') } else { out.push_bytes(q) }
+    out.push_byte('\n')
+}
+
+fn opt(mut w: bgit.json.Writer, k: str, v: Option<str>) { w.key(k); if v is .Some(s) { w.str(s) } else { w.null() } }
+
+// ---- status ---------------------------------------------------------------------------------------------------------------
+
+/// `git status --porcelain --branch`.
+pub fn status_text(s: bgit.Status, mut out: std.bytes.Bytes) {
+    out.push_str("## ")
+    if s.branch is .Some(name) {
+        if s.head is .None { out.push_str("No commits yet on ") }
+        out.push_str(name)
+        if s.upstream is .Some(u) {
+            out.push_str("...${u.name}")
+            if u.gone { out.push_str(" [gone]") }
+            else if u.ahead > 0 && u.behind > 0 { out.push_str(" [ahead ${u.ahead}, behind ${u.behind}]") }
+            else if u.ahead > 0 { out.push_str(" [ahead ${u.ahead}]") }
+            else if u.behind > 0 { out.push_str(" [behind ${u.behind}]") }
+        }
+    } else { out.push_str("HEAD (no branch)") }
+    out.push_byte('\n')
+    for e in s.entries { out.push_str(e.code); out.push_byte(' '); status_path(mut out, e.path) }
+    for p in s.untracked { out.push_str("?? "); status_path(mut out, p) }
+}
+
+pub fn status_json(s: bgit.Status, mut w: bgit.json.Writer) {
+    w.open('{')
+    opt(mut w, "branch", s.branch)
+    w.oid("head", s.head)
+    w.key("upstream")
+    if s.upstream is .Some(u) { w.open('{'); w.kv("name", u.name); w.kb("gone", u.gone); w.kn("ahead", u.ahead); w.kn("behind", u.behind); w.close('}') } else { w.null() }
+    w.kb("clean", s.is_clean())
+    w.key("entries")
+    w.open('[')
+    for e in s.entries { w.open('{'); w.kv("status", e.code); w.kv("path", e.path); w.close('}') }
+    for p in s.untracked { w.open('{'); w.kv("status", "??"); w.kv("path", p); w.close('}') }
+    w.close(']')
+    w.kn("count", s.entries.len() + s.untracked.len())
+    w.close('}')
+}
+
+// ---- log and show ------------------------------------------------------------------------------------------------------------
+
+/// Id, date, author and subject with tabs between them.
+pub fn log_text(l: bgit.Log, mut out: std.bytes.Bytes) {
+    for c in l.commits { c.oid.push_hex(mut out); out.push_str("\t${c.date}\t${c.author}\t${c.subject}\n") }
+}
+
+fn oids(mut w: bgit.json.Writer, k: str, list: Vec<bgit.util.Oid>) { w.key(k); w.open('['); for o in list { w.str(o.hex()) }; w.close(']') }
+
+pub fn log_json(l: bgit.Log, mut w: bgit.json.Writer) {
+    w.open('{')
+    w.oid("tip", .Some(l.tip))
+    w.oid("base", l.base)
+    w.key("commits")
+    w.open('[')
+    for c in l.commits {
+        w.open('{')
+        w.kv("sha", c.oid.hex())
+        oids(mut w, "parents", c.parents)
+        w.kv("author", c.author)
+        w.kv("email", c.email)
+        w.kv("date", c.date)
+        w.kv("subject", c.subject)
+        w.close('}')
+    }
+    w.close(']')
+    w.kn("count", l.commits.len())
+    w.kb("truncated", l.truncated)
+    w.close('}')
+}
+
+fn withheld_text(list: Vec<bgit.Withheld>, mut out: std.bytes.Bytes) { for x in list { out.push_str("# withheld (${x.why}): "); line_path(mut out, x.path) } }
+
+fn withheld_json(list: Vec<bgit.Withheld>, mut w: bgit.json.Writer) {
+    w.key("withheld")
+    w.open('[')
+    for x in list { w.open('{'); w.kv("path", x.path); w.kv("why", x.why); w.close('}') }
+    w.close(']')
+}
+
+pub fn show_text(s: bgit.Shown, mut out: std.bytes.Bytes) {
+    out.push_str("commit ${s.oid.hex()}\n")
+    if s.parents.len() > 1 { out.push_str("Merge:"); for p in s.parents { out.push_str(" ${p.hex()}") }; out.push_byte('\n') }
+    out.push_str("Author: ${s.text.author.name} <${s.text.author.email}>\nDate:   ${s.text.author.date}\n\n")
+    let message = s.text.message.trim()
+    for line in message.split("\n") { out.push_str(if line.len() > 0 { "    $line\n" } else { "\n" }) }
+    out.push_byte('\n')
+    out.push_bytes(s.diff.patch)
+    withheld_text(s.diff.withheld, mut out)
+}
+
+pub fn show_json(s: bgit.Shown, mut w: bgit.json.Writer) {
+    w.open('{')
+    w.kv("sha", s.oid.hex())
+    w.kv("tree", s.tree.hex())
+    oids(mut w, "parents", s.parents)
+    w.kv("author", s.text.author.name)
+    w.kv("email", s.text.author.email)
+    w.kv("date", s.text.author.date)
+    w.kv("committer", s.text.committer.name)
+    w.kv("committer_date", s.text.committer.date)
+    w.kv("subject", s.text.subject)
+    w.kv("message", s.text.message)
+    w.key("diff")
+    diff_json(s.diff, mut w)
+    w.close('}')
+}
+
+pub fn file_json(f: bgit.File, mut w: bgit.json.Writer) {
+    w.open('{')
+    w.kv("path", f.path)
+    w.kv("oid", f.oid.hex())
+    w.kb("executable", f.mode == bgit.tree.EXEC)
+    w.kb("symlink", f.mode == bgit.tree.LINK)
+    w.kn("size", f.data.len())
+    w.content(f.data)
+    w.close('}')
+}
+
+// ---- diffs --------------------------------------------------------------------------------------------------------------------
+
+pub fn diff_text(d: bgit.Diff, mut out: std.bytes.Bytes) { out.push_bytes(d.patch); withheld_text(d.withheld, mut out) }
+
+pub fn diff_json(d: bgit.Diff, mut w: bgit.json.Writer) {
+    w.open('{')
+    w.content(d.patch)
+    withheld_json(d.withheld, mut w)
+    w.close('}')
+}
+
+/// `git diff --numstat`; the counts of a withheld file are question marks.
+pub fn stat_text(d: bgit.DiffStat, mut out: std.bytes.Bytes) {
+    for f in d.files {
+        if !(f.withheld is .None) { out.push_str("?\t?\t") } else if f.binary { out.push_str("-\t-\t") } else { out.push_str("${f.added}\t${f.deleted}\t") }
+        line_path(mut out, f.path)
+    }
+}
+
+pub fn stat_json(d: bgit.DiffStat, mut w: bgit.json.Writer) {
+    w.open('{')
+    w.key("files")
+    w.open('[')
+    for f in d.files {
+        w.open('{')
+        w.kv("status", f.status)
+        w.kv("path", f.path)
+        if f.withheld is .Some(why) { w.kv("withheld", why) } else if f.binary { w.kb("binary", true) } else { w.kn("added", f.added); w.kn("deleted", f.deleted) }
+        w.close('}')
+    }
+    w.close(']')
+    w.kn("count", d.files.len())
+    w.kn("insertions", d.insertions)
+    w.kn("deletions", d.deletions)
+    w.close('}')
+}
+
+pub fn changed_text(list: Vec<bgit.Changed>, mut out: std.bytes.Bytes) { for c in list { out.push_str(c.status); out.push_byte('\t'); line_path(mut out, c.path) } }
+
+pub fn changed_json(list: Vec<bgit.Changed>, mut w: bgit.json.Writer) {
+    w.open('{')
+    w.key("files")
+    w.open('[')
+    for c in list { w.open('{'); w.kv("status", c.status); w.kv("path", c.path); w.close('}') }
+    w.close(']')
+    w.kn("count", list.len())
+    w.close('}')
+}
+
+// ---- refs ---------------------------------------------------------------------------------------------------------------------
+
+/// `git show-ref` with the same order: id and full name.
+pub fn refs_text(list: Vec<bgit.refs.Named>, mut out: std.bytes.Bytes) { for n in list { n.oid.push_hex(mut out); out.push_byte(' '); out.push_str(n.name); out.push_byte('\n') } }
+
+pub fn refs_json(h: bgit.refs.Head, list: Vec<bgit.refs.Named>, mut w: bgit.json.Writer) {
+    w.open('{')
+    w.key("head")
+    w.open('{')
+    opt(mut w, "ref", h.branch)
+    w.oid("sha", h.oid)
+    w.close('}')
+    w.key("refs")
+    w.open('[')
+    for n in list { w.open('{'); w.kv("name", n.name); w.kv("sha", n.oid.hex()); if n.peeled is .Some(p) { w.kv("peeled", p.hex()) }; w.close('}') }
+    w.close(']')
+    w.kn("count", list.len())
+    w.close('}')
+}
+
+// ---- merging --------------------------------------------------------------------------------------------------------------------
+
+pub fn bases_text(list: Vec<bgit.util.Oid>, mut out: std.bytes.Bytes) { for o in list { o.push_hex(mut out); out.push_byte('\n') } }
+
+pub fn bases_json(list: Vec<bgit.util.Oid>, mut w: bgit.json.Writer) {
+    w.open('{')
+    w.oid("merge_base", if list.len() > 0 { .Some(list[0]) } else { .None })
+    oids(mut w, "all", list)
+    w.close('}')
+}
+
+/// The tree on the first line, then one line for each conflict: its kind and its path.
+pub fn merge_text(m: bgit.merge_tree.Merge, mut out: std.bytes.Bytes) {
+    out.push_str("${m.tree.hex()}\n")
+    for c in m.conflicts { out.push_str(c.kind.slug()); out.push_byte('\t'); line_path(mut out, c.path) }
+}
+
+fn version(mut w: bgit.json.Writer, k: str, e: bgit.tree.Ent) { w.oid(k, if e.mode == 0 { .None } else { .Some(e.oid) }) }
+
+pub fn merge_json(m: bgit.merge_tree.Merge, mut w: bgit.json.Writer) {
+    w.open('{')
+    w.kb("clean", m.is_clean())
+    w.kv("tree", m.tree.hex())
+    oids(mut w, "merge_bases", m.bases)
+    w.key("conflicts")
+    w.open('[')
+    for c in m.conflicts {
+        w.open('{')
+        w.kv("kind", c.kind.slug())
+        w.kv("path", c.path)
+        version(mut w, "base", c.base)
+        version(mut w, "ours", c.ours)
+        version(mut w, "theirs", c.theirs)
+        w.kn("hunks", c.hunks)
+        if c.moved.len() > 0 { w.key("moved_to"); w.open('['); for p in c.moved { w.str(p) }; w.close(']') }
+        w.close('}')
+    }
+    w.close(']')
+    w.key("merged")
+    w.open('[')
+    for p in m.merged { w.str(p) }
+    w.close(']')
+    w.kb("renames_detected", false)
+    w.close('}')
+}
+
+pub fn error_json(e: bgit.GitError, mut w: bgit.json.Writer) {
+    w.open('{')
+    w.key("error")
+    w.open('{')
+    w.kv("code", e.code.slug())
+    w.kv("message", e.message)
+    w.close('}')
+    w.close('}')
+}
+
+test "text formats" {
+    let out = std.bytes.Bytes.new()
+    let s = bgit.Status { branch: .Some("a"), head: .Some(bgit.util.zero()), upstream: .Some(bgit.Upstream { name: "o/a", gone: false, ahead: 1, behind: 2 }),
+                          entries: [bgit.StatusEntry { code: " M", path: "x y" }], untracked: ["é"] }
+    status_text(s, mut out)
+    assert bgit.util.text(out) == "## a...o/a [ahead 1, behind 2]\n M \"x y\"\n?? \"\\303\\251\"\n"
+    let w = bgit.json.writer()
+    status_json(s, mut w)
+    let v = std.json.Value.parse(bgit.util.text(w.b))?
+    assert v.is_object()
+}

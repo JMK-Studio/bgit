@@ -1,0 +1,511 @@
+namespace bgit
+
+// The library: open a repository, ask, close it. A `Repo` that stays open answers the next question from what it has read,
+// and looks first whether a file has changed. Nothing is written and no program is started: the package has `caps: [.Fs]`.
+
+pub struct Options {
+    /// The folder with the user's `git/ignore` and `git/attributes`: `XDG_CONFIG_HOME` or ~/.config. "" leaves them out.
+    pub settings: str = ""
+    /// Files whose content is never given away (`.env`, keys, credentials). `.None` turns the fence off.
+    pub fence: Option<bsafe.fence.FencePolicy> = Option.Some(bsafe.fence.FencePolicy {})
+}
+
+pub linear struct Repo {
+    pub place: bgit.repo.Place
+    options: Options
+    store: bgit.odb.Store
+    graph: bgit.graph.Graph
+    refs: bgit.refs.Refs
+    index: bgit.index.Index
+    conf: bgit.config.Conf
+}
+
+/// Open the repository that `path` lies in.
+pub fn open(path: str, move options: Options) -> Repo needs { std.sys.Fs } fails { GitError } {
+    let place = bgit.repo.find(path)?
+    let conf = bgit.config.load(place.gitdir, place.common)?
+    Repo { store: bgit.odb.store(place.root, place.common), graph: bgit.graph.graph(), refs: bgit.refs.refs(place.gitdir, place.common),
+           index: bgit.index.index(), conf: move conf, options: move options, place: move place }
+}
+
+pub fn close(move r: Repo) {
+    let Repo { place: _, options: _, store, graph, refs: _, index: _, conf: _ } = move r
+    bgit.odb.close(move store)
+    bgit.graph.close(move graph)
+}
+
+/// Before each question: see what has changed on the disk since the last one.
+fn begin(mut r: Repo) needs { std.sys.Fs } fails { GitError } {
+    r.conf = bgit.config.load(r.place.gitdir, r.place.common)?
+    let _ = r.store.scan()?
+    let swaps: Map<bgit.util.Oid, bgit.util.Oid> = Map.new()
+    for n in r.refs.all("refs/replace")? { if bgit.util.oid_hex(bgit.util.base(n.name), 0) is .Some(o) { swaps.insert(o, n.oid) } }
+    let swapped = swaps.len() > 0 || r.store.swaps.len() > 0
+    r.store.swaps = move swaps
+    r.graph.open(r.place.common, swapped)?
+}
+
+fn checkout(r: Repo) fails { GitError } { if r.place.top.len() == 0 { fail bad_args("a bare repository has no checkout") } }
+
+fn view_of(mut r: Repo) -> bgit.work.Tree needs { std.sys.Fs } fails { GitError } {
+    r.index.open(r.place.gitdir)?
+    bgit.work.tree(r.place.top, r.place.common, r.options.settings, r.conf.clone(), r.options.fence, r.index, mut r.store)?
+}
+
+fn algorithm(r: Repo) -> bgit.xdiff.Algorithm { if r.conf.histogram { .Histogram } else { .Myers } }
+
+// ---- revisions and refs ---------------------------------------------------------------------------------------------------
+
+fn commit(mut r: Repo, rev: str) -> bgit.util.Oid needs { std.sys.Fs } fails { GitError } {
+    let b: [u8] = rev
+    if b.len() == 0 || b.len() > 1024 || b[0] == '-' { fail bad_args("a revision is empty, too long or starts with a dash") }
+    for c in b { if c < 32 || c == 127 { fail bad_args("a revision holds a control character") } }
+    let plain: str = if rev.ends_with("^{commit}") { rev[..rev.len() - 9].clone() } else if rev.ends_with("^{}") { rev[..rev.len() - 3].clone() } else { rev.clone() }
+    if r.graph.name(mut r.store, mut r.refs, plain)? is .Some(o) { return o }
+    fail not_found("$rev names no commit")
+}
+
+/// The commit that a revision names: a full or short id, a ref, `HEAD~2`, `v1^`, `HEAD^2`.
+pub fn Repo.resolve(mut r: Repo, rev: str) -> bgit.util.Oid needs { std.sys.Fs } fails { GitError } {
+    begin(mut r)?
+    commit(mut r, rev)?
+}
+
+/// The branch that is checked out (full ref name, none when HEAD is detached) and its commit (none before the first one).
+pub fn Repo.head(mut r: Repo) -> bgit.refs.Head needs { std.sys.Fs } fails { GitError } { r.refs.head()? }
+
+/// Every ref below `folder`: "refs" for all, "refs/heads", "refs/tags". Sorted by name. `peeled` is what an annotated tag leads to.
+pub fn Repo.refs(mut r: Repo, folder: str) -> Vec<bgit.refs.Named> needs { std.sys.Fs } fails { GitError } {
+    if folder != "refs" && (!folder.starts_with("refs/") || !bgit.refs.valid(folder)) { fail bad_args("a folder of refs starts with refs/") }
+    let out = r.refs.all(folder)?
+    for i in 0..out.len() { if out[i].loose && out[i].name.starts_with("refs/tags/") { out[i].peeled = bgit.graph.under_tag(mut r.store, out[i].oid)? } }
+    out
+}
+
+/// How often this `Repo` has read packed-refs: once, for as long as the file does not change.
+pub fn Repo.ref_loads(r: Repo) -> u64 { r.refs.loads }
+
+// ---- history --------------------------------------------------------------------------------------------------------------
+
+pub struct LogOptions {
+    pub tip: str = "HEAD"
+    /// Leave out what this revision reaches: `base..tip`.
+    pub base: Option<str> = .None
+    /// Only commits that change one of these files or folders.
+    pub paths: Vec<str> = []
+    pub limit: u64 = 50
+}
+
+pub struct LogEntry { pub oid: bgit.util.Oid, pub parents: Vec<bgit.util.Oid>, pub author: str, pub email: str, pub date: str, pub subject: str }
+
+pub struct Log { pub tip: bgit.util.Oid, pub base: Option<bgit.util.Oid>, pub commits: Vec<LogEntry>, pub truncated: bool }
+
+/// `git log`, the newest commit first.
+pub fn Repo.log(mut r: Repo, o: LogOptions) -> Log needs { std.sys.Fs } fails { GitError } {
+    begin(mut r)?
+    let spec = bgit.spec.from_paths(o.paths)?
+    let tip = commit(mut r, o.tip)?
+    let base: Option<bgit.util.Oid> = if o.base is .Some(rev) { .Some(commit(mut r, rev)?) } else { .None }
+    let most = if o.limit < std.u32.MAX.to_u64() { o.limit + 1 } else { o.limit }
+    let found = r.graph.log(mut r.store, tip, base, spec.paths, most)?
+    let commits: Vec<LogEntry> = []
+    let b: Vec<u8> = []
+    for oid in found {
+        if commits.len() == o.limit { break }
+        r.store.want(oid, bgit.odb.COMMIT, mut b)?
+        let c = bgit.commit.shown(b)
+        commits.push(LogEntry { oid, parents: bgit.graph.decode(b)?.parents.clone(), author: c.author.name.clone(), email: c.author.email.clone(), date: c.author.date.clone(), subject: c.subject.clone() })
+    }
+    Log { tip, base, commits, truncated: found.len() > o.limit }
+}
+
+/// `git merge-base --all`: the best common ancestors, the newest first; empty for unrelated histories.
+pub fn Repo.merge_bases(mut r: Repo, left: str, right: str) -> Vec<bgit.util.Oid> needs { std.sys.Fs } fails { GitError } {
+    begin(mut r)?
+    let a = commit(mut r, left)?
+    let b = commit(mut r, right)?
+    r.graph.merge_bases(mut r.store, a, b)?
+}
+
+/// `git merge-base`: the first of `merge_bases`.
+pub fn Repo.merge_base(mut r: Repo, left: str, right: str) -> Option<bgit.util.Oid> needs { std.sys.Fs } fails { GitError } {
+    let all = r.merge_bases(left, right)?
+    if all.len() > 0 { .Some(all[0]) } else { .None }
+}
+
+/// How many commits only `left` reaches, and how many only `right`.
+pub fn Repo.ahead_behind(mut r: Repo, left: str, right: str) -> (u64, u64) needs { std.sys.Fs } fails { GitError } {
+    begin(mut r)?
+    let a = commit(mut r, left)?
+    let b = commit(mut r, right)?
+    r.graph.apart(mut r.store, a, b)?
+}
+
+// ---- merging in memory ------------------------------------------------------------------------------------------------------
+
+fn rules(mut r: Repo) -> bgit.merge_tree.Rules needs { std.sys.Fs } fails { GitError } {
+    let t = view_of(mut r)?
+    bgit.merge_tree.Rules { attrs: move t.attrs, conf: move t.conf }
+}
+
+/// Merge two commits over their merge base in memory, as `git merge-tree --write-tree -X no-renames ours theirs` does.
+/// Nothing reaches the disk. The names stand on the conflict markers of the result. Commits without a common ancestor are
+/// `Refused`.
+pub fn Repo.merge_tree(mut r: Repo, ours: str, theirs: str) -> bgit.merge_tree.Merge needs { std.sys.Fs } fails { GitError } { merge(mut r, ours, theirs, false)? }
+
+/// `merge_tree` that also merges commits without a common ancestor, as `--allow-unrelated-histories` does.
+pub fn Repo.merge_tree_unrelated(mut r: Repo, ours: str, theirs: str) -> bgit.merge_tree.Merge needs { std.sys.Fs } fails { GitError } { merge(mut r, ours, theirs, true)? }
+
+fn merge(mut r: Repo, ours: str, theirs: str, unrelated: bool) -> bgit.merge_tree.Merge needs { std.sys.Fs } fails { GitError } {
+    begin(mut r)?
+    let a = commit(mut r, ours)?
+    let b = commit(mut r, theirs)?
+    let how = rules(mut r)?
+    bgit.merge_tree.commits(mut r.store, mut r.graph, mut how, a, b, (ours.clone(), theirs.clone()), unrelated)?
+}
+
+/// The same over a merge base of the caller's choice.
+pub fn Repo.merge_tree_over(mut r: Repo, base: str, ours: str, theirs: str) -> bgit.merge_tree.Merge needs { std.sys.Fs } fails { GitError } {
+    begin(mut r)?
+    let o = commit(mut r, base)?
+    let a = commit(mut r, ours)?
+    let b = commit(mut r, theirs)?
+    let how = rules(mut r)?
+    r.store.forget()
+    let t0 = r.graph.tree(mut r.store, o)?
+    let t1 = r.graph.tree(mut r.store, a)?
+    let t2 = r.graph.tree(mut r.store, b)?
+    bgit.merge_tree.Merge { bases: [o], ..bgit.merge_tree.trees(mut r.store, mut how, t0, t1, t2, (ours.clone(), theirs.clone()), 0)? }
+}
+
+/// The file at `path` in a tree, such as the tree of a merge: its mode, its id and its content. None when no file is there.
+pub fn Repo.file_in(mut r: Repo, tree: bgit.util.Oid, path: str) -> Option<File> needs { std.sys.Fs } fails { GitError } {
+    let at = one_path(path)?
+    if barred(r, at) is .Some(why) { fail refused("behind the fence: $why") }
+    let .Some(e) = bgit.tree.lookup(mut r.store, tree, at)? else { return .None }
+    if e.mode == bgit.tree.DIR || e.mode == bgit.tree.GITLINK { return .None }
+    let b: Vec<u8> = []
+    r.store.want(e.oid, bgit.odb.BLOB, mut b)?
+    .Some(File { path: at, mode: e.mode, oid: e.oid, data: move b })
+}
+
+// ---- showing ------------------------------------------------------------------------------------------------------------------
+
+pub struct File { pub path: str, pub mode: u32, pub oid: bgit.util.Oid, pub data: Vec<u8> }
+
+fn one_path(path: str) -> str fails { GitError } {
+    let spec = bgit.spec.from_paths([path.clone()])?
+    if spec.paths.len() != 1 { fail bad_args("a path has to name a file") }
+    spec.paths[0].clone()
+}
+
+/// Why the content of `path` must not be shown, by its name. A merge that moves a file aside calls it `name~branch`, so the
+/// name before the tilde counts too.
+fn barred(r: Repo, path: str) -> Option<str> {
+    let .Some(policy) = r.options.fence else { return .None }
+    if bsafe.fence.check_path(policy, path) is .Deny { reason } { return .Some(reason.clone()) }
+    if !path.contains("~") { return .None }
+    let plain: str = ""
+    for part in path.split("/") { if plain.len() > 0 { plain.push("/") }; plain.push(part[..part.find("~") ?? part.len()]) }
+    if bsafe.fence.check_path(policy, plain) is .Deny { reason } { return .Some(reason.clone()) }
+    .None
+}
+
+/// `git show rev:path`. A path behind the fence is refused.
+pub fn Repo.show_file(mut r: Repo, rev: str, path: str) -> File needs { std.sys.Fs } fails { GitError } {
+    begin(mut r)?
+    let o = commit(mut r, rev)?
+    let tree = r.graph.tree(mut r.store, o)?
+    let .Some(f) = r.file_in(tree, path)? else { fail not_found("$path is no file at $rev") }
+    f
+}
+
+pub struct Shown { pub oid: bgit.util.Oid, pub tree: bgit.util.Oid, pub parents: Vec<bgit.util.Oid>, pub text: bgit.commit.Shown, pub diff: Diff }
+
+/// `git show rev`: the commit and its patch against the first parent.
+pub fn Repo.show(mut r: Repo, rev: str) -> Shown needs { std.sys.Fs } fails { GitError } {
+    begin(mut r)?
+    let o = commit(mut r, rev)?
+    let b: Vec<u8> = []
+    r.store.want(o, bgit.odb.COMMIT, mut b)?
+    let c = bgit.graph.decode(b)?
+    let from = if c.parents.len() > 0 { r.graph.tree(mut r.store, c.parents[0])? } else { bgit.odb.EMPTY_TREE }
+    let list = bgit.delta.between(mut r.store, from, c.tree, bgit.spec.Spec { paths: [] })?
+    let t = view_of(mut r)?
+    Shown { oid: o, tree: c.tree, parents: c.parents.clone(), text: bgit.commit.shown(b), diff: patch(mut r, mut t, list)? }
+}
+
+// ---- comparing ------------------------------------------------------------------------------------------------------------------
+
+/// The two sides of a comparison.
+pub enum Range {
+    /// The index against the checkout: `git diff`.
+    Checkout,
+    /// HEAD against the index: `git diff --cached`.
+    Staged,
+    /// A commit against the checkout: `git diff rev`.
+    Since { rev: str },
+    /// One commit against another: `git diff from to`.
+    Between { from: str, to: str },
+    /// What `to` did since it left `from`: `git diff from...to`.
+    Fork { from: str, to: str },
+}
+
+/// The files that differ, in the order of their paths. Files of the checkout that were only touched are left out.
+fn changes(mut r: Repo, mut t: bgit.work.Tree, g: Range, spec: bgit.spec.Spec) -> Vec<bgit.delta.Change> needs { std.sys.Fs } fails { GitError } {
+    if g is .Checkout | .Staged | .Since { .. } {
+        checkout(r)?
+        if r.index.conflicts.len() > 0 { fail unsupported("the index has an unfinished merge; status names its paths") }
+    }
+    match g {
+        .Checkout => bgit.delta.files(r.index, dirty(mut r, mut t, spec)?)
+        .Staged => {
+            let h = r.refs.head()?
+            let tree: Option<bgit.util.Oid> = if h.oid is .Some(o) { .Some(r.graph.tree(mut r.store, o)?) } else { .None }
+            bgit.delta.cached(mut r.store, tree, r.index, spec)?
+        }
+        .Since { rev } => {
+            let o = commit(mut r, rev)?
+            let tree = r.graph.tree(mut r.store, o)?
+            let staged = bgit.delta.cached(mut r.store, .Some(tree), r.index, spec)?
+            bgit.delta.worktree(move staged, r.index, dirty(mut r, mut t, spec)?)
+        }
+        .Between { from, to } => {
+            let a = commit(mut r, from)?
+            let b = commit(mut r, to)?
+            let x = r.graph.tree(mut r.store, a)?
+            let y = r.graph.tree(mut r.store, b)?
+            bgit.delta.between(mut r.store, x, y, spec)?
+        }
+        .Fork { from, to } => {
+            let a = commit(mut r, from)?
+            let b = commit(mut r, to)?
+            let bases = r.graph.merge_bases(mut r.store, a, b)?
+            if bases.len() == 0 { fail not_found("$from and $to have no common ancestor") }
+            let x = r.graph.tree(mut r.store, bases[0])?
+            let y = r.graph.tree(mut r.store, b)?
+            bgit.delta.between(mut r.store, x, y, spec)?
+        }
+    }
+}
+
+/// The files of the checkout that really differ from the index.
+fn dirty(mut r: Repo, mut t: bgit.work.Tree, spec: bgit.spec.Spec) -> Vec<bgit.work.Dirty> needs { std.sys.Fs } fails { GitError } {
+    t.conf.follow()?
+    let out: Vec<bgit.work.Dirty> = []
+    for d in t.scan(mut r.store, r.index, spec)? { if t.changed(mut r.store, r.index, d)? { out.push(d) } }
+    out
+}
+
+pub struct Changed { pub path: str, pub status: str }
+
+/// `git diff --name-status --no-renames`: A, M, D or T, and the path. Names are shown even when the fence covers the content.
+pub fn Repo.changed_files(mut r: Repo, g: Range, paths: Vec<str>) -> Vec<Changed> needs { std.sys.Fs } fails { GitError } {
+    begin(mut r)?
+    let spec = bgit.spec.from_paths(paths)?
+    let t = view_of(mut r)?
+    [Changed { path: c.path.clone(), status: c.letter() } for c in changes(mut r, mut t, g, spec)?]
+}
+
+/// One side of a change, or why it must not be shown.
+fn side(mut r: Repo, mut t: bgit.work.Tree, c: bgit.delta.Change, new: bool) -> bgit.patch.Side needs { std.sys.Fs } fails { GitError } {
+    let e = if new { c.new } else { c.old }
+    let out = bgit.patch.Side { mode: e.mode, oid: e.oid, data: std.bytes.Bytes.new() }
+    if e.mode == 0 { return out }
+    if e.mode == bgit.tree.GITLINK { out.data.push_str("Subproject commit ${e.oid.hex()}${if new && c.soiled { "-dirty" } else { "" }}\n"); return out }
+    if new && c.live {
+        t.content(mut r.store, c.old.oid, c.path, e.mode, true, mut out.data)?
+        out.oid = bgit.util.object_id("blob", out.data)
+        return out
+    }
+    let b: Vec<u8> = []
+    r.store.want(e.oid, bgit.odb.BLOB, mut b)?
+    out.data = std.bytes.Bytes.from_vec(move b)
+    out
+}
+
+/// Both sides of a change, or why its content must not be shown.
+fn sides(mut r: Repo, mut t: bgit.work.Tree, c: bgit.delta.Change) -> Result<(bgit.patch.Side, bgit.patch.Side), str> needs { std.sys.Fs } fails { GitError } {
+    if c.old.mode != bgit.tree.GITLINK || c.new.mode != bgit.tree.GITLINK { if barred(r, c.path) is .Some(why) { return .Err(why.clone()) } }
+    let old = side(mut r, mut t, c, false)?
+    let new = try { side(mut r, mut t, c, true)? } catch { GitError { code, message } => { if code == .Refused { return .Err(message) }; fail GitError { code, message } } }
+    .Ok((move old, move new))
+}
+
+pub struct FileStat {
+    pub path: str
+    pub status: str
+    pub added: u64
+    pub deleted: u64
+    pub binary: bool
+    /// Why the lines were not counted: the fence, or a second hard link.
+    pub withheld: Option<str>
+}
+
+pub struct DiffStat { pub files: Vec<FileStat>, pub insertions: u64, pub deletions: u64 }
+
+/// `git diff --numstat --no-renames`.
+pub fn Repo.diff_stat(mut r: Repo, g: Range, paths: Vec<str>) -> DiffStat needs { std.sys.Fs } fails { GitError } {
+    begin(mut r)?
+    let spec = bgit.spec.from_paths(paths)?
+    let t = view_of(mut r)?
+    let out = DiffStat { files: [], insertions: 0, deletions: 0 }
+    let how = algorithm(r)
+    for c in changes(mut r, mut t, g, spec)? {
+        let f = FileStat { path: c.path.clone(), status: c.letter(), added: 0, deleted: 0, binary: false, withheld: .None }
+        match sides(mut r, mut t, c)? {
+            .Err(why) => { f.withheld = .Some(why.clone()) }
+            .Ok(both) => {
+                let binary = t.attrs.of(t.conf, c.path)?.binary
+                let dark = (dark_side(both.0, binary)) || (dark_side(both.1, binary))
+                if dark { f.binary = true }
+                else { let (added, deleted) = bgit.xdiff.count(both.0.data, both.1.data, how); f.added = added; f.deleted = deleted }
+            }
+        }
+        out.insertions += f.added
+        out.deletions += f.deleted
+        out.files.push(f)
+    }
+    out
+}
+
+fn dark_side(s: bgit.patch.Side, binary: Option<bool>) -> bool {
+    if s.mode & 61440 == 32768 { if binary is .Some(yes) { return yes } }
+    bgit.util.is_binary(s.data)
+}
+
+pub struct Withheld { pub path: str, pub why: str }
+
+pub struct Diff {
+    /// The text of `git diff --full-index --no-renames`.
+    pub patch: std.bytes.Bytes
+    /// The files that differ but whose content must not be shown.
+    pub withheld: Vec<Withheld>
+}
+
+fn patch(mut r: Repo, mut t: bgit.work.Tree, list: Vec<bgit.delta.Change>) -> Diff needs { std.sys.Fs } fails { GitError } {
+    let out = Diff { patch: std.bytes.Bytes.new(), withheld: [] }
+    let how = algorithm(r)
+    for c in list {
+        match sides(mut r, mut t, c)? {
+            .Err(why) => out.withheld.push(Withheld { path: c.path.clone(), why: why.clone() })
+            .Ok(both) => bgit.patch.file(mut out.patch, c.path, both.0, both.1, t.attrs.of(t.conf, c.path)?.binary, how)
+        }
+    }
+    out
+}
+
+/// `git diff --full-index --no-renames`.
+pub fn Repo.diff(mut r: Repo, g: Range, paths: Vec<str>) -> Diff needs { std.sys.Fs } fails { GitError } {
+    begin(mut r)?
+    let spec = bgit.spec.from_paths(paths)?
+    let t = view_of(mut r)?
+    let list = changes(mut r, mut t, g, spec)?
+    patch(mut r, mut t, list)?
+}
+
+// ---- status ---------------------------------------------------------------------------------------------------------------------
+
+/// Which untracked files `status` names.
+@derive(Copy, Eq)
+pub enum Untracked { None, Folders, Files }
+
+pub struct StatusOptions { pub paths: Vec<str> = [], pub untracked: Untracked = Untracked.Folders }
+
+/// `code` is the XY pair of `git status --porcelain`: the index against HEAD, then the checkout against the index.
+pub struct StatusEntry { pub code: str, pub path: str }
+
+pub struct Upstream { pub name: str, pub gone: bool, pub ahead: u64, pub behind: u64 }
+
+pub struct Status {
+    /// The short name of the branch; none when HEAD is detached.
+    pub branch: Option<str>
+    pub head: Option<bgit.util.Oid>
+    pub upstream: Option<Upstream>
+    pub entries: Vec<StatusEntry>
+    pub untracked: Vec<str>
+}
+
+pub fn Status.is_clean(s: Status) -> bool { s.entries.len() == 0 && s.untracked.len() == 0 }
+
+fn glob_to(src: str, dst: str, want: str) -> Option<str> {
+    let at = src.find("*") ?? src.len()
+    if at == src.len() { return if src == want { .Some(dst.clone()) } else { .None } }
+    let tail = src.len() - at - 1
+    if want.len() < at + tail || !want.starts_with(src[..at]) || !want.ends_with(src[at + 1..]) { return .None }
+    let to = dst.find("*") ?? return .None
+    .Some("${dst[..to]}${want[at..want.len() - tail]}${dst[to + 1..]}")
+}
+
+/// The full name of the ref that a branch follows, as branch_get_upstream finds it.
+fn followed(conf: bgit.config.Conf, branch: str) -> Option<str> {
+    let remotes = conf.all("branch.$branch.remote")
+    let merges = conf.all("branch.$branch.merge")
+    if remotes.len() == 0 || merges.len() == 0 { return .None }
+    let remote = remotes[remotes.len() - 1].clone()
+    let want = merges[0].clone()
+    if remote == "." { return .Some(want) }
+    for spec in conf.all("remote.$remote.fetch") {
+        let s: str = if spec.starts_with("+") { spec[1..].clone() } else { spec.clone() }
+        let cut = s.find(":") ?? s.len()
+        if cut + 1 >= s.len() { continue }
+        if glob_to(s[..cut].clone(), s[cut + 1..].clone(), want) is .Some(to) { return .Some(to) }
+    }
+    .None
+}
+
+fn upstream(mut r: Repo, branch: str, head: Option<bgit.util.Oid>) -> Option<Upstream> needs { std.sys.Fs } fails { GitError } {
+    let .Some(full) = followed(r.conf, branch) else { return .None }
+    if !bgit.refs.valid(full) { return .None }
+    let out = Upstream { name: r.refs.shorten(full)?, gone: false, ahead: 0, behind: 0 }
+    let .Some(theirs) = r.refs.get(full)? else { out.gone = true; return .Some(out) }
+    if head is .Some(mine) { let (ahead, behind) = r.graph.apart(mut r.store, mine, theirs)?; out.ahead = ahead; out.behind = behind }
+    .Some(out)
+}
+
+/// The code of an unfinished merge by which of base, ours and theirs exist.
+fn dispute(c: bgit.index.Conflict) -> str {
+    let mask: u64 = (if c.stages[0].mode != 0 { 1 } else { 0 }) + (if c.stages[1].mode != 0 { 2 } else { 0 }) + (if c.stages[2].mode != 0 { 4 } else { 0 })
+    match mask { 1 => "DD", 2 => "AU", 3 => "UD", 4 => "UA", 5 => "DU", 6 => "AA", _ => "UU" }
+}
+
+/// `git status --porcelain --branch --no-renames`.
+pub fn Repo.status(mut r: Repo, o: StatusOptions) -> Status needs { std.sys.Fs } fails { GitError } {
+    begin(mut r)?
+    checkout(r)?
+    let spec = bgit.spec.from_paths(o.paths)?
+    let head = r.refs.head()?
+    let t = view_of(mut r)?
+    t.news = o.untracked != .None
+    let codes: Vec<StatusEntry> = [StatusEntry { code: dispute(c), path: c.path.clone() } for c in r.index.conflicts if spec.covers(c.path)]
+    let tree: Option<bgit.util.Oid> = if head.oid is .Some(h) { .Some(r.graph.tree(mut r.store, h)?) } else { .None }
+    // A path in dispute has no plain entry in the index, but it is not deleted.
+    let staged = [c.clone() for c in bgit.delta.cached(mut r.store, tree, r.index, spec)? if !r.index.conflicts.any { x => x.path == c.path }]
+    let i: u64 = 0
+    for d in dirty(mut r, mut t, spec)? {
+        let path = r.index.path(d.row).to_owned()
+        while i < staged.len() && std.text.cmp(staged[i].path, path) is .Less { codes.push(StatusEntry { code: "${staged[i].letter()} ", path: staged[i].path.clone() }); i += 1 }
+        let x: str = " "
+        if i < staged.len() && staged[i].path == path { x = staged[i].letter(); i += 1 }
+        let was = r.index.rows[d.row]
+        let y: str = if d.gone { "D" } else if was.intent { "A" } else if d.mode & 61440 != was.ent.mode & 61440 { "T" } else { "M" }
+        codes.push(StatusEntry { code: "$x$y", path })
+    }
+    while i < staged.len() { codes.push(StatusEntry { code: "${staged[i].letter()} ", path: staged[i].path.clone() }); i += 1 }
+    codes.sort_by { x, y => std.text.cmp(x.path, y.path) }
+    let fresh: Vec<str> = if o.untracked == .None { [] } else { t.untracked(r.index, spec, if o.untracked == .Files { .Files } else { .Folders })? }
+    let branch: Option<str> = if head.branch is .Some(full) { .Some(if full.starts_with("refs/heads/") { full[11..].clone() } else { full.clone() }) } else { .None }
+    let up: Option<Upstream> = if branch is .Some(name) { upstream(mut r, name, head.oid)? } else { .None }
+    Status { branch, head: head.oid, upstream: up, entries: codes, untracked: fresh }
+}
+
+/// The commit that is checked out in the submodule at `path`, and whether it has changes of its own; the zero id when
+/// nobody has checked it out. With `news`, untracked files count as changes.
+pub fn submodule(path: str, settings: str, news: bool) -> (bgit.util.Oid, bool) needs { std.sys.Fs } fails { GitError } {
+    if bgit.disk.look("$path/.git") is .None { return (bgit.util.zero(), false) }
+    let r = open(path, Options { settings: settings.clone(), fence: .None })?
+    defer close(move r)
+    let s = r.status(StatusOptions { untracked: if news { .Folders } else { .None } })?
+    let .Some(head) = s.head else { return (bgit.util.zero(), false) }
+    (head, !s.is_clean())
+}

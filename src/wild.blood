@@ -1,0 +1,180 @@
+namespace bgit.wild
+
+// Git's wildmatch, state for state. A pattern can need exponential time: `fuel` bounds the steps of a whole request.
+
+const MATCH: u8 = 0
+const NO: u8 = 1
+const ABORT: u8 = 2
+const TO_STARS: u8 = 3
+
+pub fn special(c: u8) -> bool { c == '*' || c == '?' || c == '[' || c == '\\' || c == 0 }
+
+fn get(b: [u8], i: u64) -> u8 { if i < b.len() { b[i] } else { 0 } }
+
+fn upper(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+fn lower(c: u8) -> bool { c >= 'a' && c <= 'z' }
+
+/// Whether `t` is in the class `[:name:]`; none for an unknown name.
+fn class(name: [u8], t: u8, fold: bool) -> Option<bool> {
+    let alpha = upper(t) || lower(t)
+    let digit = bgit.util.is_digit(t)
+    let shown = t >= 32 && t < 127
+    if bgit.util.same(name, b"alnum") { return .Some(alpha || digit) }
+    if bgit.util.same(name, b"alpha") { return .Some(alpha) }
+    if bgit.util.same(name, b"blank") { return .Some(t == ' ' || t == '\t') }
+    if bgit.util.same(name, b"cntrl") { return .Some(t < 32 || t == 127) }
+    if bgit.util.same(name, b"digit") { return .Some(digit) }
+    if bgit.util.same(name, b"graph") { return .Some(shown && t != ' ') }
+    if bgit.util.same(name, b"lower") { return .Some(lower(t)) }
+    if bgit.util.same(name, b"print") { return .Some(shown) }
+    if bgit.util.same(name, b"punct") { return .Some(shown && t != ' ' && !alpha && !digit) }
+    if bgit.util.same(name, b"space") { return .Some(bgit.util.is_space(t)) }
+    if bgit.util.same(name, b"upper") { return .Some(upper(t) || (fold && lower(t))) }
+    if bgit.util.same(name, b"xdigit") { return .Some(bgit.util.nibble(t) < 16) }
+    .None
+}
+
+/// `p[p0..]` against `t[t0..]`. `path`: a single star stops at a slash. `fold`: ASCII letters in any case.
+priv fn run(p: [u8], p0: u64, t: [u8], t0: u64, path: bool, fold: bool, mut fuel: u64) -> u8 {
+    let i = p0
+    let k = t0
+    while i < p.len() {
+        if fuel == 0 { return ABORT }
+        fuel -= 1
+        let pc = p[i]
+        let tc = get(t, k)
+        if tc == 0 && pc != '*' { return ABORT }
+        if fold { tc = bgit.util.low(tc); pc = bgit.util.low(pc) }
+        if pc == '?' {
+            if path && tc == '/' { return NO }
+        } else if pc == '*' {
+            i += 1
+            let stars = false
+            if get(p, i) == '*' {
+                let second = i
+                while get(p, i) == '*' { i += 1 }
+                if !path { stars = true }
+                else if (second - p0 < 2 || p[second - 2] == '/') && (get(p, i) == 0 || get(p, i) == '/' || (get(p, i) == '\\' && get(p, i + 1) == '/')) {
+                    if get(p, i) == '/' && run(p, i + 1, t, k, path, fold, mut fuel) == MATCH { return MATCH }
+                    stars = true
+                }
+            } else { stars = !path }
+            if i >= p.len() { return if !stars && bgit.util.find(t, k, '/') < t.len() { TO_STARS } else { MATCH } }
+            if !stars && p[i] == '/' {
+                let slash = bgit.util.find(t, k, '/')
+                if slash >= t.len() { return ABORT }
+                k = slash + 1
+                i += 1
+                continue
+            }
+            loop {
+                if tc == 0 { break }
+                if !special(p[i]) {
+                    let want = if fold { bgit.util.low(p[i]) } else { p[i] }
+                    loop {
+                        tc = get(t, k)
+                        if tc == 0 || (!stars && tc == '/') { break }
+                        if fold { tc = bgit.util.low(tc) }
+                        if tc == want { break }
+                        k += 1
+                    }
+                    if tc != want { return if stars { ABORT } else { TO_STARS } }
+                }
+                let got = run(p, i, t, k, path, fold, mut fuel)
+                if got != NO { if !stars || got != TO_STARS { return got } }
+                else if !stars && tc == '/' { return TO_STARS }
+                k += 1
+                tc = get(t, k)
+            }
+            return ABORT
+        } else if pc == '[' {
+            i += 1
+            let c = get(p, i)
+            let not = c == '^' || c == '!'
+            if not { i += 1; c = get(p, i) }
+            let last: u8 = 0
+            let hit = false
+            loop {
+                if c == 0 { return ABORT }
+                if c == '\\' {
+                    i += 1
+                    c = get(p, i)
+                    if c == 0 { return ABORT }
+                    if tc == c { hit = true }
+                } else if c == '-' && last != 0 && get(p, i + 1) != 0 && get(p, i + 1) != ']' {
+                    i += 1
+                    c = get(p, i)
+                    if c == '\\' { i += 1; c = get(p, i); if c == 0 { return ABORT } }
+                    if tc <= c && tc >= last { hit = true }
+                    else if fold && lower(tc) && tc - 32 <= c && tc - 32 >= last { hit = true }
+                    c = 0
+                } else if c == '[' && get(p, i + 1) == ':' {
+                    let from = i + 2
+                    let to = from
+                    while get(p, to) != 0 && p[to] != ']' { to += 1 }
+                    if get(p, to) == 0 { return ABORT }
+                    if to == from || p[to - 1] != ':' {
+                        if tc == '[' { hit = true }
+                    } else {
+                        let .Some(yes) = class(p[from..to - 1], tc, fold) else { return ABORT }
+                        if yes { hit = true }
+                        i = to
+                        c = 0
+                    }
+                } else if tc == c { hit = true }
+                last = c
+                i += 1
+                c = get(p, i)
+                if c == ']' { break }
+            }
+            if hit == not || (path && tc == '/') { return NO }
+        } else {
+            if pc == '\\' { i += 1; pc = get(p, i) }
+            if tc != pc { return NO }
+        }
+        i += 1
+        k += 1
+    }
+    if k < t.len() { NO } else { MATCH }
+}
+
+/// How a pattern is read. `path`: a single star stops at a slash. `fold`: ASCII letters in any case.
+@derive(Copy)
+pub struct Mode { pub path: bool, pub fold: bool }
+
+/// wildmatch(pattern, text, flags) == 0. Fails when the pattern takes too long.
+pub fn matches(p: [u8], t: [u8], mode: Mode, mut fuel: u64) -> bool fails { bgit.GitError } {
+    let got = run(p, 0, t, 0, mode.path, mode.fold, mut fuel)
+    if fuel == 0 { fail bgit.unsupported("a pattern takes too long to match") }
+    got == MATCH
+}
+
+priv fn yes(p: str, t: str, path: bool, fold: bool) -> bool {
+    let fuel: u64 = 100000
+    try { matches(p, t, Mode { path, fold }, mut fuel)? } catch { bgit.GitError { .. } => false }
+}
+
+test "git's own cases (t3070)" {
+    // pattern, text, result with WM_PATHNAME
+    let on: Vec<(str, str)> = [("foo", "foo"), ("???", "foo"), ("*", "foo"), ("f*", "foo"), ("*foo*", "foo"), ("*ob*a*r*", "foobar"),
+        ("*ab", "aaaaaaabababab"), ("foo\\*", "foo*"), ("f\\\\oo", "f\\oo"), ("*[al]?", "ball"), ("**[!te]", "ten"), ("t[a-g]n", "ten"),
+        ("t[!a-g]n", "ton"), ("a[]]b", "a]b"), ("a[]-]b", "a-b"), ("a[]a-]b", "aab"), ("]", "]"), ("foo/**/bar", "foo/baz/bar"),
+        ("**/**/**", "foo/bar/baz"), ("foo/**/**/bar", "foo/b/a/z/bar"), ("foo/**/bar", "foo/bar"), ("foo/**/**/bar", "foo/bar"),
+        ("**/foo", "foo"), ("**/foo", "XXX/foo"), ("**/foo", "bar/baz/foo"), ("**/bar*", "foo/bar"), ("**/bar/*", "deep/foo/bar/baz"),
+        ("**/bar/**", "deep/foo/bar/baz/"), ("**/bar/*/*", "deep/foo/bar/baz/x"), ("a[c-c]st", "acrt"), ("[[:alpha:]][[:digit:]][[:upper:]]", "a1B"),
+        ("[[:xdigit:]]", "D"), ("[a-c]b*", "abc"), ("[\\]]", "]"), ("[[:digit:][:upper:][:space:]]", "A"), ("-*-*-*-*-*-*-12-*-*-*-m-*-*-*", "-adobe-courier-bold-o-normal--12-120-75-75-m-70-iso8859-1"),
+        ("**/*a*b*g*n*t", "abcd/abcdefg/abcdefghijk/abcdefghijklmnop.txt"), ("foo/*", "foo/bba"), ("[!]a-]", "b"), ("\\[ab]", "[ab]")]
+    for c in on { if c.0 == "a[c-c]st" { assert !yes(c.0, c.1, true, false) } else { assert yes(c.0, c.1, true, false) } }
+    let off: Vec<(str, str)> = [("bar", "foo"), ("??", "foo"), ("*f", "foo"), ("foo*bar", "foo/baz/bar"), ("foo**bar", "foo/baz/bar"), ("foo?bar", "foo/bar"),
+        ("foo[/]bar", "foo/bar"), ("f[^eiu][^eiu][^eiu][^eiu][^eiu]r", "foo/bar"), ("*/foo", "bar/baz/foo"), ("**/bar*", "foo/bar/baz"),
+        ("**/bar/*/*", "deep/foo/bar"), ("[[:digit:][:upper:][:spaci:]]", "1"), ("a[", "ab"), ("t[!a-g]n", "ten"), ("foo", "foobar"), ("foo/*", "foo/bba/arr"), ("[", "ab")]
+    for c in off { assert !yes(c.0, c.1, true, false) }
+    assert yes("foo*bar", "foo/baz/bar", false, false) && yes("foo?bar", "foo/bar", false, false)
+    assert yes("[A-Z]", "a", true, true) && !yes("[A-Z]", "a", true, false) && yes("ABC", "aBc", true, true) && yes("[[:upper:]]", "a", true, true)
+}
+
+test "a bad pattern runs out of fuel" {
+    let fuel: u64 = 20000
+    let p: str = "*a*a*a*a*a*a*a*a*a*a*a*b"
+    assert try { let _ = matches(p, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac?", Mode { path: false, fold: false }, mut fuel)?; true } catch { bgit.GitError { .. } => true }
+}

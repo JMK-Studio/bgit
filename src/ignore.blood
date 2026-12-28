@@ -1,0 +1,184 @@
+namespace bgit.ignore
+
+// The exclude files, as `--exclude-standard` reads them: .gitignore of every folder, info/exclude, and the user's own
+// `git/ignore` in the settings folder that the caller names.
+
+const FILE_MAX: u64 = 1 << 24
+
+pub struct Pattern {
+    pub text: Vec<u8>
+    /// How much of the text holds no wildcard.
+    plain: u64
+    pub not: bool
+    pub dirs: bool
+    /// No slash: the pattern is matched against the last component.
+    pub name: bool
+    /// `*literal`.
+    tail: bool
+}
+
+pub struct List { base: str, items: Vec<Pattern> }
+
+/// The lists that count in one folder, the strongest last.
+pub struct Rules { lists: Vec<List>, fold: bool, fuel: u64 }
+
+fn plain_len(b: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < b.len() && !bgit.wild.special(b[i]) { i += 1 }
+    i
+}
+
+pub fn pattern(line: [u8]) -> Pattern {
+    let not = line.len() > 0 && line[0] == '!'
+    let p = if not { line[1..] } else { line }
+    let dirs = p.len() > 0 && p[p.len() - 1] == '/'
+    let len = if dirs { p.len() - 1 } else { p.len() }
+    let plain = plain_len(p)
+    Pattern {
+        text: p[..len].to_vec(), plain: if plain > len { len } else { plain }, not, dirs, name: bgit.util.find(p[..len], 0, '/') == len,
+        tail: p.len() > 0 && p[0] == '*' && plain_len(p[1..]) == p.len() - 1,
+    }
+}
+
+/// trim_trailing_spaces.
+fn trimmed(b: [u8]) -> u64 {
+    let last = b.len()
+    let space = false
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == ' ' { if !space { last = i; space = true } }
+        else {
+            if b[i] == '\\' { i += 1; if i >= b.len() { return b.len() } }
+            space = false
+        }
+        i += 1
+    }
+    if space { last } else { b.len() }
+}
+
+pub fn parse(b: [u8], folder: str) -> List fails { bgit.GitError } {
+    if bgit.util.find(b, 0, 0) < b.len() { fail bgit.unsupported("an ignore file holds a NUL byte") }
+    let out: Vec<Pattern> = []
+    let i: u64 = if bgit.util.at(b, 0, "\u{FEFF}") { 3 } else { 0 }
+    while i < b.len() {
+        let end = bgit.util.find(b, i, '\n')
+        if end > i && b[i] != '#' {
+            let to = if b[end - 1] == '\r' { end - 1 } else { end }
+            // Git cuts the line in place, so a lone CR on an empty line gives an empty pattern, which matches nothing.
+            let line = b[i..to]
+            out.push(pattern(line[..trimmed(line)]))
+        }
+        i = end + 1
+    }
+    List { base: folder.clone(), items: out }
+}
+
+fn load(mut r: Rules, path: str, folder: str, tracked: bool) -> bool needs { std.sys.Fs } fails { bgit.GitError } {
+    let kind = match bgit.disk.see(path) {
+        .Gone => return false
+        .Lost => fail bgit.io("an ignore file cannot be read")
+        .Here(st) => st.kind
+    }
+    // Git opens a .gitignore of the checkout without following a link, and goes on without it.
+    if kind is .Dir || (tracked && kind is .Symlink) { return false }
+    let .Some(raw) = bgit.disk.admin_file(path, FILE_MAX, .Any)? else { return false }
+    if raw.len() == 0 { return false }
+    let list = parse(raw, folder)?
+    if list.items.len() == 0 { return false }
+    r.lists.push(list)
+    true
+}
+
+/// The rules at the top of a checkout: the user's file, info/exclude, and nothing of the tree yet.
+pub fn rules(common: str, settings: str, fold: bool) -> Rules needs { std.sys.Fs } fails { bgit.GitError } {
+    let r = Rules { lists: [], fold, fuel: 4000000000 }
+    if settings.len() > 0 { let _ = load(mut r, bgit.disk.followed("$settings/git/ignore"), "", false)? }
+    let _ = load(mut r, "$common/info/exclude", "", false)?
+    r
+}
+
+/// Add the .gitignore of a folder ("" for the top); says whether there is one, for the matching `leave`.
+pub fn Rules.enter(mut r: Rules, top: str, folder: str) -> bool needs { std.sys.Fs } fails { bgit.GitError } {
+    load(mut r, if folder.len() == 0 { "$top/.gitignore" } else { "$top/$folder/.gitignore" }, folder, true)?
+}
+
+pub fn Rules.leave(mut r: Rules) { if r.lists.len() > 0 { r.lists.truncate(r.lists.len() - 1) } }
+
+fn alike(a: [u8], b: [u8], fold: bool) -> bool {
+    if a.len() != b.len() { return false }
+    if !fold { return bgit.util.same(a, b) }
+    for i in 0..a.len() { if bgit.util.low(a[i]) != bgit.util.low(b[i]) { return false } }
+    true
+}
+
+pub fn by_name(p: Pattern, name: [u8], fold: bool, mut fuel: u64) -> bool fails { bgit.GitError } {
+    if p.plain == p.text.len() { return alike(p.text, name, fold) }
+    if p.tail { let n = p.text.len() - 1; return n <= name.len() && alike(p.text[1..], name[name.len() - n..], fold) }
+    bgit.wild.matches(p.text, name, bgit.wild.Mode { path: false, fold }, mut fuel)?
+}
+
+/// match_pathname: the pattern has the folder of its file in front.
+pub fn by_path(p: Pattern, base: [u8], path: [u8], fold: bool, mut fuel: u64) -> bool fails { bgit.GitError } {
+    let skip: u64 = if p.text.len() > 0 && p.text[0] == '/' { 1 } else { 0 }
+    if path.len() < base.len() + 1 || (base.len() > 0 && path[base.len()] != '/') || !alike(path[..base.len()], base, fold) { return false }
+    let name = if base.len() > 0 { path[base.len() + 1..] } else { path }
+    let plain = if p.plain > skip { p.plain - skip } else { 0 }
+    let text = p.text[skip..]
+    if plain > 0 {
+        if plain > name.len() || !alike(text[..plain], name[..plain], fold) { return false }
+        if plain == text.len() && plain == name.len() { return true }
+    }
+    bgit.wild.matches(text[plain..], name[plain..], bgit.wild.Mode { path: true, fold }, mut fuel)?
+}
+
+/// Whether the rules ignore `path`, whose folder is not ignored itself.
+pub fn Rules.ignores(mut r: Rules, path: str, dir: bool) -> bool fails { bgit.GitError } {
+    let full: [u8] = path
+    let name: [u8] = bgit.util.base(path)
+    let i = r.lists.len()
+    while i > 0 {
+        i -= 1
+        let k = r.lists[i].items.len()
+        while k > 0 {
+            k -= 1
+            if r.lists[i].items[k].dirs && !dir { continue }
+            let hit = if r.lists[i].items[k].name { by_name(r.lists[i].items[k], name, r.fold, mut r.fuel)? }
+                      else { by_path(r.lists[i].items[k], r.lists[i].base, full, r.fold, mut r.fuel)? }
+            if hit { return !r.lists[i].items[k].not }
+        }
+    }
+    false
+}
+
+priv fn check(text: str, folder: str, path: str, dir: bool) -> bool {
+    try {
+        let r = Rules { lists: [parse(text, folder)?], fold: false, fuel: 1000000 }
+        r.ignores(path, dir)?
+    } catch { bgit.GitError { .. } => false }
+}
+
+test "ignore patterns" {
+    let on: Vec<(str, str)> = [("*.o\n", "a/b.o"), ("/a\n", "a"), ("a/b\n", "a/b"), ("a/*.c\n", "a/x.c"), ("**/x\n", "p/q/x"), ("x/**\n", "x/y/z"), ("b", "a/b"),
+        ("a\\ \n", "a "), ("a  \n", "a"), ("\\#x\n", "#x"), ("\\!x\n", "!x"), ("x\r\n", "x"), ("\u{FEFF}x\n", "x"), ("!x\nx\n", "x"), ("d*r\n", "q/dir"), ("[ab]c\n", "bc")]
+    for c in on { assert check(c.0, "", c.1, false) }
+    let off: Vec<(str, str)> = [("/a\n", "b/a"), ("a/b\n", "x/a/b"), ("a/*.c\n", "a/b/x.c"), ("#x\n", "#x"), ("x\n!x\n", "x"), ("x/\n", "x"), ("\n", ""), ("*.o\n", "a.oo"), ("x/**\n", "x")]
+    for c in off { assert !check(c.0, "", c.1, false) }
+    assert check("x/\n", "", "a/x", true) && check("/b\n", "a", "a/b", false) && !check("/b\n", "a", "b", false) && !check("/b\n", "a", "ab/b", false)
+    assert check("c/d\n", "a/b", "a/b/c/d", false) && !check("c/d\n", "a/b", "a/b/x/c/d", false)
+}
+
+test "MemFs: the strongest list wins" {
+    provide { std.sys.MemFs } {
+        for d in ["/r/sub", "/g/info", "/h/.config/git"] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.write_text("/h/.config/git/ignore", "*.tmp\n")?
+        std.sys.write_text("/g/info/exclude", "!keep.tmp\nlocal\n")?
+        std.sys.write_text("/r/.gitignore", "*.log\n")?
+        std.sys.write_text("/r/sub/.gitignore", "!a.log\n")?
+        let r = rules("/g", "/h/.config", false)?
+        assert r.enter("/r", "")?
+        assert r.ignores("x.tmp", false)? && !r.ignores("keep.tmp", false)? && r.ignores("local", true)? && r.ignores("sub/b.log", false)?
+        assert r.enter("/r", "sub")? && !r.ignores("sub/a.log", false)? && r.ignores("sub/b.log", false)?
+        r.leave()
+        assert r.ignores("sub/a.log", false)? && !r.enter("/r", "none")?
+    }
+}

@@ -1,0 +1,108 @@
+namespace bgit.midx
+
+// The multi-pack-index: one sorted list of ids for many packs. It only saves work. Whatever it says is checked against the
+// object's own hash, and a file that does not fit its own numbers counts as absent: the pack indexes answer then.
+
+const NONE: u64 = std.u64.MAX
+
+/// Where the parts of the file stand.
+pub struct Layout { pub count: u64, pub packs: u64, names: u64, names_end: u64, fan: u64, ids: u64, offsets: u64, large: u64, large_end: u64 }
+
+/// The layout of a version 1 file for SHA-1 without a base layer; none for anything else.
+pub fn layout(b: [u8]) -> Option<Layout> {
+    if b.len() < 12 + 12 + 1024 + 20 || !bgit.util.at(b, 0, "MIDX") || b[4] != 1 || b[5] != 1 || b[7] != 0 { return .None }
+    let chunks = b[6].to_u64()
+    let end = b.len() - 20
+    if 12 + (chunks + 1) * 12 > end { return .None }
+    let out = Layout { count: 0, packs: std.bytes.load_u32_be(b, 8).to_u64(), names: NONE, names_end: 0, fan: NONE, ids: NONE, offsets: NONE, large: NONE, large_end: 0 }
+    let ids_len: u64 = 0
+    let offsets_len: u64 = 0
+    for i in 0..chunks {
+        let at = 12 + i * 12
+        let from = std.bytes.load_u64_be(b, at + 4)
+        let to = std.bytes.load_u64_be(b, at + 16)
+        if from > to || to > end || from < 12 { return .None }
+        if bgit.util.at(b, at, "PNAM") { out.names = from; out.names_end = to }
+        else if bgit.util.at(b, at, "OIDF") { if to - from != 1024 { return .None }; out.fan = from }
+        else if bgit.util.at(b, at, "OIDL") { out.ids = from; ids_len = to - from }
+        else if bgit.util.at(b, at, "OOFF") { out.offsets = from; offsets_len = to - from }
+        else if bgit.util.at(b, at, "LOFF") { out.large = from; out.large_end = to }
+    }
+    if out.names == NONE || out.fan == NONE || out.ids == NONE || out.offsets == NONE { return .None }
+    let before: u32 = 0
+    for i in 0u64..256 {
+        let n = std.bytes.load_u32_be(b, out.fan + i * 4)
+        if n < before { return .None }
+        before = n
+    }
+    out.count = before.to_u64()
+    if ids_len != out.count * 20 || offsets_len != out.count * 8 { return .None }
+    .Some(out)
+}
+
+/// The packs, by their file names without the suffix, in the order of their numbers.
+pub fn names(b: [u8], l: Layout) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let at = l.names
+    for _ in 0..l.packs {
+        let end = bgit.util.find(b, at, 0)
+        if end >= l.names_end || end < at + 5 || !bgit.util.at(b, end - 4, ".idx") { return .None }
+        out.push(bgit.util.text(b[at..end - 4]))
+        at = end + 1
+    }
+    .Some(out)
+}
+
+/// The number of the pack that holds an id, and the offset in it.
+pub fn find(b: [u8], l: Layout, o: bgit.util.Oid) -> Option<(u64, u64)> {
+    let (at, hit) = position(b, l.fan, l.ids, l.count, o)
+    if !hit { return .None }
+    let pack = std.bytes.load_u32_be(b, l.offsets + at * 8).to_u64()
+    let off = std.bytes.load_u32_be(b, l.offsets + at * 8 + 4).to_u64()
+    if off >= 0x8000_0000 && l.large != NONE {
+        let far = l.large + (off & 0x7fff_ffff) * 8
+        if far + 8 > l.large_end { return .None }
+        off = std.bytes.load_u64_be(b, far)
+    }
+    if pack >= l.packs { return .None }
+    .Some((pack, off))
+}
+
+/// The position of an id in a sorted list with a fanout table, or where it would stand. The caller has checked that both
+/// lie in `b` and that the fanout grows.
+pub fn position(b: [u8], fan: u64, ids: u64, count: u64, o: bgit.util.Oid) -> (u64, bool) {
+    let first = o.a >> 56
+    let lo: u64 = if first == 0 { 0 } else { std.bytes.load_u32_be(b, fan + (first - 1) * 4).to_u64() }
+    let hi = std.bytes.load_u32_be(b, fan + first * 4).to_u64()
+    if hi > count { hi = count }
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let x = bgit.util.oid_raw(b, ids + mid * 20)
+        if x == o { return (mid, true) }
+        if x < o { lo = mid + 1 } else { hi = mid }
+    }
+    (lo, false)
+}
+
+test "a broken multi-pack-index counts as absent" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("MIDX")
+    b.push_bytes([1u8, 1, 4, 0])
+    b.push_u32_be(1)
+    let names_at: u64 = 12 + 60
+    let parts: Vec<(str, u64)> = [("PNAM", names_at), ("OIDF", names_at + 12), ("OIDL", names_at + 12 + 1024), ("OOFF", names_at + 12 + 1024 + 20), ("\u{0}\u{0}\u{0}\u{0}", names_at + 12 + 1024 + 28)]
+    for p in parts { b.push_str(p.0); b.push_u64_be(p.1) }
+    b.push_str("pack-1.idx")
+    b.push_bytes([0u8, 0])
+    for i in 0u64..256 { b.push_u32_be(if i < 7 { 0 } else { 1 }) }
+    for _ in 0u64..20 { b.push_byte(7) }
+    b.push_u32_be(0)
+    b.push_u32_be(99)
+    for _ in 0u64..20 { b.push_byte(0) }
+    let .Some(l) = layout(b) else { assert false; return }
+    let o = bgit.util.oid_raw(b"\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07", 0)
+    assert l.count == 1 && names(b, l) is .Some(v) && v[0] == "pack-1"
+    assert find(b, l, o) is .Some(at) && at.0 == 0 && at.1 == 99
+    assert find(b, l, bgit.util.zero()) is .None
+    for cut in 0..b.len() { assert layout(b.view_of()[..cut]) is .None }
+}

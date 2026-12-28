@@ -1,0 +1,103 @@
+namespace bgit.json
+
+// A writer for compact JSON. The output is ASCII: other characters stand as \u escapes.
+
+pub struct Writer { pub b: std.bytes.Bytes, comma: bool }
+
+pub fn writer() -> Writer { Writer { b: std.bytes.Bytes.new(), comma: false } }
+
+fn Writer.gap(mut w: Writer) { if w.comma { w.b.push_byte(',') }; w.comma = true }
+
+/// `{` or `[`.
+pub fn Writer.open(mut w: Writer, c: u8) { w.gap(); w.b.push_byte(c); w.comma = false }
+
+pub fn Writer.close(mut w: Writer, c: u8) { w.b.push_byte(c); w.comma = true }
+
+pub fn Writer.key(mut w: Writer, k: str) { w.gap(); push_text(mut w.b, k); w.b.push_byte(':'); w.comma = false }
+
+/// The bytes have to be UTF-8.
+pub fn Writer.str(mut w: Writer, s: [u8]) { w.gap(); push_text(mut w.b, s) }
+
+pub fn Writer.num(mut w: Writer, n: u64) { w.gap(); w.b.push_u64(n) }
+
+pub fn Writer.bool(mut w: Writer, v: bool) { w.gap(); w.b.push_str(if v { "true" } else { "false" }) }
+
+pub fn Writer.null(mut w: Writer) { w.gap(); w.b.push_str("null") }
+
+/// Text that is JSON already.
+pub fn Writer.raw(mut w: Writer, s: [u8]) { w.gap(); w.b.push_bytes(s) }
+
+pub fn Writer.kv(mut w: Writer, k: str, s: [u8]) { w.key(k); w.str(s) }
+
+pub fn Writer.kn(mut w: Writer, k: str, n: u64) { w.key(k); w.num(n) }
+
+pub fn Writer.kb(mut w: Writer, k: str, v: bool) { w.key(k); w.bool(v) }
+
+pub fn Writer.oid(mut w: Writer, k: str, o: Option<bgit.util.Oid>) { w.key(k); if o is .Some(x) { w.str(x.hex()) } else { w.null() } }
+
+/// Bytes of a file: `content` as text when they are UTF-8, else as base64. `encoding` says which.
+pub fn Writer.content(mut w: Writer, b: [u8]) {
+    let plain = std.bytes.is_valid_utf8(b)
+    w.kv("encoding", if plain { "utf-8" } else { "base64" })
+    w.key("content")
+    if plain { w.str(b) } else { w.str(std.enc.base64_str(b, .Standard)) }
+}
+
+fn push_text(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_byte('"')
+    let from: u64 = 0
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let c = s[i]
+        if c >= 32 && c < 127 && c != '"' && c != '\\' { i += 1; continue }
+        if i > from { out.push_bytes(s[from..i]) }
+        if c >= 128 {
+            let wide: u64 = if c >= 240 { 4 } else if c >= 224 { 3 } else { 2 }
+            if i + wide > n { break }
+            let p: u32 = (c & (if wide == 4 { 7 } else if wide == 3 { 15 } else { 31 })).to_u32()
+            for k in 1..wide { p = (p << 6) | (s[i + k] & 63).to_u32() }
+            if p >= 65536 {
+                let q = p - 65536
+                push_unit(mut out, 55296 + (q >> 10))
+                push_unit(mut out, 56320 + (q & 1023))
+            } else { push_unit(mut out, p) }
+            i += wide
+            from = i
+            continue
+        }
+        if c == '"' || c == '\\' { out.push_byte('\\'); out.push_byte(c) }
+        else if c == '\n' { out.push_str("\\n") }
+        else if c == '\t' { out.push_str("\\t") }
+        else if c == '\r' { out.push_str("\\r") }
+        else { push_unit(mut out, c.to_u32()) }
+        i += 1
+        from = i
+    }
+    if n > from { out.push_bytes(s[from..n]) }
+    out.push_byte('"')
+}
+
+fn push_unit(mut out: std.bytes.Bytes, unit: u32) {
+    out.push_str("\\u")
+    out.push_hex(unit.to_u64(), 4, .Lower)
+}
+
+test "a small document" {
+    let w = writer()
+    w.open('{')
+    w.kv("a\"b", "\\\n\u{1}é€😀\u{7f}")
+    w.key("l")
+    w.open('[')
+    w.num(1)
+    w.null()
+    w.bool(true)
+    w.close(']')
+    w.oid("o", .None)
+    w.content("x")
+    w.close('}')
+    assert w.b.to_str()? == "{\"a\\\"b\":\"\\\\\\n\\u0001\\u00e9\\u20ac\\ud83d\\ude00\\u007f\",\"l\":[1,null,true],\"o\":null,\"encoding\":\"utf-8\",\"content\":\"x\"}"
+    let v = writer()
+    v.content(b"\xff\x00")
+    assert v.b.to_str()? == "\"encoding\":\"base64\",\"content\":\"/wA=\""
+}

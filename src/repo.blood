@@ -1,0 +1,118 @@
+namespace bgit.repo
+
+// Finding a repository, and the proof that a checkout and its Git folder belong to each other.
+
+/// Where a repository is. All paths are absolute and hold no link.
+pub struct Place {
+    /// The top of the checkout; "" for a bare repository.
+    pub top: str
+    /// The Git folder of this checkout, and the one that all its worktrees share.
+    pub gitdir: str
+    pub common: str
+    /// What nothing that is read may leave: the folder around the shared Git folder.
+    pub root: str
+}
+
+fn canonical(path: str) -> Option<str> needs { std.sys.Fs } { try { Option.Some(std.sys.Fs.resolve(path)?) } catch { std.sys.IoError { path: _, kind: _ } => .None } }
+
+/// is_git_directory: HEAD, objects/ and refs/, the last two in the shared folder.
+fn is_admin(gitdir: str, common: str) -> bool needs { std.sys.Fs } {
+    !(bgit.disk.look("$gitdir/HEAD") is .None) && !(bgit.disk.look("$common/objects") is .None) && !(bgit.disk.look("$common/refs") is .None)
+}
+
+/// The one line of a pointer file, without its line end.
+fn pointer(path: str, lead: str) -> Option<str> needs { std.sys.Fs } fails { bgit.GitError } {
+    let .Some(raw) = bgit.disk.admin_file(path, 65536, .One)? else { return .None }
+    let end = raw.len()
+    while end > 0 && (raw.byte(end - 1) == '\n' || raw.byte(end - 1) == '\r') { end -= 1 }
+    if !bgit.util.at(raw, 0, lead) || end <= lead.len() { fail bgit.corrupt("a pointer file of the repository is broken") }
+    let text = bgit.util.name(raw.view_of()[lead.len()..end])?
+    if text.contains("\n") || text.contains("\0") { fail bgit.corrupt("a pointer file of the repository is broken") }
+    .Some(text)
+}
+
+/// The folder that a pointer in `from` leads to.
+fn target(from: str, to: str) -> str needs { std.sys.Fs } fails { bgit.GitError } {
+    let .Some(real) = canonical(if to.starts_with("/") { to } else { "$from/$to" }) else { fail bgit.not_found("the Git folder that a pointer names does not exist") }
+    if !bgit.disk.is_dir(real) { fail bgit.refused("a pointer of the repository leads to no folder") }
+    real
+}
+
+fn around(common: str) -> str { if bgit.util.base(common) == ".git" { let up = bgit.util.dir(common).to_owned(); if up.len() == 0 { "/" } else { up } } else { common.clone() } }
+
+/// A checkout whose `.git` is a file: a linked worktree or a submodule. The file alone proves nothing, because anybody can
+/// write one that names a foreign repository. That repository has to name this checkout too.
+fn pointed(top: str) -> Place needs { std.sys.Fs } fails { bgit.GitError } {
+    let alone = bgit.refused("the .git file names a repository that does not name this checkout")
+    let .Some(to) = pointer("$top/.git", "gitdir: ")? else { fail alone }
+    let gitdir = target(top, to)?
+    if pointer("$gitdir/commondir", "")? is .Some(up) {
+        let common = target(gitdir, up)?
+        if bgit.util.dir(gitdir) != "$common/worktrees" { fail alone }
+        let .Some(back) = pointer("$gitdir/gitdir", "")? else { fail alone }
+        let home = bgit.util.dir(if back.starts_with("/") { back } else { "$gitdir/$back" }).to_owned()
+        if (canonical(home) ?? "") != top || !back.ends_with("/.git") { fail alone }
+        return Place { top: top.clone(), gitdir, root: around(common), common }
+    }
+    let .Some(home) = bgit.config.load(gitdir, gitdir)?.worktree else { fail alone }
+    if (canonical(if home.starts_with("/") { home } else { "$gitdir/$home" }) ?? "") != top { fail alone }
+    Place { top: top.clone(), common: gitdir.clone(), root: around(gitdir), gitdir }
+}
+
+/// The repository that `path` lies in: the nearest folder upwards with a `.git`, or a bare repository.
+pub fn find(path: str) -> Place needs { std.sys.Fs } fails { bgit.GitError } {
+    if path.len() == 0 || path.contains("\0") { fail bgit.bad_args("the path of a repository is empty or holds a NUL byte") }
+    let .Some(here) = canonical(path) else { fail bgit.not_found("the path of the repository does not exist") }
+    if !bgit.disk.is_dir(here) { here = bgit.util.dir(here).to_owned() }
+    for _ in 0u64..4096 {
+        let lead: str = if here == "/" { "" } else { here.clone() }
+        let dot = "$lead/.git"
+        match bgit.disk.see(dot) {
+            .Gone => {}
+            .Lost => fail bgit.io("a folder on the way to the repository cannot be read")
+            .Here(st) => {
+                if st.kind is .Symlink { fail bgit.refused("the Git folder is a symbolic link") }
+                if st.kind is .File { return pointed(here)? }
+                if st.kind is .Dir && is_admin(dot, dot) {
+                    if !(bgit.disk.look("$dot/commondir") is .None) { fail bgit.unsupported("the Git folder shares the one of another repository") }
+                    return Place { top: here.clone(), gitdir: dot.clone(), common: dot.clone(), root: here.clone() }
+                }
+            }
+        }
+        if is_admin(here, here) { return Place { top: "", gitdir: here.clone(), common: here.clone(), root: around(here) } }
+        if here == "/" { break }
+        here = bgit.util.dir(here).to_owned()
+        if here.len() == 0 { here = "/" }
+    }
+    fail bgit.not_found("there is no Git repository at or above the path")
+}
+
+test "MemFs: checkouts, worktrees and strangers" {
+    provide { std.sys.MemFs } {
+        for d in ["/w/repo/.git/objects", "/w/repo/.git/refs", "/w/repo/src/deep", "/w/repo/.git/worktrees/side", "/w/side", "/w/thief", "/w/plain", "/w/bare.git/objects", "/w/bare.git/refs",
+                  "/w/repo/.git/modules/m/objects", "/w/repo/.git/modules/m/refs", "/w/repo/m", "/w/link"] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.write_text("/w/repo/.git/HEAD", "ref: refs/heads/main\n")?
+        std.sys.write_text("/w/bare.git/HEAD", "ref: refs/heads/main\n")?
+        std.sys.write_text("/w/repo/.git/modules/m/HEAD", "ref: refs/heads/main\n")?
+        std.sys.write_text("/w/repo/.git/modules/m/config", "[core]\nworktree = ../../../m\n")?
+        std.sys.write_text("/w/repo/m/.git", "gitdir: ../.git/modules/m\n")?
+        std.sys.write_text("/w/repo/.git/worktrees/side/HEAD", "ref: refs/heads/side\n")?
+        std.sys.write_text("/w/repo/.git/worktrees/side/commondir", "../..\n")?
+        std.sys.write_text("/w/repo/.git/worktrees/side/gitdir", "/w/side/.git\n")?
+        std.sys.write_text("/w/side/.git", "gitdir: /w/repo/.git/worktrees/side\n")?
+        let a = find("/w/repo/src/deep")?
+        assert a.top == "/w/repo" && a.gitdir == "/w/repo/.git" && a.common == a.gitdir && a.root == "/w/repo"
+        let b = find("/w/side")?
+        assert b.top == "/w/side" && b.gitdir == "/w/repo/.git/worktrees/side" && b.common == "/w/repo/.git" && b.root == "/w/repo"
+        let c = find("/w/bare.git/refs")?
+        assert c.top == "" && c.common == "/w/bare.git" && c.root == "/w/bare.git"
+        assert find("/w/repo/m")?.gitdir == "/w/repo/.git/modules/m"
+        for to in ["/w/repo/.git", "/w/repo/.git/worktrees/side", "/w/repo/.git/modules/m"] {
+            std.sys.write_text("/w/thief/.git", "gitdir: $to\n")?
+            assert try { let _ = find("/w/thief")?; false } catch { bgit.GitError { code, .. } => code == .Refused }
+        }
+        std.sys.Fs.symlink("/w/repo/.git", "/w/link/.git")?
+        assert try { let _ = find("/w/link")?; false } catch { bgit.GitError { code, .. } => code == .Refused }
+        for none in ["/w/plain", "/none"] { assert try { let _ = find(none)?; false } catch { bgit.GitError { code, .. } => code == .NotFound } }
+    }
+}

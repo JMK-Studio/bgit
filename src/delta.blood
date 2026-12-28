@@ -1,0 +1,193 @@
+namespace bgit.delta
+
+// What differs between two trees, between a tree and the index, and between a tree and the worktree. The order is that
+// of Git's own output: full paths, byte by byte.
+
+/// Mode 0: the side has no such path.
+pub struct Change {
+    pub path: str
+    pub old: bgit.tree.Ent
+    pub new: bgit.tree.Ent
+    /// The new side is the file in the worktree, whose id is not known.
+    pub live: bool
+    /// Of a submodule: it has changes that are not committed in it.
+    pub soiled: bool
+}
+
+const NONE: bgit.tree.Ent = bgit.tree.Ent { mode: 0, oid: bgit.util.Oid { a: 0, b: 0, c: 0 } }
+
+fn kind(mode: u32) -> u32 { mode & 61440 }
+
+/// The letter of `git diff --name-status` without rename detection.
+pub fn Change.letter(c: Change) -> str {
+    if c.old.mode == 0 { "A" } else if c.new.mode == 0 { "D" } else if kind(c.old.mode) != kind(c.new.mode) { "T" } else { "M" }
+}
+
+fn put(mut out: Vec<Change>, spec: bgit.spec.Spec, path: str, old: bgit.tree.Ent, new: bgit.tree.Ent) {
+    if spec.covers(path) { out.push(Change { path: path.clone(), old, new, live: false, soiled: false }) }
+}
+
+/// Every file of a tree, as added or as deleted.
+fn whole(mut s: bgit.odb.Store, tree: bgit.util.Oid, dir: str, added: bool, spec: bgit.spec.Spec, depth: u64, mut out: Vec<Change>) needs { std.sys.Fs } fails { bgit.GitError } {
+    if depth > 400 { fail bgit.unsupported("the folders are nested too deeply") }
+    if !spec.enters(dir) { return }
+    let b: Vec<u8> = []
+    bgit.tree.read(mut s, tree, mut b)?
+    let i: u64 = 0
+    while i < b.len() {
+        let it = bgit.tree.item(b, i)?
+        i = it.next
+        let path = bgit.util.join(dir, bgit.util.name(b.view_of()[it.from..it.to])?)
+        if it.ent.mode == bgit.tree.DIR { whole(mut s, it.ent.oid, path, added, spec, depth + 1, mut out)? }
+        else if added { put(mut out, spec, path, NONE, it.ent) }
+        else { put(mut out, spec, path, it.ent, NONE) }
+    }
+}
+
+fn trees(mut s: bgit.odb.Store, a: bgit.util.Oid, b: bgit.util.Oid, dir: str, spec: bgit.spec.Spec, depth: u64, mut out: Vec<Change>) needs { std.sys.Fs } fails { bgit.GitError } {
+    if a == b || !spec.enters(dir) { return }
+    if depth > 400 { fail bgit.unsupported("the folders are nested too deeply") }
+    let x: Vec<u8> = []
+    let y: Vec<u8> = []
+    bgit.tree.read(mut s, a, mut x)?
+    bgit.tree.read(mut s, b, mut y)?
+    let i: u64 = 0
+    let j: u64 = 0
+    let left: Option<bgit.tree.Item> = .None
+    let right: Option<bgit.tree.Item> = .None
+    while i < x.len() || j < y.len() {
+        if left is .None && i < x.len() { left = Option.Some(bgit.tree.item(x, i)?) }
+        if right is .None && j < y.len() { right = Option.Some(bgit.tree.item(y, j)?) }
+        let turn: Ordering = .Equal
+        if left is .Some(l) {
+            if right is .Some(r) {
+                turn = bgit.tree.order(x.view_of()[l.from..l.to], l.ent.mode, y.view_of()[r.from..r.to], r.ent.mode)
+            } else { turn = .Less }
+        } else { turn = .Greater }
+        if turn is .Equal {
+            let .Some(l) = left else { break }
+            let .Some(r) = right else { break }
+            if l.ent != r.ent {
+                let path = bgit.util.join(dir, bgit.util.name(x.view_of()[l.from..l.to])?)
+                if l.ent.mode == bgit.tree.DIR { trees(mut s, l.ent.oid, r.ent.oid, path, spec, depth + 1, mut out)? }
+                else { put(mut out, spec, path, l.ent, r.ent) }
+            }
+            i = l.next
+            j = r.next
+            left = .None
+            right = .None
+        } else if turn is .Less {
+            let .Some(l) = left else { break }
+            let path = bgit.util.join(dir, bgit.util.name(x.view_of()[l.from..l.to])?)
+            if l.ent.mode == bgit.tree.DIR { whole(mut s, l.ent.oid, path, false, spec, depth + 1, mut out)? } else { put(mut out, spec, path, l.ent, NONE) }
+            i = l.next
+            left = .None
+        } else {
+            let .Some(r) = right else { break }
+            let path = bgit.util.join(dir, bgit.util.name(y.view_of()[r.from..r.to])?)
+            if r.ent.mode == bgit.tree.DIR { whole(mut s, r.ent.oid, path, true, spec, depth + 1, mut out)? } else { put(mut out, spec, path, NONE, r.ent) }
+            j = r.next
+            right = .None
+        }
+    }
+}
+
+/// `git diff-tree -r a b`.
+pub fn between(mut s: bgit.odb.Store, a: bgit.util.Oid, b: bgit.util.Oid, spec: bgit.spec.Spec) -> Vec<Change> needs { std.sys.Fs } fails { bgit.GitError } {
+    let out: Vec<Change> = []
+    trees(mut s, a, b, "", spec, 0, mut out)?
+    sorted(mut out)
+    out
+}
+
+fn sorted(mut v: Vec<Change>) {
+    for i in 1..v.len() { if !(std.text.cmp(v[i - 1].path, v[i].path) is .Less) { v.sort_by { x, y => std.text.cmp(x.path, y.path) }; return } }
+}
+
+/// The entries `lo..hi` of the index, all below `dir`, against a tree (none: against nothing).
+fn staged(mut s: bgit.odb.Store, tree: Option<bgit.util.Oid>, ix: bgit.index.Index, folder: u32, dir: str, lo: u64, hi: u64, spec: bgit.spec.Spec, depth: u64, mut out: Vec<Change>) needs { std.sys.Fs } fails { bgit.GitError } {
+    if depth > 400 { fail bgit.unsupported("the folders are nested too deeply") }
+    if !spec.enters(dir) { return }
+    // Git asks for this summary only below the top folder. A right index gives the same either way.
+    if folder != bgit.index.NONE && depth > 0 { if ix.folders[folder.to_u64()].tree is .Some(o) { if tree is .Some(t) { if t == o { return } } } }
+    let b: Vec<u8> = []
+    if tree is .Some(t) { bgit.tree.read(mut s, t, mut b)? }
+    let skip = if dir.len() == 0 { 0 } else { dir.len() + 1 }
+    let i: u64 = 0
+    let j = lo
+    let left: Option<bgit.tree.Item> = .None
+    while i < b.len() || j < hi {
+        if left is .None && i < b.len() { left = Option.Some(bgit.tree.item(b, i)?) }
+        let turn: Ordering = .Less
+        let path: str = ""
+        let below = false
+        if j < hi {
+            let full = ix.path(j)
+            let end = bgit.util.find(full, skip, '/')
+            below = end < full.len()
+            path = full[..end].clone()
+            let mine: [u8] = path
+            turn = if left is .Some(l) { bgit.tree.order(b.view_of()[l.from..l.to], l.ent.mode, mine[skip..], if below { bgit.tree.DIR } else { bgit.tree.FILE }) } else { .Greater }
+        }
+        if turn is .Less {
+            let .Some(l) = left else { break }
+            let gone = bgit.util.join(dir, bgit.util.name(b.view_of()[l.from..l.to])?)
+            if l.ent.mode == bgit.tree.DIR { whole(mut s, l.ent.oid, gone, false, spec, depth + 1, mut out)? } else { put(mut out, spec, gone, l.ent, NONE) }
+            i = l.next
+            left = .None
+            continue
+        }
+        let old = NONE
+        if turn is .Equal { if left is .Some(l) { old = l.ent; i = l.next; left = .None } }
+        if below {
+            let span = ix.span(path, j, hi)
+            // The rows are sorted, so the first one is in its own folder's span.
+            if span.1 <= j { fail bgit.unsupported("the index is out of order") }
+            let mine: [u8] = path
+            let sub = ix.child(folder, mine[skip..])
+            staged(mut s, if old.mode == 0 { .None } else { .Some(old.oid) }, ix, sub, path, j, span.1, spec, depth + 1, mut out)?
+            j = span.1
+        } else {
+            let new = if ix.rows[j].intent { NONE } else { ix.rows[j].ent }
+            if old != new { put(mut out, spec, path, old, new) }
+            j += 1
+        }
+    }
+}
+
+/// `git diff-index --cached tree`; without a tree everything in the index is new.
+pub fn cached(mut s: bgit.odb.Store, tree: Option<bgit.util.Oid>, ix: bgit.index.Index, spec: bgit.spec.Spec) -> Vec<Change> needs { std.sys.Fs } fails { bgit.GitError } {
+    let out: Vec<Change> = []
+    staged(mut s, tree, ix, if ix.folders.len() > 0 { 0 } else { bgit.index.NONE }, "", 0, ix.rows.len(), spec, 0, mut out)?
+    sorted(mut out)
+    out
+}
+
+/// `git diff-files`: the index against the worktree.
+pub fn files(ix: bgit.index.Index, dirty: Vec<bgit.work.Dirty>) -> Vec<Change> {
+    [Change { path: ix.path(d.row).to_owned(), old: if ix.rows[d.row].intent { NONE } else { ix.rows[d.row].ent }, new: bgit.tree.Ent { mode: d.mode, oid: d.commit }, live: true, soiled: d.soiled } for d in dirty if !(d.gone && ix.rows[d.row].intent)]
+}
+
+/// `git diff-index tree`: a tree against the worktree, given what the index has staged against that tree.
+pub fn worktree(move staged: Vec<Change>, ix: bgit.index.Index, dirty: Vec<bgit.work.Dirty>) -> Vec<Change> {
+    let out: Vec<Change> = []
+    let i: u64 = 0
+    for d in dirty {
+        let path = ix.path(d.row)
+        while i < staged.len() && std.text.cmp(staged[i].path, path) is .Less { out.push(staged[i].clone()); i += 1 }
+        let old = if ix.rows[d.row].intent { NONE } else { ix.rows[d.row].ent }
+        if i < staged.len() && staged[i].path == path { old = staged[i].old; i += 1 }
+        // Added to the index and gone from the disk: neither side has it.
+        if d.gone && old.mode == 0 { continue }
+        out.push(Change { path: path.to_owned(), old, new: bgit.tree.Ent { mode: d.mode, oid: d.commit }, live: true, soiled: d.soiled })
+    }
+    while i < staged.len() { out.push(staged[i].clone()); i += 1 }
+    out
+}
+
+test "letters" {
+    let f = bgit.tree.Ent { mode: bgit.tree.FILE, oid: bgit.util.zero() }
+    let l = bgit.tree.Ent { mode: bgit.tree.LINK, oid: bgit.util.zero() }
+    assert Change { path: "a", old: NONE, new: f, live: false, soiled: false }.letter() == "A" && Change { path: "a", old: f, new: NONE, live: false, soiled: false }.letter() == "D"
+    assert Change { path: "a", old: f, new: f, live: true, soiled: false }.letter() == "M" && Change { path: "a", old: f, new: l, live: true, soiled: false }.letter() == "T"
+}

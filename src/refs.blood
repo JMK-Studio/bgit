@@ -1,0 +1,402 @@
+namespace bgit.refs
+
+// HEAD, loose refs and packed-refs of one checkout. packed-refs is read once for each version of the file. A lookup bisects
+// its bytes, so one name among fifty thousand costs a few comparisons and no parse.
+
+pub struct Named {
+    pub name: str
+    pub oid: bgit.util.Oid
+    /// For an annotated tag: the object that it leads to.
+    pub peeled: Option<bgit.util.Oid>
+    /// Whether it stands in a file of its own; packed-refs has the peeled ids already.
+    pub loose: bool
+}
+
+pub struct Refs {
+    pub gitdir: str
+    pub common: str
+    /// packed-refs in the order of its names, and where the first row starts.
+    raw: std.bytes.Bytes
+    start: u64
+    sig: Option<bgit.disk.Sig>
+    /// Every row, once somebody has asked for all of them.
+    rows: Option<Vec<Named>>
+    /// How often packed-refs was read.
+    pub loads: u64
+}
+
+/// What HEAD says: the branch ref it names (full name), or none when it is detached; and the commit, when there is one.
+pub struct Head { pub branch: Option<str>, pub oid: Option<bgit.util.Oid> }
+
+pub fn refs(gitdir: str, common: str) -> Refs { Refs { gitdir: gitdir.clone(), common: common.clone(), raw: std.bytes.Bytes.new(), start: 0, sig: .None, rows: .None, loads: 0 } }
+
+fn odd(what: str) -> bgit.GitError { bgit.corrupt("the refs are broken: $what") }
+
+/// check_refname_format, one level allowed. It also keeps a name from leaving the refs folder.
+pub fn valid(name: str) -> bool {
+    let b: [u8] = name
+    let n = b.len()
+    if n == 0 || n > 1024 || b[0] == '/' || b[n - 1] == '/' || b[n - 1] == '.' || name == "@" { return false }
+    let start: u64 = 0
+    for i in 0..n + 1 {
+        if i == n || b[i] == '/' {
+            let part = b[start..i]
+            if part.len() == 0 || part[0] == '.' || (part.len() >= 5 && bgit.util.at(part, part.len() - 5, ".lock")) { return false }
+            start = i + 1
+            continue
+        }
+        let c = b[i]
+        if c <= 32 || c == 127 || c == '~' || c == '^' || c == ':' || c == '?' || c == '*' || c == '[' || c == '\\' { return false }
+        if i + 1 < n && ((c == '.' && b[i + 1] == '.') || (c == '@' && b[i + 1] == '{')) { return false }
+    }
+    true
+}
+
+const OWN: [str; 3] = ["refs/bisect", "refs/worktree", "refs/rewritten"]
+
+/// HEAD and its like (upper case, one level), and three ref folders, belong to one worktree.
+fn own(name: str) -> bool {
+    if name.starts_with("refs/") || name == "refs" { for o in OWN { if bgit.util.inside(name, o) { return true } }; return false }
+    let b: [u8] = name
+    for c in b { if !((c >= 'A' && c <= 'Z') || c == '-' || c == '_') { return false } }
+    true
+}
+
+// ---- packed-refs --------------------------------------------------------------------------------------------------------
+
+const HEADER: str = "# pack-refs with:"
+
+/// The rows from byte `from` on whose names start with `lead`, up to the first one that does not.
+fn rows_from(b: [u8], from: u64, lead: str) -> Vec<Named> fails { bgit.GitError } {
+    let out: Vec<Named> = []
+    let i = from
+    while i < b.len() {
+        let end = bgit.util.find(b, i, '\n')
+        if end >= b.len() { fail odd("packed-refs ends inside a line") }
+        let line = b[i..end]
+        i = end + 1
+        if line.len() > 0 && line[0] == '^' {
+            if line.len() != 41 || out.len() == 0 { fail odd("packed-refs has a broken line") }
+            let last = out.len() - 1
+            out[last].peeled = bgit.util.oid_hex(line, 1)
+            if out[last].peeled is .None { fail odd("packed-refs has a broken line") }
+            continue
+        }
+        if line.len() < 42 || line[40] != ' ' { fail odd("packed-refs has a broken line") }
+        if !bgit.util.at(line, 41, lead) { break }
+        let .Some(oid) = bgit.util.oid_hex(line, 0) else { fail odd("packed-refs has a broken line") }
+        let name = bgit.util.name(line[41..])?
+        if !valid(name) { fail odd("packed-refs has a broken name") }
+        if out.len() > 0 && !(std.text.cmp(out[out.len() - 1].name, name) is .Less) { fail odd("packed-refs is out of order") }
+        out.push(Named { name, oid, peeled: .None, loose: false })
+    }
+    out
+}
+
+/// packed-refs with its rows in order, and where they start. Git sorts the file itself since 2.14 and says so on the first line.
+fn ordered(move b: std.bytes.Bytes) -> (std.bytes.Bytes, u64) fails { bgit.GitError } {
+    if b.len() == 0 { return (move b, 0) }
+    if b.view_of()[b.len() - 1] != '\n' { fail odd("packed-refs ends inside a line") }
+    let start: u64 = 0
+    if bgit.util.at(b, 0, HEADER) {
+        start = bgit.util.find(b, 0, '\n') + 1
+        if std.bytes.find(b, 0, start, " sorted ") < start { return (move b, start) }
+    }
+    let lines: Vec<(str, u64, u64)> = []
+    let i = start
+    while i < b.len() {
+        let end = bgit.util.find(b, i, '\n') + 1
+        if b.view_of()[i] == '^' {
+            if lines.len() == 0 { fail odd("packed-refs has a broken line") }
+            let k = lines.len() - 1
+            lines[k] = (lines[k].0.clone(), lines[k].1, end)
+        } else {
+            if end - i < 43 { fail odd("packed-refs has a broken line") }
+            lines.push((bgit.util.name(b.view_of()[i + 41..end - 1])?, i, end))
+        }
+        i = end
+    }
+    lines.sort_by { x, y => std.text.cmp(x.0, y.0) }
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for l in lines { out.push_bytes(b.view_of()[l.1..l.2]) }
+    (move out, 0)
+}
+
+/// Have the present version of packed-refs at hand. One lstat when nothing has changed.
+fn load(mut r: Refs) needs { std.sys.Fs } fails { bgit.GitError } {
+    let path = "${r.common}/packed-refs"
+    for _ in 0u64..16 {
+        let now = bgit.disk.sig(path)
+        if now == r.sig { return }
+        r.rows = .None
+        r.sig = .None
+        r.raw = std.bytes.Bytes.new()
+        r.start = 0
+        r.loads += 1
+        let .Some(raw) = bgit.disk.admin_file(path, 1073741824, .One)? else { if now is .None { return }; continue }
+        // The bytes belong to the version only when it is still the same afterwards.
+        if bgit.disk.sig(path) != now { continue }
+        let (sorted, start) = ordered(move raw)?
+        r.raw = move sorted
+        r.start = start
+        r.sig = now
+        return
+    }
+    fail bgit.busy("packed-refs kept changing while it was read")
+}
+
+/// Where the first row stands whose name is not below `name`. A row's peeled line belongs to it.
+fn bound(b: [u8], start: u64, name: str) -> u64 fails { bgit.GitError } {
+    let lo = start
+    let hi = b.len()
+    let want: [u8] = name
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        // To the start of the row: back over the line, and over a peeled line to the one before it.
+        let at = lo + (if std.bytes.rfind_byte(b[lo..mid], '\n') is .Some(k) { k + 1 } else { 0 })
+        if b[at] == '^' { if at == lo { fail odd("packed-refs has a broken line") }; at = lo + (if std.bytes.rfind_byte(b[lo..at - 1], '\n') is .Some(k) { k + 1 } else { 0 }) }
+        let end = bgit.util.find(b, at, '\n')
+        if end < at + 42 || b[at + 40] != ' ' { fail odd("packed-refs has a broken line") }
+        if std.bytes.cmp(b[at + 41..end], want) is .Less {
+            lo = end + 1
+            if lo < b.len() && b[lo] == '^' { lo = bgit.util.find(b, lo, '\n') + 1 }
+        } else { hi = at }
+    }
+    lo
+}
+
+fn packed(mut r: Refs, name: str) -> Option<bgit.util.Oid> needs { std.sys.Fs } fails { bgit.GitError } {
+    load(mut r)?
+    let b = r.raw.view_of()
+    let at = bound(b, r.start, name)?
+    if at + 41 + name.len() >= b.len() || !bgit.util.at(b, at + 41, name) || b[at + 41 + name.len()] != '\n' { return .None }
+    let .Some(o) = bgit.util.oid_hex(b, at) else { fail odd("packed-refs has a broken line") }
+    .Some(o)
+}
+
+/// The packed refs below `folder`, in order.
+fn packed_below(mut r: Refs, folder: str) -> Vec<Named> needs { std.sys.Fs } fails { bgit.GitError } {
+    load(mut r)?
+    if folder != "refs" { let lead = "$folder/"; let at = bound(r.raw, r.start, lead)?; return rows_from(r.raw, at, lead)? }
+    if r.rows is .Some(known) { return known.clone() }
+    let all = rows_from(r.raw, r.start, "")?
+    r.rows = .Some(all.clone())
+    all
+}
+
+// ---- loose refs ---------------------------------------------------------------------------------------------------------
+
+enum Body { Link { to: str }, Id { oid: bgit.util.Oid }, Absent }
+
+pub fn parse_loose(b: [u8]) -> Body fails { bgit.GitError } {
+    if bgit.util.at(b, 0, "ref:") {
+        let to = bgit.util.name(bgit.util.trim(b[4..]))?
+        if !valid(to) { fail odd("a symbolic ref has a broken target") }
+        return .Link(to)
+    }
+    if bgit.util.oid_hex(b, 0) is .Some(oid) { if b.len() == 40 || bgit.util.is_space(b[40]) { return .Id(oid) } }
+    fail odd("a ref file has no object id")
+}
+
+fn home(r: Refs, name: str) -> str { if own(name) { r.gitdir.clone() } else { r.common.clone() } }
+
+fn body(r: Refs, name: str) -> Body needs { std.sys.Fs } fails { bgit.GitError } {
+    let base = home(r, name)
+    if !bgit.disk.plain_way(base, name) {
+        // A file in the place of a folder only means that there is no such ref.
+        if linked(base, name) { fail bgit.refused("a folder of refs is a symbolic link") }
+        return .Absent
+    }
+    let .Some(b) = bgit.disk.admin_file("$base/$name", 4096, .One)? else { return .Absent }
+    parse_loose(b)?
+}
+
+/// Whether a link stands on the way to a ref.
+fn linked(base: str, name: str) -> bool needs { std.sys.Fs } {
+    let at: str = base.clone()
+    for part in bgit.util.dir(name).to_owned().split("/") {
+        at = "$at/$part"
+        if bgit.disk.look(at) is .Some(st) { if st.kind is .Symlink { return true } }
+    }
+    false
+}
+
+/// The id that a full ref name leads to, and the last name on the way (they differ for a symbolic ref).
+pub fn Refs.follow(mut r: Refs, name: str) -> (str, Option<bgit.util.Oid>) needs { std.sys.Fs } fails { bgit.GitError } {
+    let cur = name.clone()
+    for _ in 0u64..6 {
+        match body(r, cur)? {
+            .Id(oid) => return (cur, .Some(oid)),
+            .Link(to) => { cur = to },
+            // `git pack-refs` writes the pack before it removes the loose file, so this order misses nothing.
+            .Absent => { let oid = packed(mut r, cur)?; return (cur, oid) },
+        }
+    }
+    fail odd("a symbolic ref has too many steps")
+}
+
+pub fn Refs.get(mut r: Refs, name: str) -> Option<bgit.util.Oid> needs { std.sys.Fs } fails { bgit.GitError } { r.follow(name)?.1 }
+
+pub fn Refs.head(mut r: Refs) -> Head needs { std.sys.Fs } fails { bgit.GitError } {
+    match body(r, "HEAD")? {
+        .Id(oid) => Head { branch: .None, oid: .Some(oid) },
+        .Link(to) => { let (last, oid) = r.follow(to)?; Head { branch: .Some(last), oid } },
+        .Absent => fail odd("there is no HEAD"),
+    }
+}
+
+/// The loose refs below a folder, in any order; a symbolic ref that leads nowhere has no id.
+fn walk(mut r: Refs, folder: str, depth: u64, mut out: Vec<(str, Option<bgit.util.Oid>)>) needs { std.sys.Fs } fails { bgit.GitError } {
+    if depth > 64 { fail odd("ref folders are too deep") }
+    let path = "${home(r, folder)}/$folder"
+    let .Some(st) = bgit.disk.look(path) else { return }
+    if !(st.kind is .Dir) { fail bgit.refused("a folder of refs is a link or no folder") }
+    let list = std.sys.Fs.list_lossless(path) catch {
+        std.sys.IoError { path: _, kind } => { if kind is .NotFound || kind is .NotDir { return }; fail bgit.io("a folder of refs cannot be read") }
+    }
+    if list.invalid.len() > 0 { fail bgit.unsupported("a ref name is not UTF-8") }
+    for e in list.entries {
+        if e.name.starts_with(".") || e.name.ends_with(".lock") { continue }
+        let name = "$folder/${e.name}"
+        // The shared folder has the three of the main worktree; those of this one come from its own folder.
+        if folder == "refs" && own(name) { continue }
+        if e.kind is .Dir { walk(mut r, name, depth + 1, mut out)?; continue }
+        if e.kind is .Symlink { fail bgit.refused("a ref is a symbolic link") }
+        if !valid(name) { fail odd("a loose ref has a broken name") }
+        let (_, oid) = r.follow(name)?
+        out.push((name, oid))
+        if out.len() > 4000000 { fail bgit.too_large("there are too many loose refs") }
+    }
+    if folder == "refs" { for o in OWN { walk(mut r, o, depth + 1, mut out)? } }
+}
+
+/// Every ref below `folder` ("refs", "refs/heads"), sorted by name; a loose ref hides its packed one.
+pub fn Refs.all(mut r: Refs, folder: str) -> Vec<Named> needs { std.sys.Fs } fails { bgit.GitError } {
+    let loose: Vec<(str, Option<bgit.util.Oid>)> = []
+    walk(mut r, folder, 0, mut loose)?
+    loose.sort_by { x, y => std.text.cmp(x.0, y.0) }
+    let packs = packed_below(mut r, folder)?
+    if loose.len() == 0 { return packs }
+    let out: Vec<Named> = Vec.with_capacity(packs.len() + loose.len())
+    let i: u64 = 0
+    for p in move packs {
+        while i < loose.len() && std.text.cmp(loose[i].0, p.name) is .Less { if loose[i].1 is .Some(oid) { out.push(Named { name: loose[i].0.clone(), oid, peeled: .None, loose: true }) }; i += 1 }
+        if i < loose.len() && loose[i].0 == p.name {
+            // Even one that leads nowhere hides the packed ref of its name.
+            if loose[i].1 is .Some(oid) { out.push(Named { name: loose[i].0.clone(), oid, peeled: .None, loose: true }) }
+            i += 1
+            continue
+        }
+        out.push(p)
+    }
+    while i < loose.len() { if loose[i].1 is .Some(oid) { out.push(Named { name: loose[i].0.clone(), oid, peeled: .None, loose: true }) }; i += 1 }
+    out
+}
+
+/// The names a short name can stand for, in Git's order.
+fn spellings(name: str) -> [str; 6] {
+    ["$name", "refs/$name", "refs/tags/$name", "refs/heads/$name", "refs/remotes/$name", "refs/remotes/$name/HEAD"]
+}
+
+/// The first ref that a short name stands for.
+pub fn Refs.dwim(mut r: Refs, name: str) -> Option<bgit.util.Oid> needs { std.sys.Fs } fails { bgit.GitError } {
+    if !valid(name) { return .None }
+    let first = true
+    for full in spellings(name) {
+        // `$GIT_DIR/config` and the like are files, but no refs.
+        let lone = first && !name.starts_with("refs/") && !own(name)
+        first = false
+        if lone { continue }
+        if r.get(full)? is .Some(o) { return .Some(o) }
+    }
+    .None
+}
+
+/// shorten_unambiguous_ref, not strict: the short name of an upstream.
+pub fn Refs.shorten(mut r: Refs, full: str) -> str needs { std.sys.Fs } fails { bgit.GitError } {
+    let heads: [str; 6] = ["", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/", "refs/remotes/"]
+    let i: u64 = 5
+    while i > 0 {
+        let lead = heads[i]
+        let tail: str = if i == 5 { "/HEAD" } else { "" }
+        if full.len() > lead.len() + tail.len() && full.starts_with(lead) && full.ends_with(tail) {
+            let short: str = full[lead.len()..full.len() - tail.len()].clone()
+            let clash = false
+            for j in 0..i { if j > 0 || own(short) { if r.get(spellings(short)[j])? is .Some(_) { clash = true } } }
+            if !clash { return short }
+        }
+        i -= 1
+    }
+    full.clone()
+}
+
+test "ref names" {
+    for good in ["HEAD", "refs/heads/a", "a/b.c", "feature/x@y", "a-b_c"] { assert valid(good) }
+    for bad in ["", "/a", "a/", "a//b", "a..b", ".a", "a/.b", "a.lock", "a.lock/b", "a b", "a~1", "a^", "a:b", "a?", "a*", "a[", "a\\b", "a@{1}", "@", "a.", "a\u{7f}"] { assert !valid(bad) }
+    assert own("HEAD") && own("ORIG_HEAD") && !own("main") && own("refs/bisect/bad") && !own("refs/heads/HEAD") && !own("refs/bisected")
+}
+
+priv fn rows(text: str) -> Vec<Named> fails { bgit.GitError } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    let (raw, start) = ordered(move b)?
+    rows_from(raw, start, "")?
+}
+
+test "packed-refs and ref files" {
+    let a: str = "0123456789abcdef0123456789abcdef01234567"
+    let b: str = "1123456789abcdef0123456789abcdef01234567"
+    let got = rows("# pack-refs with: peeled fully-peeled \n$b refs/tags/v1\n^$a\n$a refs/heads/main\n")?
+    assert got.len() == 2 && got[0].name == "refs/heads/main" && got[1].peeled is .Some(_)
+    for bad in ["$a refs/heads/x", "$a\n", "^$a\n", "$a refs/heads/x\n$a refs/heads/x\n", "zz refs/heads/x\n", "$a refs/../x\n", "$a refs/heads/x\n# pack-refs with:\n", "# x\n", "# pack-refs with: sorted \n$a refs/z\n$a refs/a\n"] {
+        assert try { let _ = rows(bad)?; false } catch { bgit.GitError { .. } => true }
+    }
+    assert parse_loose("ref: refs/heads/a\n")? is .Link(_) && parse_loose("$a\n")? is .Id(_) && parse_loose(a)? is .Id(_)
+    for bad in ["", "ref: ../../x", "${a}0\n", "xyz"] { assert try { parse_loose(bad)?; false } catch { bgit.GitError { .. } => true } }
+}
+
+test "bisection finds every row and no other" {
+    let a: str = "0123456789abcdef0123456789abcdef01234567"
+    for n in [0u64, 1, 2, 3, 8, 57] {
+        let names = ["refs/tags/${if i % 2 == 0 { "v" } else { "long-name-" }}${100 + i}" for i in 0..n]
+        names.sort()
+        let b = std.bytes.Bytes.new()
+        b.push_str("# pack-refs with: peeled fully-peeled sorted \n")
+        for i in 0..n { b.push_str("$a ${names[i]}\n"); if i % 3 == 0 { b.push_str("^$a\n") } }
+        let start = bgit.util.find(b, 0, '\n') + 1
+        for name in names { let at = bound(b, start, name)?; assert bgit.util.at(b, at + 41, "$name\n") }
+        for name in ["refs/a", "refs/tags/v1000", "refs/z"] { let at = bound(b, start, name)?; assert !bgit.util.at(b, at + 41, "$name\n") }
+        assert bound(b, start, "refs/z")? == b.len() && bound(b, start, "refs/a")? == start
+    }
+}
+
+test "MemFs: lookup, links and the cache" {
+    provide { std.sys.MemFs } {
+        let a: str = "0123456789abcdef0123456789abcdef01234567"
+        let b: str = "1123456789abcdef0123456789abcdef01234567"
+        for d in ["/g/refs/heads/f", "/g/refs/remotes/origin", "/g/wt/refs/bisect", "/out"] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.write_text("/g/wt/HEAD", "ref: refs/heads/f/x\n")?
+        std.sys.write_text("/g/wt/refs/bisect/bad", "$a\n")?
+        std.sys.write_text("/g/refs/heads/f/x", "$a\n")?
+        std.sys.write_text("/g/refs/remotes/origin/HEAD", "ref: refs/remotes/origin/main\n")?
+        std.sys.write_text("/g/packed-refs", "$b refs/heads/f/x\n$b refs/heads/main\n$b refs/remotes/origin/main\n$b refs/tags/main\n")?
+        let r = refs("/g/wt", "/g")
+        let h = r.head()?
+        assert (h.branch ?? "") == "refs/heads/f/x" && (h.oid ?? bgit.util.zero()).hex() == a
+        assert (r.dwim("origin")? ?? bgit.util.zero()).hex() == b && r.dwim("nope")? is .None && r.dwim("a..b")? is .None && r.dwim("f")? is .None
+        let all: Vec<str> = ["${n.name} ${n.oid.hex()[0..1]}" for n in r.all("refs/heads")?]
+        assert all == ["refs/heads/f/x 0", "refs/heads/main 1"]
+        let every: Vec<str> = [n.name.clone() for n in r.all("refs")?]
+        assert every == ["refs/bisect/bad", "refs/heads/f/x", "refs/heads/main", "refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/tags/main"]
+        assert r.shorten("refs/remotes/origin/main")? == "origin/main" && r.shorten("refs/heads/main")? == "heads/main"
+        assert r.shorten("refs/remotes/origin/HEAD")? == "origin" && r.loads == 1
+        std.sys.write_text("/g/packed-refs", "$a refs/heads/later\n")?
+        assert (r.get("refs/heads/later")? ?? bgit.util.zero()).hex() == a && r.get("refs/heads/main")? is .None && r.loads == 2
+        std.sys.write_text("/out/x", "$a\n")?
+        std.sys.Fs.symlink("/out/x", "/g/refs/heads/link")?
+        std.sys.Fs.symlink("/out", "/g/refs/heads/away")?
+        for name in ["refs/heads/link", "refs/heads/away/x"] { assert try { r.get(name)?; false } catch { bgit.GitError { code, .. } => code == .Refused } }
+        assert try { let _ = r.all("refs")?; false } catch { bgit.GitError { code, .. } => code == .Refused }
+        assert r.get("refs/heads/f/x")? is .Some(_)
+    }
+}

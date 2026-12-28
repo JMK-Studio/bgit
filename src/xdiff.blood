@@ -1,0 +1,581 @@
+namespace bgit.xdiff
+
+// Line diffs that agree with Git's. Its Myers diff gives up on a shortest script under several heuristics, and its histogram
+// diff falls back to Myers, so only the same steps give the same hunks: this follows xprepare.c, xdiffi.c and xhistogram.c.
+
+@derive(Copy, Eq)
+pub enum Algorithm { Myers, Histogram }
+
+/// A run of changed lines: `n1` lines from line `i1` of the old text become `n2` lines from line `i2` of the new one.
+@derive(Copy, Eq)
+pub struct Change { pub i1: u64, pub n1: u64, pub i2: u64, pub n2: u64 }
+
+const SPARE_MIN: i64 = 256
+const SNAKE: i64 = 20
+const HEUR_MIN: i64 = 256
+const HEUR_K: i64 = 4
+const FAR: i64 = 1152921504606846976
+const WINDOW: u64 = 100
+const KEEP_RUN: u64 = 4
+const MANY: u64 = 1024
+
+// ---- lines ------------------------------------------------------------------------------------------------------------
+
+/// Where each line starts, and the length of the text behind them.
+pub fn starts(b: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(b.len() / 24 + 2)
+    let at: u64 = 0
+    while at < b.len() { out.push(at); at = bgit.util.find(b, at, '\n') + 1 }
+    out.push(b.len())
+    out
+}
+
+/// Numbers for lines: equal lines of up to three texts get equal numbers.
+pub struct Classes { table: Vec<u32>, side: Vec<u8>, from: Vec<u64>, to: Vec<u64> }
+
+pub fn classes(lines: u64) -> Classes {
+    let size: u64 = 16
+    while size < lines * 2 { size = size * 2 }
+    Classes { table: Vec.filled(size, 0), side: [], from: [], to: [] }
+}
+
+pub fn Classes.count(c: Classes) -> u64 { c.side.len() }
+
+fn mix(b: [u8]) -> u64 {
+    let h: u64 = 0x9e3779b97f4a7c15 ^ b.len()
+    let i: u64 = 0
+    while i + 8 <= b.len() { h = (h ^ std.bytes.load_u64_be(b, i)).wrapping_mul(0xff51afd7ed558ccd); h ^= h >> 32; i += 8 }
+    while i < b.len() { h = (h ^ b[i].to_u64()).wrapping_mul(0x100000001b3); i += 1 }
+    h ^= h >> 29
+    h
+}
+
+/// The numbers of the lines of text `side`, whose lines start at `at`. `a`, `b` and `c` are the texts 0, 1 and 2.
+pub fn Classes.number(mut k: Classes, a: [u8], b: [u8], c: [u8], side: u8, at: Vec<u64>) -> Vec<u32> {
+    let text = if side == 0 { a } else if side == 1 { b } else { c }
+    let out: Vec<u32> = Vec.with_capacity(at.len())
+    let mask = k.table.len() - 1
+    for i in 0..at.len() - 1 {
+        let line = text[at[i]..at[i + 1]]
+        let slot = mix(line) & mask
+        loop {
+            let v = k.table[slot]
+            if v == 0 {
+                k.side.push(side)
+                k.from.push(at[i])
+                k.to.push(at[i + 1])
+                k.table[slot] = k.side.len().to_u32()
+                out.push(k.side.len().to_u32() - 1)
+                break
+            }
+            let n = (v - 1).to_u64()
+            let other = if k.side[n] == 0 { a } else if k.side[n] == 1 { b } else { c }
+            if bgit.util.same(other[k.from[n]..k.to[n]], line) { out.push(v - 1); break }
+            slot = (slot + 1) & mask
+        }
+    }
+    out
+}
+
+fn bogosqrt(n: u64) -> u64 {
+    let i: u64 = 1
+    let left = n
+    while left > 0 { i = i << 1; left = left >> 2 }
+    i
+}
+
+// ---- Myers --------------------------------------------------------------------------------------------------------------
+
+/// xdl_clean_mmatch.
+fn lonely(dis: Vec<u8>, i: u64, lo: u64, hi: u64) -> bool {
+    let s = if i - lo > WINDOW { i - WINDOW } else { lo }
+    let e = if hi - i > WINDOW { i + WINDOW } else { hi }
+    let none0: u64 = 0
+    let many0: u64 = 1
+    let r: u64 = 1
+    while i >= s + r {
+        if dis[i - r] == 0 { none0 += 1 } else if dis[i - r] == 2 { many0 += 1 } else { break }
+        r += 1
+    }
+    if none0 == 0 { return false }
+    let none1: u64 = 0
+    let many1: u64 = 1
+    r = 1
+    while i + r <= e {
+        if dis[i + r] == 0 { none1 += 1 } else if dis[i + r] == 2 { many1 += 1 } else { break }
+        r += 1
+    }
+    if none1 == 0 { return false }
+    let many = many0 + many1
+    many * KEEP_RUN < many + none0 + none1
+}
+
+/// How often each class stands in the lines at hand.
+struct Tally { old: Vec<u32>, new: Vec<u32> }
+
+/// What is left of one side for the search: the classes and the places of the lines. The others are marked as changed.
+fn cleanup(ids: [u32], other: Vec<u32>, lo: u64, hi: u64, mut left: Vec<u32>, mut place: Vec<u64>, mut on: Vec<u8>, base: u64) {
+    if lo >= hi { return }
+    let limit = bogosqrt(ids.len())
+    if limit > MANY { limit = MANY }
+    let dis: Vec<u8> = Vec.zeroed_u8(ids.len())
+    for i in lo..hi {
+        let n = other[ids[i].to_u64()].to_u64()
+        dis[i] = if n == 0 { 0 } else if n >= limit { 2 } else { 1 }
+    }
+    for i in lo..hi {
+        if dis[i] == 1 || (dis[i] == 2 && !lonely(dis, i, lo, hi - 1)) { left.push(ids[i]); place.push(base + i) } else { on[base + i] = 1 }
+    }
+}
+
+/// The lines that are left on both sides, and where to mark them.
+struct Sides { x: Vec<u32>, y: Vec<u32>, px: Vec<u64>, py: Vec<u64> }
+struct Env { f: Vec<i64>, b: Vec<i64>, base: i64, spare: i64 }
+@derive(Copy)
+struct Split { i1: i64, i2: i64, lo: bool, hi: bool }
+
+fn ix(d: i64) -> u64 { d.to_u64() }
+
+/// xdl_split.
+fn split(x: Vec<u32>, off1: i64, lim1: i64, y: Vec<u32>, off2: i64, lim2: i64, minimal: bool, mut env: Env) -> Split {
+    let o = env.base
+    let dmin = off1 - lim2
+    let dmax = lim1 - off2
+    let fmid = off1 - off2
+    let bmid = lim1 - lim2
+    let odd = (fmid - bmid) & 1 != 0
+    let fmin = fmid
+    let fmax = fmid
+    let bmin = bmid
+    let bmax = bmid
+    env.f[ix(o + fmid)] = off1
+    env.b[ix(o + bmid)] = lim1
+    let cost: i64 = 0
+    loop {
+        cost += 1
+        let snake = false
+        if fmin > dmin { fmin -= 1; env.f[ix(o + fmin - 1)] = -1 } else { fmin += 1 }
+        if fmax < dmax { fmax += 1; env.f[ix(o + fmax + 1)] = -1 } else { fmax -= 1 }
+        let d = fmax
+        while d >= fmin {
+            let at = ix(o + d)
+            let i1 = if env.f[at - 1] >= env.f[at + 1] { env.f[at - 1] + 1 } else { env.f[at + 1] }
+            let first = i1
+            let i2 = i1 - d
+            while i1 < lim1 && i2 < lim2 && x[ix(i1)] == y[ix(i2)] { i1 += 1; i2 += 1 }
+            if i1 - first > SNAKE { snake = true }
+            env.f[at] = i1
+            if odd && bmin <= d && d <= bmax && env.b[at] <= i1 { return Split { i1, i2, lo: true, hi: true } }
+            d -= 2
+        }
+        if bmin > dmin { bmin -= 1; env.b[ix(o + bmin - 1)] = FAR } else { bmin += 1 }
+        if bmax < dmax { bmax += 1; env.b[ix(o + bmax + 1)] = FAR } else { bmax -= 1 }
+        d = bmax
+        while d >= bmin {
+            let at = ix(o + d)
+            let i1 = if env.b[at - 1] < env.b[at + 1] { env.b[at - 1] } else { env.b[at + 1] - 1 }
+            let first = i1
+            let i2 = i1 - d
+            while i1 > off1 && i2 > off2 && x[ix(i1 - 1)] == y[ix(i2 - 1)] { i1 -= 1; i2 -= 1 }
+            if first - i1 > SNAKE { snake = true }
+            env.b[at] = i1
+            if !odd && fmin <= d && d <= fmax && i1 <= env.f[at] { return Split { i1, i2, lo: true, hi: true } }
+            d -= 2
+        }
+        if minimal { continue }
+        if snake && cost > HEUR_MIN {
+            let best: i64 = 0
+            let got = Split { i1: 0, i2: 0, lo: true, hi: false }
+            d = fmax
+            while d >= fmin {
+                let i1 = env.f[ix(o + d)]
+                let i2 = i1 - d
+                let v = (i1 - off1) + (i2 - off2) - (if d > fmid { d - fmid } else { fmid - d })
+                if v > HEUR_K * cost && v > best && off1 + SNAKE <= i1 && i1 < lim1 && off2 + SNAKE <= i2 && i2 < lim2 {
+                    let k: i64 = 1
+                    while x[ix(i1 - k)] == y[ix(i2 - k)] {
+                        if k == SNAKE { best = v; got.i1 = i1; got.i2 = i2; break }
+                        k += 1
+                    }
+                }
+                d -= 2
+            }
+            if best > 0 { return got }
+            got.lo = false
+            got.hi = true
+            d = bmax
+            while d >= bmin {
+                let i1 = env.b[ix(o + d)]
+                let i2 = i1 - d
+                let v = (lim1 - i1) + (lim2 - i2) - (if d > bmid { d - bmid } else { bmid - d })
+                if v > HEUR_K * cost && v > best && off1 < i1 && i1 <= lim1 - SNAKE && off2 < i2 && i2 <= lim2 - SNAKE {
+                    let k: i64 = 0
+                    while x[ix(i1 + k)] == y[ix(i2 + k)] {
+                        if k == SNAKE - 1 { best = v; got.i1 = i1; got.i2 = i2; break }
+                        k += 1
+                    }
+                }
+                d -= 2
+            }
+            if best > 0 { return got }
+        }
+        if cost >= env.spare {
+            let far: i64 = -1
+            let far1: i64 = -1
+            d = fmax
+            while d >= fmin {
+                let i1 = if env.f[ix(o + d)] < lim1 { env.f[ix(o + d)] } else { lim1 }
+                let i2 = i1 - d
+                if lim2 < i2 { i1 = lim2 + d; i2 = lim2 }
+                if far < i1 + i2 { far = i1 + i2; far1 = i1 }
+                d -= 2
+            }
+            let near = FAR
+            let near1 = FAR
+            d = bmax
+            while d >= bmin {
+                let i1 = if off1 > env.b[ix(o + d)] { off1 } else { env.b[ix(o + d)] }
+                let i2 = i1 - d
+                if i2 < off2 { i1 = off2 + d; i2 = off2 }
+                if i1 + i2 < near { near = i1 + i2; near1 = i1 }
+                d -= 2
+            }
+            return if (lim1 + lim2) - near < far - (off1 + off2) { Split { i1: far1, i2: far - far1, lo: true, hi: false } }
+                   else { Split { i1: near1, i2: near - near1, lo: false, hi: true } }
+        }
+    }
+}
+
+/// xdl_recs_cmp.
+fn compare(s: Sides, from1: i64, to1: i64, from2: i64, to2: i64, minimal: bool, mut env: Env, mut cx: Vec<u8>, mut cy: Vec<u8>) {
+    let off1 = from1
+    let off2 = from2
+    let lim1 = to1
+    let lim2 = to2
+    while off1 < lim1 && off2 < lim2 && s.x[ix(off1)] == s.y[ix(off2)] { off1 += 1; off2 += 1 }
+    while off1 < lim1 && off2 < lim2 && s.x[ix(lim1 - 1)] == s.y[ix(lim2 - 1)] { lim1 -= 1; lim2 -= 1 }
+    if off1 == lim1 { for i in ix(off2)..ix(lim2) { cy[s.py[i]] = 1 }; return }
+    if off2 == lim2 { for i in ix(off1)..ix(lim1) { cx[s.px[i]] = 1 }; return }
+    let at = split(s.x, off1, lim1, s.y, off2, lim2, minimal, mut env)
+    compare(s, off1, at.i1, off2, at.i2, at.lo, mut env, mut cx, mut cy)
+    compare(s, at.i1, lim1, at.i2, lim2, at.hi, mut env, mut cx, mut cy)
+}
+
+/// xdl_do_diff on the lines `x` and `y`, which stand at `at1` and `at2` of their texts.
+fn myers(x: [u32], y: [u32], at1: u64, at2: u64, mut t: Tally, mut cx: Vec<u8>, mut cy: Vec<u8>) {
+    let n1 = x.len()
+    let n2 = y.len()
+    for v in x { t.old[v.to_u64()] += 1 }
+    for v in y { t.new[v.to_u64()] += 1 }
+    // xdl_trim_ends.
+    let least = if n1 < n2 { n1 } else { n2 }
+    let lo: u64 = 0
+    while lo < least && x[lo] == y[lo] { lo += 1 }
+    let tail: u64 = 0
+    while tail < least - lo && x[n1 - 1 - tail] == y[n2 - 1 - tail] { tail += 1 }
+    let s = Sides { x: [], y: [], px: [], py: [] }
+    cleanup(x, t.new, lo, n1 - tail, mut s.x, mut s.px, mut cx, at1)
+    cleanup(y, t.old, lo, n2 - tail, mut s.y, mut s.py, mut cy, at2)
+    for v in x { t.old[v.to_u64()] = 0 }
+    for v in y { t.new[v.to_u64()] = 0 }
+    let diags = s.x.len() + s.y.len() + 3
+    let spare = bogosqrt(diags).to_i64()
+    let env = Env { f: Vec.filled(diags + 1, 0), b: Vec.filled(diags + 1, 0), base: (s.y.len() + 1).to_i64(), spare: if spare < SPARE_MIN { SPARE_MIN } else { spare } }
+    compare(s, 0, s.x.len().to_i64(), 0, s.y.len().to_i64(), false, mut env, mut cx, mut cy)
+}
+
+// ---- histogram ----------------------------------------------------------------------------------------------------------
+
+/// A part of both texts; the numbers of lines start at 1, as in xhistogram.c.
+@derive(Copy)
+struct Region { begin1: u64, end1: u64, begin2: u64, end2: u64 }
+@derive(Copy)
+struct Part { line1: u64, count1: u64, line2: u64, count2: u64 }
+
+const CHAIN: u64 = 64
+
+/// Of each class: the first line of the old part that has it, and how many do. Of each old line: the next one like it.
+struct Occurs { first: Vec<u64>, count: Vec<u64>, next: Vec<u64>, best: u64, common: bool }
+
+/// try_lcs: the longest common run through line `at` of the new text that holds the rarest line. Returns the line to go on with.
+fn run_through(x: [u32], y: [u32], mut o: Occurs, mut r: Region, p: Part, at: u64) -> u64 {
+    let after = at + 1
+    let class = y[at - 1].to_u64()
+    if o.count[class] == 0 { return after }
+    if o.count[class] > o.best { o.common = true; return after }
+    o.common = true
+    let last1 = p.line1 + p.count1 - 1
+    let last2 = p.line2 + p.count2 - 1
+    let from = o.first[class]
+    loop {
+        let np = o.next[from]
+        let as1 = from
+        let ae = from
+        let bs = at
+        let be = at
+        let rare = o.count[class]
+        while p.line1 < as1 && p.line2 < bs && x[as1 - 2] == y[bs - 2] {
+            as1 -= 1
+            bs -= 1
+            if rare > 1 { rare = std.num.min(rare, o.count[x[as1 - 1].to_u64()]) }
+        }
+        while ae < last1 && be < last2 && x[ae] == y[be] {
+            ae += 1
+            be += 1
+            if rare > 1 { rare = std.num.min(rare, o.count[x[ae - 1].to_u64()]) }
+        }
+        if after <= be { after = be + 1 }
+        if r.end1 - r.begin1 < ae - as1 || rare < o.best {
+            r = Region { begin1: as1, end1: ae, begin2: bs, end2: be }
+            o.best = rare
+        }
+        while np != 0 && np <= ae { np = o.next[np] }
+        if np == 0 { return after }
+        from = np
+    }
+}
+
+fn histogram(x: [u32], y: [u32], classes: u64, mut t: Tally, mut cx: Vec<u8>, mut cy: Vec<u8>) {
+    let o = Occurs { first: Vec.filled(classes, 0), count: Vec.filled(classes, 0), next: Vec.filled(x.len() + 1, 0), best: 0, common: false }
+    let todo: Vec<Part> = [Part { line1: 1, count1: x.len(), line2: 1, count2: y.len() }]
+    while todo.len() > 0 {
+        let p = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        if p.count1 == 0 { for i in 0..p.count2 { cy[p.line2 - 1 + i] = 1 }; continue }
+        if p.count2 == 0 { for i in 0..p.count1 { cx[p.line1 - 1 + i] = 1 }; continue }
+        // scanA, from the last line to the first.
+        let old = x[p.line1 - 1..p.line1 - 1 + p.count1]
+        for v in old { o.count[v.to_u64()] = 0; o.first[v.to_u64()] = 0 }
+        let k = p.count1
+        while k > 0 {
+            k -= 1
+            let class = old[k].to_u64()
+            o.next[p.line1 + k] = o.first[class]
+            o.first[class] = p.line1 + k
+            o.count[class] += 1
+        }
+        o.best = CHAIN + 1
+        o.common = false
+        let r = Region { begin1: 0, end1: 0, begin2: 0, end2: 0 }
+        let at = p.line2
+        while at < p.line2 + p.count2 { at = run_through(x, y, mut o, mut r, p, at) }
+        let many = o.common && CHAIN < o.best
+        for v in old { o.count[v.to_u64()] = 0 }
+        if many { myers(old, y[p.line2 - 1..p.line2 - 1 + p.count2], p.line1 - 1, p.line2 - 1, mut t, mut cx, mut cy); continue }
+        if r.begin1 == 0 && r.begin2 == 0 {
+            for i in 0..p.count1 { cx[p.line1 - 1 + i] = 1 }
+            for i in 0..p.count2 { cy[p.line2 - 1 + i] = 1 }
+            continue
+        }
+        todo.push(Part { line1: r.end1 + 1, count1: p.line1 + p.count1 - 1 - r.end1, line2: r.end2 + 1, count2: p.line2 + p.count2 - 1 - r.end2 })
+        todo.push(Part { line1: p.line1, count1: r.begin1 - p.line1, line2: p.line2, count2: r.begin2 - p.line2 })
+    }
+}
+
+// ---- which of several equal hunks -------------------------------------------------------------------------------------
+
+/// The indent of each line, -1 for a blank one: what the indent heuristic looks at.
+pub fn indents(b: [u8], at: Vec<u64>) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity(at.len())
+    for i in 0..at.len() - 1 {
+        let n: i64 = 0
+        let blank = for c in b[at[i]..at[i + 1]] {
+            if !bgit.util.is_space(c) { break false }
+            if c == ' ' { n += 1 } else if c == '\t' { n += 8 - n % 8 }
+            if n >= 200 { n = 200; break false }
+        } else { true }
+        out.push(if blank { -1 } else { n })
+    }
+    out
+}
+
+fn on(c: Vec<u8>, i: u64) -> bool { i < c.len() && c[i] == 1 }
+
+@derive(Copy)
+struct Group { start: u64, end: u64 }
+
+fn group_first(c: Vec<u8>) -> Group { let end: u64 = 0; while on(c, end) { end += 1 }; Group { start: 0, end } }
+
+fn group_next(c: Vec<u8>, mut g: Group) -> bool {
+    if g.end >= c.len() { return false }
+    g.start = g.end + 1
+    g.end = g.start
+    while on(c, g.end) { g.end += 1 }
+    true
+}
+
+fn group_before(c: Vec<u8>, mut g: Group) -> bool {
+    if g.start == 0 { return false }
+    g.end = g.start - 1
+    g.start = g.end
+    while g.start > 0 && c[g.start - 1] == 1 { g.start -= 1 }
+    true
+}
+
+fn slide_down(x: [u32], mut c: Vec<u8>, mut g: Group) -> bool {
+    if g.end >= c.len() || x[g.start] != x[g.end] { return false }
+    c[g.start] = 0
+    c[g.end] = 1
+    g.start += 1
+    g.end += 1
+    while on(c, g.end) { g.end += 1 }
+    true
+}
+
+fn slide_up(x: [u32], mut c: Vec<u8>, mut g: Group) -> bool {
+    if g.start == 0 || x[g.start - 1] != x[g.end - 1] { return false }
+    g.start -= 1
+    g.end -= 1
+    c[g.start] = 1
+    c[g.end] = 0
+    while g.start > 0 && c[g.start - 1] == 1 { g.start -= 1 }
+    true
+}
+
+@derive(Copy)
+struct Score { indent: i64, penalty: i64 }
+
+/// measure_split and score_add_split for a split before line `at`.
+fn score(d: Vec<i64>, at: u64, mut s: Score) {
+    let end = at >= d.len()
+    let here: i64 = if end { -1 } else { d[at] }
+    let pre_blank: i64 = 0
+    let pre: i64 = -1
+    let i = at
+    while i > 0 { i -= 1; pre = d[i]; if pre != -1 { break }; pre_blank += 1; if pre_blank == 20 { pre = 0; break } }
+    let post_blank: i64 = 0
+    let post: i64 = -1
+    i = at + 1
+    while i < d.len() { post = d[i]; if post != -1 { break }; post_blank += 1; if post_blank == 20 { post = 0; break }; i += 1 }
+    if pre == -1 && pre_blank == 0 { s.penalty += 1 }
+    if end { s.penalty += 21 }
+    let behind: i64 = if here == -1 { 1 + post_blank } else { 0 }
+    let total = pre_blank + behind
+    s.penalty += -30 * total + 6 * behind
+    let indent = if here != -1 { here } else { post }
+    let blanks = total != 0
+    s.indent += indent
+    if indent == -1 || pre == -1 || indent == pre { return }
+    if indent > pre { s.penalty += if blanks { 10 } else { -4 }; return }
+    if post != -1 && post > indent { s.penalty += if blanks { 17 } else { 24 } } else { s.penalty += if blanks { 17 } else { 23 } }
+}
+
+/// xdl_change_compact: slide each group of changed lines where Git shows it. Without `d` the indent heuristic is off.
+fn compact(x: [u32], mut c: Vec<u8>, other: Vec<u8>, d: Vec<i64>) {
+    let g = group_first(c)
+    let o = group_first(other)
+    loop {
+        if g.end > g.start {
+            let size: u64 = 0
+            let highest: u64 = 0
+            let match_end: Option<u64> = .None
+            loop {
+                size = g.end - g.start
+                match_end = .None
+                while slide_up(x, mut c, mut g) { let _ = group_before(other, mut o) }
+                highest = g.end
+                if o.end > o.start { match_end = .Some(g.end) }
+                while slide_down(x, mut c, mut g) { let _ = group_next(other, mut o); if o.end > o.start { match_end = .Some(g.end) } }
+                if size == g.end - g.start { break }
+            }
+            if g.end != highest {
+                if !(match_end is .None) {
+                    while o.end == o.start { if !slide_up(x, mut c, mut g) || !group_before(other, mut o) { break } }
+                } else if d.len() > 0 {
+                    let shift = highest
+                    if g.end - size > shift + 1 { shift = g.end - size - 1 }
+                    if g.end > shift + 100 { shift = g.end - 100 }
+                    let best = shift
+                    let least: Option<Score> = .None
+                    while shift <= g.end {
+                        let s = Score { indent: 0, penalty: 0 }
+                        score(d, shift, mut s)
+                        score(d, shift - size, mut s)
+                        let better = if least is .Some(l) { 60 * (if s.indent > l.indent { 1 } else if s.indent < l.indent { -1 } else { 0 }) + s.penalty - l.penalty <= 0 } else { true }
+                        if better { least = .Some(s); best = shift }
+                        shift += 1
+                    }
+                    while g.end > best { if !slide_up(x, mut c, mut g) || !group_before(other, mut o) { break } }
+                }
+            }
+        }
+        if !group_next(c, mut g) { return }
+        let _ = group_next(other, mut o)
+    }
+}
+
+// ---- the whole --------------------------------------------------------------------------------------------------------------
+
+/// The changes from the lines `x` to the lines `y`. `dx` and `dy` are the indents, or empty for no indent heuristic.
+pub fn diff(x: [u32], y: [u32], classes: u64, algorithm: Algorithm, dx: Vec<i64>, dy: Vec<i64>) -> Vec<Change> {
+    let cx: Vec<u8> = Vec.zeroed_u8(x.len())
+    let cy: Vec<u8> = Vec.zeroed_u8(y.len())
+    let t = Tally { old: Vec.filled(classes, 0), new: Vec.filled(classes, 0) }
+    if algorithm == .Histogram { histogram(x, y, classes, mut t, mut cx, mut cy) } else { myers(x, y, 0, 0, mut t, mut cx, mut cy) }
+    compact(x, mut cx, cy, dx)
+    compact(y, mut cy, cx, dy)
+    let out: Vec<Change> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < x.len() || j < y.len() {
+        if !on(cx, i) && !on(cy, j) { i += 1; j += 1; continue }
+        let a = i
+        let b = j
+        while on(cx, i) { i += 1 }
+        while on(cy, j) { j += 1 }
+        out.push(Change { i1: a, n1: i - a, i2: b, n2: j - b })
+    }
+    out
+}
+
+/// The changes between two texts, as `git diff` shows them.
+pub fn between(a: [u8], b: [u8], at1: Vec<u64>, at2: Vec<u64>, algorithm: Algorithm) -> Vec<Change> {
+    if bgit.util.same(a, b) { return [] }
+    let k = classes(at1.len() + at2.len())
+    let x = k.number(a, b, b"", 0, at1)
+    let y = k.number(a, b, b"", 1, at2)
+    diff(x, y, k.count(), algorithm, indents(a, at1), indents(b, at2))
+}
+
+/// (added, deleted) of `git diff --numstat` for two texts.
+pub fn count(a: [u8], b: [u8], algorithm: Algorithm) -> (u64, u64) {
+    let added: u64 = 0
+    let deleted: u64 = 0
+    for c in between(a, b, starts(a), starts(b), algorithm) { added += c.n2; deleted += c.n1 }
+    (added, deleted)
+}
+
+test "counts" {
+    for how in [Algorithm.Myers, .Histogram] {
+        assert count("", "", how) == (0, 0) && count("a\nb\n", "", how) == (0, 2) && count("", "a\nb", how) == (2, 0)
+        assert count("a\nb\nc\n", "a\nx\nc\n", how) == (1, 1) && count("a\nb\nc\n", "a\nb\nc", how) == (1, 1) && count("a\nb\n", "a\nb\n", how) == (0, 0)
+        assert count("a\nb\nc\nd\n", "b\nc\nd\ne\n", how) == (1, 1) && count("x\nx\nx\n", "x\ny\nx\n", how) == (1, 1)
+    }
+}
+
+test "a script turns one text into the other" (seed: u64) {
+    let r = seed * 7919 + 13
+    for how in [Algorithm.Myers, .Histogram] {
+        for size in [0u64, 1, 7, 60, 900] {
+            let a = std.bytes.Bytes.new()
+            let b = std.bytes.Bytes.new()
+            for _ in 0..size {
+                r = (r * 1103515245 + 12345) % 2147483648
+                let line = "  l${r / 65536 % (size / 3 + 2)}\n"
+                if r / 1024 % 10 > 1 { a.push_str(line) }
+                if r / 4096 % 10 > 1 { b.push_str(line) }
+            }
+            let at1 = starts(a)
+            let at2 = starts(b)
+            let made = std.bytes.Bytes.new()
+            let i: u64 = 0
+            for c in between(a, b, at1, at2, how) {
+                made.push_bytes(a.view_of()[at1[i]..at1[c.i1]])
+                made.push_bytes(b.view_of()[at2[c.i2]..at2[c.i2 + c.n2]])
+                i = c.i1 + c.n1
+            }
+            made.push_bytes(a.view_of()[at1[i]..])
+            assert bgit.util.same(made, b)
+        }
+    }
+}

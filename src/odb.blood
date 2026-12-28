@@ -1,0 +1,637 @@
+namespace bgit.odb
+
+// The object store: loose objects, version 2 pack indexes, the multi-pack-index, and packs with offset and reference
+// deltas. Every object that leaves this file has been hashed: its content is what its id names. Nothing is written; what a
+// merge makes is kept in memory only.
+
+pub const COMMIT: u8 = 1
+pub const TREE: u8 = 2
+pub const BLOB: u8 = 3
+pub const TAG: u8 = 4
+
+/// The largest object that bgit unpacks, and the longest delta chain it follows.
+const OBJECT_MAX: u64 = 536870912
+const CHAIN_MAX: u64 = 4096
+/// Each of the two generations of a cache holds this many bytes.
+const CACHE_BYTES: u64 = 16777216
+/// An index up to this size is read, a larger one is mapped.
+const READ_MAX: u64 = 8388608
+const NONE: u64 = std.u64.MAX
+pub const EMPTY_TREE: bgit.util.Oid = bgit.util.Oid { a: 0x4b825dc642cb6eb9, b: 0xa060e54bf8d69288, c: 0xfbee4904 }
+pub const EMPTY_BLOB: bgit.util.Oid = bgit.util.Oid { a: 0xe69de29bb2d1d643, b: 0x4b8b29ae775ad8c2, c: 0xe48c5391 }
+
+pub fn kind_name(kind: u8) -> str { if kind == COMMIT { "commit" } else if kind == TREE { "tree" } else if kind == BLOB { "blob" } else { "tag" } }
+
+linear struct Pack {
+    /// The path without its suffix.
+    stem: str
+    /// Both are empty until something in the pack is asked for.
+    idx: std.ReadMap
+    data: std.ReadMap
+    count: u64
+    /// The index was mapped, not read: a file that is cut short must not be touched behind its end.
+    far: bool
+}
+
+linear struct Multi { map: std.ReadMap, far: bool, at: bgit.midx.Layout, path: str, packs: Vec<u64> }
+
+struct Kept { kind: u8, data: Vec<u8> }
+
+/// Two generations: what the young one lacks is looked up in the old one and moves up.
+struct Cache { young: Map<bgit.util.Oid, Kept>, old: Map<bgit.util.Oid, Kept>, bytes: u64 }
+
+fn cache() -> Cache { Cache { young: Map.new(), old: Map.new(), bytes: 0 } }
+
+fn Cache.put(mut c: Cache, key: bgit.util.Oid, kind: u8, move data: Vec<u8>) {
+    if data.len() > CACHE_BYTES / 4 { return }
+    if c.bytes + data.len() > CACHE_BYTES { c.old = std.mem.replace(mut c.young, Map.new()); c.bytes = 0 }
+    c.bytes += data.len() + 64
+    c.young.insert(key, Kept { kind, data: move data })
+}
+
+/// Copy a kept object into `out`; 0 when it is not kept.
+fn Cache.get(mut c: Cache, key: bgit.util.Oid, mut out: Vec<u8>) -> u8 {
+    if c.young.get_view(key) is .Some(k) { out.clear(); out.push_bytes(k.data); return k.kind }
+    if c.old.remove(key) is .Some(k) {
+        let kind = k.kind
+        out.clear()
+        out.push_bytes(k.data)
+        c.put(key, kind, move k.data)
+        return kind
+    }
+    0
+}
+
+pub linear struct Store {
+    /// The folder that no alternate may leave, and the shared Git folder.
+    root: str
+    common: str
+    packs: Vec<Pack>
+    multis: Vec<Multi>
+    /// Leave the multi-pack-index alone: it has led to a wrong object.
+    plain: bool
+    /// Object folders: the repository's own, then its alternates.
+    dirs: Vec<str>
+    /// By pack number and offset.
+    bases: Cache
+    /// Commits and trees by id.
+    ids: Cache
+    /// What a merge in memory made.
+    made: Map<bgit.util.Oid, Kept>
+    /// refs/replace: read the second object where the first one is named.
+    pub swaps: Map<bgit.util.Oid, bgit.util.Oid>
+    scratch: std.compress.deflate.InflateScratch
+    last: u64
+    spare: Vec<u8>
+}
+
+pub fn store(root: str, common: str) -> Store {
+    Store { root: root.clone(), common: common.clone(), packs: Vec.new_linear<Pack>(), multis: Vec.new_linear<Multi>(), plain: false, dirs: [], bases: cache(), ids: cache(),
+            made: Map.new(), swaps: Map.new(), scratch: std.compress.deflate.InflateScratch.new(), last: 0, spare: [] }
+}
+
+/// Unmapping consumes the handle even when it fails; there is nothing left to do then.
+pub fn shut(move m: std.ReadMap) { try { m.close()? } catch { std.os.Errno { .. } => return } }
+
+fn close_pack(move p: Pack) {
+    let Pack { stem: _, idx, data, count: _, far: _ } = move p
+    shut(move idx)
+    shut(move data)
+}
+
+fn close_multi(move m: Multi) {
+    let Multi { map, far: _, at: _, path: _, packs: _ } = move m
+    shut(move map)
+}
+
+fn close_all(mut s: Store) {
+    while s.packs.len_linear() > 0 { let p = s.packs.pop_linear() catch { NotFound { .. } => return }; close_pack(move p) }
+    close_multis(mut s)
+}
+
+fn close_multis(mut s: Store) {
+    while s.multis.len_linear() > 0 { let m = s.multis.pop_linear() catch { NotFound { .. } => return }; close_multi(move m) }
+}
+
+pub fn close(move s: Store) {
+    close_all(mut s)
+    let Store { root: _, common: _, packs, multis, plain: _, dirs: _, bases: _, ids: _, made: _, swaps: _, scratch: _, last: _, spare: _ } = move s
+    packs.drain_with { move p => close_pack(move p) }
+    multis.drain_with { move m => close_multi(move m) }
+}
+
+// ---- opening --------------------------------------------------------------------------------------------------------
+
+fn bad(what: str) -> bgit.GitError { bgit.corrupt("a Git object cannot be read: $what") }
+
+/// Header, fanout and size of a version 2 index: with these right, no lookup leaves the file.
+fn index_count(b: [u8]) -> u64 fails { bgit.GitError } {
+    if b.len() < 1072 || std.bytes.load_u32_be(b, 0) != 0xff74_4f63 || std.bytes.load_u32_be(b, 4) != 2 { fail bad("a pack index is cut short or not version 2") }
+    let before: u32 = 0
+    for i in 0u64..256 {
+        let n = std.bytes.load_u32_be(b, 8 + i * 4)
+        if n < before { fail bad("a pack index has a broken fanout") }
+        before = n
+    }
+    let n = before.to_u64()
+    // One long offset at most for every object but the first.
+    let least = 1032 + n * 28 + 40
+    if b.len() < least || b.len() > least + (if n == 0 { 0 } else { (n - 1) * 8 }) { fail bad("a pack index has a wrong size") }
+    n
+}
+
+fn pack_header(d: [u8]) -> u64 fails { bgit.GitError } {
+    if d.len() < 32 || std.bytes.load_u32_be(d, 0) != 0x5041_434b { fail bad("a pack has no header") }
+    let version = std.bytes.load_u32_be(d, 4)
+    if version != 2 && version != 3 { fail bad("a pack has an unknown version") }
+    std.bytes.load_u32_be(d, 8).to_u64()
+}
+
+/// Read a small file and map a large one; says whether it was mapped.
+fn load(path: str) -> Option<(std.ReadMap, bool)> needs { std.sys.Fs } fails { bgit.GitError } {
+    let .Some(st) = bgit.disk.look(path) else { return .None }
+    if st.len > READ_MAX {
+        let .Some(m) = bgit.disk.map(path)? else { return .None }
+        return .Some((move m, true))
+    }
+    let .Some(raw) = bgit.disk.admin_file(path, READ_MAX * 2, .Any)? else { return .None }
+    .Some((std.ReadMap.from_bytes(move raw), false))
+}
+
+/// The packs of a folder that have an index, without their suffix. A link in the place of the folder is refused.
+fn stems(dir: str) -> Vec<str> needs { std.sys.Fs } fails { bgit.GitError } {
+    let out: Vec<str> = []
+    if bgit.disk.look("$dir/pack") is .Some(st) { if !(st.kind is .Dir) { fail bgit.refused("objects/pack is a link or no folder") } } else { return out }
+    let list = std.sys.Fs.list("$dir/pack") catch { std.sys.IoError { path: _, kind } => { if kind is .NotFound { return out }; fail bgit.io("objects/pack cannot be read") } }
+    let packs: Set<str> = Set.new()
+    for e in list { if e.name.ends_with(".pack") { packs.insert(e.name[0..e.name.len() - 5].clone()) } }
+    for e in list {
+        if !e.name.ends_with(".idx") { continue }
+        let stem: str = e.name[0..e.name.len() - 4].clone()
+        // Without its pack an index is a leftover that Git skips.
+        if packs.contains(stem) { out.push("$dir/pack/$stem") }
+    }
+    out.sort_by { x, y => std.text.cmp(x, y) }
+    out
+}
+
+/// The object folder that a line of `info/alternates` names, when it lies in the repository; none when it does not exist.
+fn alternate(root: str, here: str, line: str) -> Option<str> needs { std.sys.Fs } fails { bgit.GitError } {
+    let away = bgit.refused("objects/info/alternates points outside the repository")
+    let text: str = if line.starts_with("/") { line.clone() } else { "$here/$line" }
+    let real = std.sys.Fs.resolve(text) catch {
+        std.sys.IoError { path: _, kind: _ } => { if bgit.util.inside(bgit.util.norm(text), root) { return .None }; fail away }
+    }
+    if real == root || !bgit.util.inside(real, root) { fail away }
+    let rel: str = real[(if root == "/" { 0 } else { root.len() }) + 1..].clone()
+    let at = bsafe.pinned.resolve_contained(root, rel) catch { bsafe.pinned.PinnedError.NotFound => return .None, _ => fail away }
+    if !(at.stat.kind is .Dir) { fail bgit.refused("objects/info/alternates names no folder") }
+    .Some(at.path.clone())
+}
+
+/// The object folders of a repository: its own, and the alternates inside it.
+fn folders(root: str, common: str) -> Vec<str> needs { std.sys.Fs } fails { bgit.GitError } {
+    let out: Vec<str> = ["$common/objects"]
+    if !bgit.disk.is_dir(out[0]) { fail bgit.refused("the object folder is a link or missing") }
+    let i: u64 = 0
+    while i < out.len() {
+        let here = out[i].clone()
+        i += 1
+        if !bgit.disk.plain_way(here, "info/x") { fail bgit.refused("objects/info is a link") }
+        let raw = bgit.disk.admin_file("$here/info/alternates", 65536, .Any)?
+        let .Some(b) = raw else { continue }
+        for line in bgit.util.name(b)?.split("\n") {
+            if line.len() == 0 || line.starts_with("#") { continue }
+            if line.starts_with("\"") { fail bgit.refused("an alternate has a quoted name") }
+            if alternate(root, here, line)? is .Some(dir) { if !out.contains(dir) { out.push(dir.clone()) } }
+            if out.len() > 8 { fail bgit.unsupported("there are too many alternates") }
+        }
+    }
+    out
+}
+
+/// Point the store at what the repository has now. Says whether the packs are others than before. What is cached stays
+/// valid, because it is kept by content; only the delta bases go with their packs.
+pub fn Store.scan(mut s: Store) -> bool needs { std.sys.Fs } fails { bgit.GitError } {
+    let root = s.root.clone()
+    let common = s.common.clone()
+    let dirs = folders(root, common)?
+    let want: Vec<str> = []
+    for d in dirs { want.append_move(stems(d)?) }
+    if want.len() > 4096 { fail bgit.unsupported("there are too many packs") }
+    s.dirs = move dirs
+    let same = want.len() == s.packs.len_linear()
+    if same { for i in 0..want.len() { if s.packs.view_linear()[i].stem != want[i] { same = false } } }
+    if same { return false }
+    close_all(mut s)
+    s.bases = cache()
+    s.last = 0
+    for stem in want { s.packs.push_linear(Pack { stem: stem.clone(), idx: std.ReadMap.empty(), data: std.ReadMap.empty(), count: 0, far: false }) }
+    if !s.plain { for d in s.dirs.clone() { multi(mut s, "$d/pack/")? } }
+    true
+}
+
+/// Take the multi-pack-index of one folder, if there is one that bgit reads.
+fn multi(mut s: Store, lead: str) needs { std.sys.Fs } fails { bgit.GitError } {
+    let path = "${lead}multi-pack-index"
+    let .Some(got) = load(path)? else { return }
+    let (map, far) = move got
+    let at = bgit.midx.layout(map.view_of())
+    let names: Option<Vec<str>> = if at is .Some(l) { bgit.midx.names(map.view_of(), l) } else { .None }
+    let .Some(l) = at else { shut(move map); return }
+    let .Some(list) = names else { shut(move map); return }
+    let byname: Map<str, u64> = Map.new()
+    for i in 0..s.packs.len_linear() { byname.insert(s.packs.view_linear()[i].stem.clone(), i) }
+    let packs: Vec<u64> = [byname.lookup("$lead$n") ?? NONE for n in list]
+    s.multis.push_linear(Multi { map: move map, far, at: l, path, packs })
+}
+
+fn stem_of(packs: Vec<Pack>, i: u64) -> view str from { packs } { packs.view_linear()[i].stem }
+
+fn index_of(packs: Vec<Pack>, i: u64) -> [u8] from { packs } { packs.view_linear()[i].idx.view_of() }
+
+fn data_of(packs: Vec<Pack>, i: u64) -> [u8] from { packs } { packs.view_linear()[i].data.view_of() }
+
+fn count_of(packs: Vec<Pack>, i: u64) -> u64 { packs.view_linear()[i].count }
+
+/// Whether the file at `path` still reaches as far as its mapping. Git never cuts a pack; what is gone keeps its mapping.
+fn whole(path: str, len: u64) needs { std.sys.Fs } fails { bgit.GitError } {
+    if bgit.disk.look(path) is .Some(st) { if st.len < len { fail bad("a pack or its index was cut short") } }
+}
+
+/// Have the index of pack `i` at hand; false when the pack is gone.
+fn indexed(mut s: Store, i: u64) -> bool needs { std.sys.Fs } fails { bgit.GitError } {
+    let path = "${stem_of(s.packs, i)}.idx"
+    if index_of(s.packs, i).len() > 0 {
+        if s.packs.view_linear()[i].far { whole(path, index_of(s.packs, i).len())? }
+        return true
+    }
+    let .Some(got) = load(path)? else { return false }
+    let (map, far) = move got
+    let n = try { index_count(map.view_of())? } catch { e => { shut(move map); fail e } }
+    s.packs[i].count = n
+    s.packs[i].far = far
+    let old = std.mem.replace(mut s.packs[i].idx, move map)
+    shut(move old)
+    true
+}
+
+/// Have the content of pack `i` at hand; false when the pack is gone.
+fn opened(mut s: Store, i: u64) -> bool needs { std.sys.Fs } fails { bgit.GitError } {
+    let path = "${stem_of(s.packs, i)}.pack"
+    if data_of(s.packs, i).len() > 0 { whole(path, data_of(s.packs, i).len())?; return true }
+    let .Some(map) = bgit.disk.map(path)? else { return false }
+    let fits = try {
+        let count = pack_header(map.view_of())?
+        let x = index_of(s.packs, i)
+        let d = map.view_of()
+        // The index names the checksum that its pack ends with.
+        x.len() == 0 || (count == count_of(s.packs, i) && bgit.util.same(x[x.len() - 40..x.len() - 20], d[d.len() - 20..]))
+    } catch { e => { shut(move map); fail e } }
+    if !fits { shut(move map); fail bad("a pack does not fit its index") }
+    let old = std.mem.replace(mut s.packs[i].data, move map)
+    shut(move old)
+    true
+}
+
+// ---- lookup ---------------------------------------------------------------------------------------------------------
+
+fn position(ix: [u8], count: u64, o: bgit.util.Oid) -> (u64, bool) { bgit.midx.position(ix, 8, 1032, count, o) }
+
+fn offset(ix: [u8], count: u64, at: u64) -> u64 fails { bgit.GitError } {
+    let small = std.bytes.load_u32_be(ix, 1032 + count * 24 + at * 4).to_u64()
+    if small < 0x8000_0000 { return small }
+    bgit.util.be64(ix, 1032 + count * 28 + (small & 0x7fff_ffff) * 8)?
+}
+
+fn multi_find(multis: Vec<Multi>, k: u64, o: bgit.util.Oid) -> Option<(u64, u64)> {
+    let m = multis.view_linear()[k]
+    let .Some(hit) = bgit.midx.find(m.map.view_of(), m.at, o) else { return .None }
+    let pack = m.packs[hit.0]
+    if pack == NONE { .None } else { .Some((pack, hit.1)) }
+}
+
+/// Pack number and offset of an id.
+fn locate(mut s: Store, o: bgit.util.Oid) -> Option<(u64, u64)> needs { std.sys.Fs } fails { bgit.GitError } {
+    for k in 0..s.multis.len_linear() {
+        if s.multis.view_linear()[k].far { let len = s.multis.view_linear()[k].map.len(); let path = s.multis.view_linear()[k].path.clone(); whole(path, len)? }
+        if multi_find(s.multis, k, o) is .Some(at) { return .Some(at) }
+    }
+    let n = s.packs.len_linear()
+    for k in 0..n {
+        let i = (s.last + k) % n
+        if !indexed(mut s, i)? { continue }
+        let (at, hit) = position(index_of(s.packs, i), count_of(s.packs, i), o)
+        if hit { let off = offset(index_of(s.packs, i), count_of(s.packs, i), at)?; s.last = i; return .Some((i, off)) }
+    }
+    .None
+}
+
+// ---- unpacking ------------------------------------------------------------------------------------------------------
+
+/// Type and size at the head of a pack entry, and where its body starts.
+fn head(d: [u8], off: u64) -> (u8, u64, u64) fails { bgit.GitError } {
+    if off < 12 || off >= d.len() { fail bad("an offset leaves its pack") }
+    let i = off
+    let c = d[i]
+    let kind = (c >> 4) & 7
+    let size = (c & 15).to_u64()
+    let shift: u64 = 4
+    i += 1
+    while c >= 128 {
+        if i >= d.len() || shift > 39 { fail bad("a size is broken") }
+        c = d[i]
+        size |= (c & 127).to_u64() << shift
+        shift += 7
+        i += 1
+    }
+    if size > OBJECT_MAX { fail bgit.too_large("a Git object is over 512 MiB") }
+    (kind, size, i)
+}
+
+/// Inflate exactly `size` bytes from the start of `d` into `out`.
+fn inflate(mut scratch: std.compress.deflate.InflateScratch, d: [u8], size: u64, mut out: Vec<u8>) fails { bgit.GitError } {
+    out.clear()
+    // The size is only a claim: no more than 1032 bytes can come out of each byte.
+    let options = std.compress.deflate.Options { max_out: size, size_hint: if size / 1032 > d.len() { 0 } else { size } }
+    let got = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(d, options, mut scratch, mut out) catch { _ => fail bad("its zlib data is broken") }
+    if got.written != size || out.len() != size { fail bad("its size is wrong") }
+}
+
+/// A number of a delta header.
+fn varint(d: [u8], at: u64) -> (u64, u64) fails { bgit.GitError } {
+    let v: u64 = 0
+    let shift: u64 = 0
+    let i = at
+    loop {
+        if i >= d.len() || shift > 42 { fail bad("a delta is broken") }
+        let c = d[i]
+        i += 1
+        v |= (c & 127).to_u64() << shift
+        shift += 7
+        if c < 128 { return (v, i) }
+    }
+}
+
+pub fn apply(base: [u8], d: [u8], mut out: Vec<u8>) fails { bgit.GitError } {
+    let (from, a) = varint(d, 0)?
+    let (size, i) = varint(d, a)?
+    if from != base.len() || size > OBJECT_MAX { fail bad("a delta does not fit its base") }
+    out.clear()
+    // As above: a delta cannot copy more than its base for each of its bytes.
+    out.reserve_u8(if size <= base.len() + d.len() { size } else { base.len() + d.len() })
+    let n = d.len()
+    while i < n {
+        let c = d[i]
+        i += 1
+        if c >= 128 {
+            let at: u64 = 0
+            let len: u64 = 0
+            for k in 0u8..7 {
+                if (c >> k) & 1 == 0 { continue }
+                if i >= n { fail bad("a delta is cut short") }
+                let v = d[i].to_u64()
+                i += 1
+                if k < 4 { at |= v << (k.to_u64() * 8) } else { len |= v << ((k - 4).to_u64() * 8) }
+            }
+            if len == 0 { len = 65536 }
+            if at > base.len() || len > base.len() - at || len > size - out.len() { fail bad("a delta copies outside its base") }
+            out.push_bytes(base[at..at + len])
+        } else {
+            let len = c.to_u64()
+            if len == 0 || len > n - i || len > size - out.len() { fail bad("a delta is broken") }
+            out.push_bytes(d[i..i + len])
+            i += len
+        }
+    }
+    if out.len() != size { fail bad("a delta ends early") }
+}
+
+@derive(Copy)
+struct Step { body: u64, size: u64, off: u64 }
+
+fn base_key(p: u64, off: u64) -> bgit.util.Oid { bgit.util.Oid { a: p, b: off, c: 0 } }
+
+/// Where the base of the delta at `i` stands, whose entry starts at `cur`, and where the delta's data start.
+fn base_of(mut s: Store, p: u64, t: u8, i: u64, cur: u64) -> (u64, u64) needs { std.sys.Fs } fails { bgit.GitError } {
+    if t == 7 {
+        let o = bgit.util.oid_at(data_of(s.packs, p), i)?
+        if !indexed(mut s, p)? { fail bad("the index of a pack is gone") }
+        let (at, hit) = position(index_of(s.packs, p), count_of(s.packs, p), o)
+        if !hit { fail bad("a delta base is not in its pack") }
+        return (offset(index_of(s.packs, p), count_of(s.packs, p), at)?, i + 20)
+    }
+    let d = data_of(s.packs, p)
+    let at = i
+    if at >= d.len() { fail bad("an offset leaves its pack") }
+    let c = d[at]
+    at += 1
+    let back = (c & 127).to_u64()
+    let turns: u64 = 0
+    while c >= 128 {
+        if at >= d.len() || turns > 5 { fail bad("a delta offset is broken") }
+        c = d[at]
+        at += 1
+        turns += 1
+        back = ((back + 1) << 7) | (c & 127).to_u64()
+    }
+    if back == 0 || back >= cur { fail bad("a delta offset leaves its pack") }
+    (cur - back, at)
+}
+
+/// Unpack the entry at `off` of pack `p` into `out`.
+fn unpack(mut s: Store, p: u64, off: u64, mut out: Vec<u8>) -> u8 needs { std.sys.Fs } fails { bgit.GitError } {
+    let steps: Vec<Step> = []
+    let cur = off
+    let kind: u8 = 0
+    loop {
+        kind = s.bases.get(base_key(p, cur), mut out)
+        if kind != 0 { break }
+        let (t, size, i) = head(data_of(s.packs, p), cur)?
+        if t >= 1 && t <= 4 {
+            let d = data_of(s.packs, p)
+            inflate(mut s.scratch, d[i..], size, mut out)?
+            kind = t
+            if steps.len() > 0 { s.bases.put(base_key(p, cur), kind, out.clone()) }
+            break
+        }
+        if t != 6 && t != 7 { fail bad("its type is unknown") }
+        if steps.len() >= CHAIN_MAX { fail bad("a delta chain is too long or runs in a circle") }
+        let (next, body) = base_of(mut s, p, t, i, cur)?
+        steps.push(Step { body, size, off: cur })
+        cur = next
+    }
+    let k = steps.len()
+    while k > 0 {
+        k -= 1
+        let delta: Vec<u8> = std.mem.take(mut s.spare)
+        let d = data_of(s.packs, p)
+        if steps[k].body > d.len() { fail bad("a delta leaves its pack") }
+        inflate(mut s.scratch, d[steps[k].body..], steps[k].size, mut delta)?
+        let result: Vec<u8> = []
+        apply(out, delta, mut result)?
+        s.spare = move delta
+        // The result is the base of the next step; what stood in `out` is kept already.
+        if k > 0 { s.bases.put(base_key(p, steps[k].off), kind, result.clone()) }
+        out = move result
+    }
+    kind
+}
+
+/// Content and type of a loose object's file.
+pub fn loose(mut scratch: std.compress.deflate.InflateScratch, raw: [u8], mut out: Vec<u8>) -> u8 fails { bgit.GitError } {
+    let all: Vec<u8> = []
+    let options = std.compress.deflate.Options { max_out: OBJECT_MAX + 64, size_hint: raw.len() * 4 }
+    let _ = std.compress.deflate.inflate_zlib_consumed_with_scratch_into(raw, options, mut scratch, mut all) catch { _ => fail bad("its zlib data is broken") }
+    let nul = bgit.util.find(all, 0, 0)
+    let gap = bgit.util.find(all, 0, ' ')
+    if nul >= all.len() || gap >= nul || nul > 40 { fail bad("a loose object has no header") }
+    let kind: u8 = if bgit.util.at(all, 0, "commit ") { COMMIT } else if bgit.util.at(all, 0, "tree ") { TREE }
+        else if bgit.util.at(all, 0, "blob ") { BLOB } else if bgit.util.at(all, 0, "tag ") { TAG } else { fail bad("its type is unknown") }
+    if (bgit.util.decimal(all.view_of()[gap + 1..nul]) ?? std.u64.MAX) != all.len() - nul - 1 { fail bad("its size is wrong") }
+    out.clear()
+    out.push_bytes(all.view_of()[nul + 1..])
+    kind
+}
+
+/// The loose object's file in one of the object folders.
+fn loose_file(dir: str, o: bgit.util.Oid) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { bgit.GitError } {
+    let h = o.hex()
+    let fan = "$dir/${h[0..2]}"
+    if bgit.disk.look(fan) is .Some(st) { if !(st.kind is .Dir) { fail bgit.refused("a folder of loose objects is a link") } } else { return .None }
+    // A local clone shares its object files with the first repository, so a second hard link is usual here.
+    bgit.disk.admin_file("$fan/${h[2..]}", OBJECT_MAX, .Any)?
+}
+
+/// One look at the packs and the loose objects, without a check of the content; 0 when none has the id.
+fn fetch(mut s: Store, o: bgit.util.Oid, mut out: Vec<u8>) -> u8 needs { std.sys.Fs } fails { bgit.GitError } {
+    if locate(mut s, o)? is .Some(at) { if opened(mut s, at.0)? { return unpack(mut s, at.0, at.1, mut out)? } }
+    for d in s.dirs { if loose_file(d, o)? is .Some(b) { return loose(mut s.scratch, b, mut out)? } }
+    0
+}
+
+/// `fetch`, and the proof that the content is what the id names.
+fn proven(mut s: Store, o: bgit.util.Oid, mut out: Vec<u8>) -> u8 needs { std.sys.Fs } fails { bgit.GitError } {
+    let kind = fetch(mut s, o, mut out)?
+    if kind != 0 && bgit.util.object_id(kind_name(kind), out) != o { fail bad("its content does not match its id (SHA-1 mismatch)") }
+    kind
+}
+
+/// Read an object into `out` and give its type; 0 when the repository does not have it. A repack that runs meanwhile
+/// moves objects between files: a miss counts only when the set of packs has not changed since.
+pub fn Store.read(mut s: Store, name: bgit.util.Oid, mut out: Vec<u8>) -> u8 needs { std.sys.Fs } fails { bgit.GitError } {
+    let o = if s.swaps.len() > 0 { s.swaps.lookup(name) ?? name } else { name }
+    if s.made.len() > 0 { if s.made.get_view(o) is .Some(k) { out.clear(); out.push_bytes(k.data); return k.kind } }
+    // Git knows these two without having them.
+    if o == EMPTY_TREE { out.clear(); return TREE }
+    if o == EMPTY_BLOB { out.clear(); return BLOB }
+    let kept = s.ids.get(o, mut out)
+    if kept != 0 { return kept }
+    for _ in 0u64..64 {
+        let got: Option<u8> = try { Option.Some(proven(mut s, o, mut out)?) } catch { bgit.GitError { code, message } => {
+            if s.multis.len_linear() == 0 { fail bgit.GitError { code, message } }
+            .None
+        } }
+        let .Some(kind) = got else {
+            // The multi-pack-index may be what is broken: ask the pack indexes.
+            s.plain = true
+            s.bases = cache()
+            close_multis(mut s)
+            continue
+        }
+        if kind != 0 {
+            if kind == COMMIT || kind == TREE { s.ids.put(o, kind, out.clone()) }
+            return kind
+        }
+        if !s.scan()? { return 0 }
+    }
+    fail bgit.busy("the packs kept changing while an object was read")
+}
+
+/// Read an object that must be there and of this type.
+pub fn Store.want(mut s: Store, o: bgit.util.Oid, kind: u8, mut out: Vec<u8>) needs { std.sys.Fs } fails { bgit.GitError } {
+    let got = s.read(o, mut out)?
+    if got == 0 { fail bad("${o.hex()} is missing") }
+    if got != kind { fail bad("${o.hex()} is a ${kind_name(got)}, not a ${kind_name(kind)}") }
+}
+
+/// Keep an object that only this process knows. Nothing is written.
+pub fn Store.make(mut s: Store, kind: u8, move data: Vec<u8>) -> bgit.util.Oid {
+    let o = bgit.util.object_id(kind_name(kind), data)
+    s.made.insert(o, Kept { kind, data: move data })
+    o
+}
+
+/// Forget what `make` kept.
+pub fn Store.forget(mut s: Store) { if s.made.len() > 0 { s.made = Map.new() } }
+
+/// Every id that starts with the `digits` (4 to 39 hex digits), sorted.
+pub fn Store.prefixed(mut s: Store, digits: str) -> Vec<bgit.util.Oid> needs { std.sys.Fs } fails { bgit.GitError } {
+    let out: Vec<bgit.util.Oid> = []
+    let low = std.text.ascii_lower_str(digits)
+    let full: str = low.clone()
+    while full.len() < 40 { full.push("0") }
+    let .Some(from) = bgit.util.oid_hex(full, 0) else { return out }
+    for i in 0..s.packs.len_linear() {
+        if !indexed(mut s, i)? { continue }
+        let ix = index_of(s.packs, i)
+        let (at, _) = position(ix, count_of(s.packs, i), from)
+        while at < count_of(s.packs, i) {
+            let o = bgit.util.oid_raw(ix, 1032 + at * 20)
+            if !o.hex().starts_with(low) { break }
+            out.push(o)
+            at += 1
+            if out.len() > 4096 { fail bgit.bad_args("a short id matches too many objects") }
+        }
+    }
+    for d in s.dirs {
+        if !bgit.disk.is_dir("$d/${low[0..2]}") { continue }
+        let list = std.sys.Fs.list("$d/${low[0..2]}") catch { std.sys.IoError { .. } => continue }
+        for e in list {
+            let name = "${low[0..2]}${e.name}"
+            if name.len() == 40 && name.starts_with(low) { if bgit.util.oid_hex(name, 0) is .Some(o) { out.push(o) } }
+        }
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+test "deltas" {
+    let out: Vec<u8> = []
+    // Copy 3 bytes from 2, then insert "xy".
+    apply(b"abcdef", [6, 5, 0x91, 2, 3, 2, 'x', 'y'], mut out)?
+    assert bgit.util.text(out) == "cdexy"
+    let broken: Vec<Vec<u8>> = [[], [6], [6, 5], [5, 5, 0x91, 2, 3, 2, 'x', 'y'], [6, 5, 0x91, 2, 9], [6, 5, 0x91, 2], [6, 5, 0],
+                                [6, 5, 9, 'x'], [6, 5, 0x91, 2, 3], [6, 2, 0x91, 2, 3], [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], [6, 5, 0xff, 0xff, 0xff, 0xff, 0xff]]
+    for d in broken { assert try { apply(b"abcdef", d, mut out)?; false } catch { bgit.GitError { code, .. } => code == .Corrupt } }
+}
+
+test "heads and indexes do not trap" {
+    let all: Vec<Vec<u8>> = [[], b"0123456789ab".to_vec(), b"0123456789ab\xff\xff\xff\xff\xff\xff\xff\xff\xff".to_vec()]
+    for d in all {
+        for off in [0u64, 12, 13, 99] { let _ = try { head(d, off)?; true } catch { bgit.GitError { .. } => false } }
+        assert try { index_count(d)?; false } catch { bgit.GitError { .. } => true }
+    }
+}
+
+test "MemFs: alternates and links" {
+    provide { std.sys.MemFs } {
+        for d in ["/r/.git/objects/info", "/r/.git/objects/pack", "/r/.git/more/info", "/out/objects"] { std.sys.Fs.make_dir_all(d)? }
+        let s = store("/r", "/r/.git")
+        defer close(move s)
+        assert !s.scan()? && s.dirs.len() == 1
+        std.sys.write_text("/r/.git/objects/info/alternates", "# more\n../more\n../none\n")?
+        let _ = s.scan()?
+        assert s.dirs == ["/r/.git/objects", "/r/.git/more"]
+        std.sys.Fs.symlink("/out/objects", "/r/.git/away")?
+        for line in ["/out/objects", "../../../out/objects", "/r/.git/away", "../away", "/none", "/r", "/"] {
+            std.sys.write_text("/r/.git/objects/info/alternates", "$line\n")?
+            assert try { let _ = s.scan()?; false } catch { bgit.GitError { code, .. } => code == .Refused }
+        }
+        std.sys.Fs.remove("/r/.git/objects/info/alternates")?
+        std.sys.Fs.rename("/r/.git/objects/pack", "/r/p")?
+        std.sys.Fs.symlink("/out/objects", "/r/.git/objects/pack")?
+        assert try { let _ = s.scan()?; false } catch { bgit.GitError { code, .. } => code == .Refused }
+    }
+}

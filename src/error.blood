@@ -1,0 +1,46 @@
+namespace bgit
+
+// The one failure type of the library. Every byte of a repository is untrusted: what cannot be read or proved ends here,
+// never in a guess, a trap or another program.
+
+@derive(Copy, Eq, Show)
+pub enum Code {
+    /// A file of the repository is damaged, cut short or does not have the content that its id names.
+    Corrupt,
+    /// The repository uses something that bgit does not read. The answer would be a guess.
+    Unsupported,
+    /// Reading on would leave the repository or show what the fence protects, or Git refuses too: unrelated histories.
+    Refused,
+    NotFound,
+    BadArgs,
+    TooLarge,
+    /// The files kept changing while they were read.
+    Busy,
+    Io,
+}
+
+/// Why a call has no answer. `message` is one line. It may name a ref or a revision, never the content of a file.
+pub struct GitError { pub code: Code, pub message: str }
+
+pub fn corrupt(why: str) -> GitError { GitError { code: .Corrupt, message: why.clone() } }
+pub fn unsupported(why: str) -> GitError { GitError { code: .Unsupported, message: why.clone() } }
+pub fn refused(why: str) -> GitError { GitError { code: .Refused, message: why.clone() } }
+pub fn not_found(why: str) -> GitError { GitError { code: .NotFound, message: why.clone() } }
+pub fn bad_args(why: str) -> GitError { GitError { code: .BadArgs, message: why.clone() } }
+pub fn too_large(why: str) -> GitError { GitError { code: .TooLarge, message: why.clone() } }
+pub fn busy(why: str) -> GitError { GitError { code: .Busy, message: why.clone() } }
+pub fn io(why: str) -> GitError { GitError { code: .Io, message: why.clone() } }
+
+/// The name of the code as the command line prints it.
+pub fn Code.slug(c: Code) -> str {
+    match c {
+        .Corrupt => "corrupt",
+        .Unsupported => "unsupported",
+        .Refused => "refused",
+        .NotFound => "not_found",
+        .BadArgs => "bad_args",
+        .TooLarge => "too_large",
+        .Busy => "busy",
+        .Io => "io",
+    }
+}

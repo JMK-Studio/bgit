@@ -1,0 +1,387 @@
+namespace bgit.index
+
+// The index file, versions 2 to 4, with its cache tree. Entries of an unfinished merge stand apart. A split or a
+// sparse index is refused: half of its entries would be somewhere else.
+
+const BYTES_MAX: u64 = 256 << 20
+const ASSUME: u32 = 32768     // CE_VALID
+const EXTENDED: u32 = 16384
+const SKIP: u32 = 16384       // of the second pair of flags
+const INTENT: u32 = 8192
+
+@derive(Copy)
+pub struct Row {
+    from: u32
+    to: u32
+    pub ent: bgit.tree.Ent
+    /// The low 32 bits of what lstat gave when the entry was written.
+    pub size: u32
+    pub mtime: u32
+    pub ctime: u32
+    pub inode: u32
+    /// Git does not look at the file: skip-worktree or assume-unchanged.
+    pub skip: bool
+    /// `git add -N`: the path is known, its content is not staged.
+    pub intent: bool
+}
+
+/// A path of an unfinished merge: its versions in the base, in ours and in theirs. Mode 0: that side has none.
+pub struct Conflict { pub path: str, pub stages: [bgit.tree.Ent; 3] }
+
+/// A folder of the cache tree: the tree object of its entries, or none when the index changed below it.
+@derive(Copy)
+pub struct Folder { from: u32, to: u32, pub tree: Option<bgit.util.Oid>, first: u32, next: u32 }
+
+pub const NONE: u32 = 4294967295
+
+pub struct Index {
+    pub rows: Vec<Row>
+    pub conflicts: Vec<Conflict>
+    names: str
+    pub folders: Vec<Folder>
+    folder_names: Vec<u8>
+    /// The modification second of the index file.
+    pub written: i64
+    sig: Option<bgit.disk.Sig>
+    path: str
+}
+
+pub fn index() -> Index { Index { rows: [], conflicts: [], names: "", folders: [], folder_names: [], written: 0, sig: .None, path: "" } }
+
+pub fn Index.path(ix: Index, i: u64) -> view str from { ix } { ix.names[ix.rows[i].from.to_u64()..ix.rows[i].to.to_u64()] }
+
+fn broken() -> bgit.GitError { bgit.corrupt("the index is not in Git's form") }
+
+/// Whether a path of an unfinished merge is `path` or lies below it.
+pub fn Index.disputed(ix: Index, path: str) -> bool { for c in ix.conflicts { if bgit.util.inside(c.path, path) { return true } }; false }
+
+/// The offset encoding of version 4.
+fn varint(b: [u8], mut at: u64) -> u64 fails { bgit.GitError } {
+    let n: u64 = 0
+    for turn in 0u64..5 {
+        if at >= b.len() { fail broken() }
+        let c = b[at]
+        at += 1
+        if turn > 0 { n += 1 }
+        n = (n << 7) | (c & 127).to_u64()
+        if c < 128 { return n }
+    }
+    fail broken()
+}
+
+fn mode_of(raw: u64) -> u32 fails { bgit.GitError } {
+    let m = raw.to_u32()
+    if m == bgit.tree.FILE || m == bgit.tree.EXEC || m == bgit.tree.LINK || m == bgit.tree.GITLINK { return m }
+    if m == bgit.tree.DIR { fail bgit.unsupported("the index is sparse") }
+    fail broken()
+}
+
+fn disputes(mut ix: Index, path: str, stage: u32, ent: bgit.tree.Ent) {
+    let n = ix.conflicts.len()
+    if n == 0 || ix.conflicts[n - 1].path != path {
+        let none = bgit.tree.Ent { mode: 0, oid: bgit.util.zero() }
+        ix.conflicts.push(Conflict { path: path.clone(), stages: [none, none, none] })
+        n += 1
+    }
+    ix.conflicts[n - 1].stages[(stage - 1).to_u64()] = ent
+}
+
+/// Read every entry and the cache tree of the file `b` into `ix`.
+pub fn parse(b: [u8], mut ix: Index) fails { bgit.GitError } {
+    ix.rows.clear()
+    ix.conflicts.clear()
+    ix.folders.clear()
+    ix.folder_names.clear()
+    if b.len() < 32 || !bgit.util.at(b, 0, "DIRC") { fail broken() }
+    let version = bgit.util.be32(b, 4)?
+    if version < 2 || version > 4 { fail broken() }
+    let count = bgit.util.be32(b, 8)?
+    let end = b.len() - 20
+    if count > end / 62 { fail broken() }
+    let names: Vec<u8> = []
+    names.reserve_u8(count * 48)
+    ix.rows.reserve(count)
+    let at: u64 = 12
+    let last_from: u64 = 0
+    let last_to: u64 = 0
+    let last_stage: u32 = 0
+    for n in 0..count {
+        if at > end || end - at < 62 { fail broken() }
+        let flags = std.bytes.load_u16_be(b, at + 60).to_u32()
+        let stage = (flags >> 12) & 3
+        let wide: u64 = if flags & EXTENDED != 0 { 2 } else { 0 }
+        if wide > 0 && version < 3 { fail broken() }
+        let more = if wide > 0 { std.bytes.load_u16_be(b, at + 62).to_u32() } else { 0 }
+        let mode = mode_of(bgit.util.be32(b, at + 24)?)?
+        let head = at
+        let start = at + 62 + wide
+        let from = names.len()
+        if version == 4 {
+            let strip = varint(b, mut start)?
+            if strip > last_to - last_from { fail broken() }
+            let stop = bgit.util.find(b, start, 0)
+            if stop >= end { fail broken() }
+            let keep = last_to - last_from - strip
+            names.resize_u8(from + keep, 0)
+            names.copy_within(from, last_from, keep)
+            names.push_bytes(b[start..stop])
+            at = stop + 1
+        } else {
+            let stop = bgit.util.find(b, start, 0)
+            if stop >= end { fail broken() }
+            names.push_bytes(b[start..stop])
+            at += (62 + wide + (stop - start) + 8) / 8 * 8
+        }
+        let to = names.len()
+        if to == from || to > 4000000000 { fail broken() }
+        if !inner(names[from..to]) { fail bgit.refused("the index names a path outside the checkout or inside the Git folder") }
+        // Git wants strictly ascending names; only the stages of a merge share one.
+        if n > 0 {
+            let turn = std.bytes.cmp(names[last_from..last_to], names[from..to])
+            if !(turn is .Less) && !(turn is .Equal && last_stage > 0 && stage > last_stage) { fail broken() }
+        }
+        last_stage = stage
+        last_from = from
+        last_to = to
+        let ent = bgit.tree.Ent { mode, oid: bgit.util.oid_raw(b, head + 40) }
+        if stage > 0 { disputes(mut ix, bgit.util.name(names[from..to])?, stage, ent); names.push(0); continue }
+        names.push(0)
+        ix.rows.push(Row {
+            from: from.to_u32(), to: to.to_u32(), ent,
+            size: std.bytes.load_u32_be(b, head + 36), mtime: std.bytes.load_u32_be(b, head + 8), ctime: std.bytes.load_u32_be(b, head),
+            inode: std.bytes.load_u32_be(b, head + 20), skip: flags & ASSUME != 0 || more & SKIP != 0, intent: more & INTENT != 0,
+        })
+    }
+    ix.names = bgit.util.name(names)?
+    while at < end {
+        if end - at < 8 { fail broken() }
+        let size = bgit.util.be32(b, at + 4)?
+        if size > end - at - 8 { fail broken() }
+        let body = b[at + 8..at + 8 + size]
+        if bgit.util.at(b, at, "TREE") { if !folders(body, mut ix) { ix.folders.clear(); ix.folder_names.clear() } }
+        else if bgit.util.at(b, at, "link") { fail bgit.unsupported("the index is split") }
+        else if bgit.util.at(b, at, "sdir") { fail bgit.unsupported("the index is sparse") }
+        else if b[at] < 'A' || b[at] > 'Z' { fail broken() }
+        at += 8 + size
+    }
+}
+
+/// The cache tree: `name NUL count SP folders LF [id]`, each folder before the ones in it. False when it is malformed;
+/// Git goes on without it then.
+fn folders(b: [u8], mut ix: Index) -> bool {
+    // The open folders: which one, and how many of its own are still to come. The last one that was read links to the next.
+    let open: Vec<(u32, u64, u32)> = []
+    let at: u64 = 0
+    loop {
+        while open.len() > 0 && open[open.len() - 1].1 == 0 { open.truncate(open.len() - 1) }
+        if ix.folders.len() > 0 && open.len() == 0 { return at == b.len() }
+        if open.len() > 4096 { return false }
+        let name_end = bgit.util.find(b, at, 0)
+        let space = bgit.util.find(b, name_end, ' ')
+        let line = bgit.util.find(b, name_end, '\n')
+        if line >= b.len() || space >= line { return false }
+        let count = b[name_end + 1..space]
+        let gone = bgit.util.same(count, b"-1")
+        if !gone && bgit.util.decimal(count) is .None { return false }
+        let .Some(more) = bgit.util.decimal(b[space + 1..line]) else { return false }
+        let me = ix.folders.len().to_u32()
+        let from = ix.folder_names.len().to_u32()
+        ix.folder_names.push_bytes(b[at..name_end])
+        at = line + 1
+        let id: Option<bgit.util.Oid> = .None
+        if !gone {
+            if b.len() - at < 20 { return false }
+            id = .Some(bgit.util.oid_raw(b, at))
+            at += 20
+        }
+        ix.folders.push(Folder { from, to: ix.folder_names.len().to_u32(), tree: id, first: NONE, next: NONE })
+        if open.len() > 0 {
+            let top = open.len() - 1
+            let before = open[top].2
+            if before == NONE { ix.folders[open[top].0.to_u64()].first = me } else { ix.folders[before.to_u64()].next = me }
+            open[top] = (open[top].0, open[top].1 - 1, me)
+        }
+        open.push((me, more, NONE))
+    }
+}
+
+/// The cache tree's folder `name` in `parent`; NONE when there is none.
+pub fn Index.child(ix: Index, parent: u32, name: [u8]) -> u32 {
+    if parent == NONE || ix.folders.len() == 0 { return NONE }
+    let i = ix.folders[parent.to_u64()].first
+    while i != NONE {
+        let f = ix.folders[i.to_u64()]
+        if bgit.util.same(ix.folder_names.view_of()[f.from.to_u64()..f.to.to_u64()], name) { return i }
+        i = f.next
+    }
+    NONE
+}
+
+/// The first entry in `lo..hi` whose name is not below `name`, compared from byte `skip` on.
+fn bound(ix: Index, lo: u64, hi: u64, name: [u8]) -> u64 {
+    let a = lo
+    let b = hi
+    while a < b {
+        let m = a + (b - a) / 2
+        let p: [u8] = ix.path(m)
+        if std.bytes.cmp(p, name) is .Less { a = m + 1 } else { b = m }
+    }
+    a
+}
+
+/// The entry named exactly `path`.
+pub fn Index.find(ix: Index, path: str) -> Option<u64> {
+    let i = bound(ix, 0, ix.rows.len(), path)
+    if i < ix.rows.len() && ix.path(i) == path { .Some(i) } else { .None }
+}
+
+/// The entries below the folder `dir`: from and to.
+pub fn Index.span(ix: Index, dir: str, lo: u64, hi: u64) -> (u64, u64) {
+    if dir.len() == 0 { return (0, ix.rows.len()) }
+    let from = bound(ix, lo, hi, "$dir/")
+    // `0` comes right after the slash.
+    (from, bound(ix, from, hi, "${dir}0"))
+}
+
+/// The entries at or below one of `paths`; every entry when there are none.
+pub fn Index.picked(ix: Index, paths: Vec<str>) -> Vec<u64> {
+    if paths.len() == 0 { return [i for i in 0..ix.rows.len()] }
+    let out: Vec<u64> = []
+    for p in paths {
+        if ix.find(p) is .Some(i) { out.push(i) }
+        let (from, to) = ix.span(p, 0, ix.rows.len())
+        for i in from..to { out.push(i) }
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// Read the index of a checkout. A process that lives on keeps the parsed form for as long as the file is the same version.
+pub fn Index.open(mut ix: Index, gitdir: str) needs { std.sys.Fs } fails { bgit.GitError } {
+    let path = "$gitdir/index"
+    for _ in 0u64..16 {
+        let st = match bgit.disk.see(path) {
+            .Gone => { ix = index(); return }
+            .Lost => fail bgit.io("the index cannot be read")
+            .Here(s) => s
+        }
+        let now: Option<bgit.disk.Sig> = .Some(bgit.disk.sign(st))
+        if ix.path == path && ix.sig == now { return }
+        let .Some(raw) = bgit.disk.admin_file(path, BYTES_MAX, .Any)? else { continue }
+        // git replaces the file by a rename: the time must belong to the bytes.
+        if bgit.disk.sig(path) != now { continue }
+        ix.path = ""
+        ix.written = st.modified.ns / 1000000000
+        // With index.skipHash the checksum is all zeros.
+        let bare = raw.len() >= 32
+        if bare { for c in raw.view_of()[raw.len() - 20..] { if c != 0 { bare = false } } }
+        if !bare && !bgit.util.sealed(raw) { fail bgit.corrupt("the index is cut short or damaged (wrong checksum)") }
+        parse(raw, mut ix)?
+        ix.sig = now
+        ix.path = path
+        return
+    }
+    fail bgit.busy("the index kept changing while it was read")
+}
+
+/// Whether a path can stand in a checkout: no part is empty, `.`, `..` or `.git`.
+fn inner(b: [u8]) -> bool {
+    let from: u64 = 0
+    loop {
+        let to = bgit.util.find(b, from, '/')
+        let part = b[from..to]
+        if part.len() == 0 || bgit.util.same(part, b".") || bgit.util.same(part, b"..") { return false }
+        if part.len() == 4 && part[0] == '.' && bgit.util.low(part[1]) == 'g' && bgit.util.low(part[2]) == 'i' && bgit.util.low(part[3]) == 't' { return false }
+        if to >= b.len() { return true }
+        from = to + 1
+    }
+}
+
+priv fn entry(name: str, mode: u32, flags: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for v in [11u32, 0, 22, 0, 0, 33, mode, 0, 0, 44] { b.push_u32_be(v) }
+    for i in 0u64..20 { b.push_byte(7) }
+    b.push_u16_be((flags | name.len().to_u32()).to_u16())
+    b.push_str(name)
+    b
+}
+
+priv fn file(version: u32, entries: Vec<(str, u32, u32)>, extra: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str("DIRC")
+    b.push_u32_be(version)
+    b.push_u32_be(entries.len().to_u32())
+    let last: str = ""
+    for e in entries {
+        if version == 4 {
+            // Strip the whole last name: the simplest valid prefix.
+            let whole = entry("", e.1, e.2)
+            b.push_bytes(whole)
+            b.push_byte(last.len().to_u8())
+            b.push_str(e.0)
+            b.push_byte(0)
+            last = e.0.clone()
+            continue
+        }
+        let one = entry(e.0, e.1, e.2)
+        b.push_bytes(one)
+        for _ in 0..8 - one.len() % 8 { b.push_byte(0) }
+    }
+    b.push_bytes(extra)
+    for _ in 0u64..20 { b.push_byte(0) }
+    b
+}
+
+test "versions 2 and 4" {
+    let rows: Vec<(str, u32, u32)> = [("a", 33188, 0), ("d/b", 33261, 0), ("d/c", 40960, 0), ("e", 33188, 0)]
+    for v in [2u32, 3, 4] {
+        let ix = index()
+        parse(file(v, rows, b""), mut ix)?
+        let got: Vec<str> = [ix.path(i).to_owned() for i in 0..ix.rows.len()]
+        assert got == ["a", "d/b", "d/c", "e"]
+        let r = ix.rows[1]
+        assert r.ent.mode == bgit.tree.EXEC && r.ctime == 11 && r.mtime == 22 && r.inode == 33 && r.size == 44
+        assert (ix.find("d/c") ?? 9) == 2 && ix.find("d") is .None && ix.find("z") is .None
+        assert ix.span("d", 0, 4) == (1, 3) && ix.span("x", 0, 4) == (4, 4)
+    }
+}
+
+test "a broken index is refused" {
+    let one: Vec<(str, u32, u32)> = [("a", 33188, 0)]
+    let bad: Vec<std.bytes.Bytes> = [
+        file(5, one, b""), file(2, [("a", 16384, 0)], b""), file(2, [("a", 33188, 16384)], b""), file(2, [("../a", 33188, 0)], b""), file(2, [("a/.GIT/x", 33188, 0)], b""), file(2, [("/a", 33188, 0)], b""), file(2, [("a", 33188, 8192), ("a", 33188, 4096)], b""),
+        file(2, [("b", 33188, 0), ("a", 33188, 0)], b""), file(2, [("a", 33188, 0), ("a", 33188, 0)], b""), file(2, one, b"link\0\0\0\0"),
+        file(2, one, b"sdir\0\0\0\0"), file(2, one, b"TREE\0\0\0\xff"), file(2, one, b"abcd\0\0\0\0"), file(2, [("", 33188, 0)], b""),
+    ]
+    for f in bad { let ix = index(); assert try { parse(f, mut ix)?; false } catch { bgit.GitError { .. } => true } }
+    let whole = file(2, [("abc", 33188, 0), ("d", 33188, 0)], b"")
+    for cut in 0..whole.len() {
+        let ix = index()
+        let _ = try { parse(whole.view_of()[..cut], mut ix)?; true } catch { bgit.GitError { .. } => true }
+    }
+}
+
+test "unfinished merges and skipped files"  {
+    let ix = index()
+    parse(file(2, [("a", 33188, 0), ("b", 33188, 4096), ("b", 33188, 12288), ("c", 33188, 32768), ("d/e", 33188, 8192)], b""), mut ix)?
+    assert ix.rows.len() == 2 && ix.path(1) == "c" && ix.rows[1].skip && !ix.rows[0].skip
+    assert ix.conflicts.len() == 2 && ix.conflicts[0].path == "b" && ix.conflicts[0].stages[0].mode != 0 && ix.conflicts[0].stages[1].mode == 0 && ix.conflicts[0].stages[2].mode != 0
+    assert ix.disputed("d") && ix.disputed("b") && !ix.disputed("a")
+}
+
+test "the cache tree" {
+    let id: str = "\u{7}\u{7}\u{7}\u{7}\u{7}\u{7}\u{7}\u{7}\u{7}\u{7}\u{7}\u{7}\u{7}\u{7}\u{7}\u{7}\u{7}\u{7}\u{7}\u{7}"
+    let ix = index()
+    assert folders("\u{0}4 2\n${id}d\u{0}2 1\n${id}x\u{0}-1 0\ne\u{0}1 0\n$id", mut ix)
+    let d = ix.child(0, "d")
+    let e = ix.child(0, "e")
+    assert d == 1 && e == 3 && ix.child(d, "x") == 2 && ix.child(e, "x") == NONE && ix.folders[2].tree is .None && !(ix.folders[3].tree is .None)
+    for bad in ["", "\u{0}4 1\n$id", "\u{0}4 0\n", "\u{0}x 0\n$id", "\u{0}4 99999999999\n$id", "\u{0}4 0\n${id}y"] { let w = index(); assert !folders(bad, mut w) }
+}
+
+/// Whether `lo..hi` has the entry named exactly `path`.
+pub fn Index.within(ix: Index, path: str, lo: u64, hi: u64) -> bool {
+    let i = bound(ix, lo, hi, path)
+    i < hi && ix.path(i) == path
+}

@@ -1,0 +1,203 @@
+namespace bgit.merge3
+
+// The three-way merge of one text, as `git merge` does it (xmerge.c at level "zealous", histogram diff): changes of one side
+// are taken, changes that touch each other become a conflict, and a conflict is narrowed to the lines that really differ.
+
+/// Lines `i1..i1+n1` of ours stand against `i2..i2+n2` of theirs.
+@derive(Copy)
+struct Piece { mode: u8, i1: i64, n1: i64, i2: i64, n2: i64 }
+
+fn n(v: u64) -> i64 { v.to_i64() }
+
+fn u(v: i64) -> u64 { v.to_u64() }
+
+const CLASH: u8 = 0
+const OURS: u8 = 1
+const THEIRS: u8 = 2
+const UNION: u8 = 3
+/// Both sides made the same change.
+const SAME: u8 = 4
+
+pub struct Merged {
+    /// The merged text, with conflict markers where `conflicts` counts them.
+    pub text: std.bytes.Bytes
+    pub conflicts: u64
+}
+
+/// What stands on the markers, and how long they are.
+pub struct Marks { pub ours: str, pub theirs: str, pub size: u64 }
+
+fn append(mut out: Vec<Piece>, p: Piece) {
+    if out.len() > 0 {
+        let k = out.len() - 1
+        let m = out[k]
+        if p.i1 <= m.i1 + m.n1 || p.i2 <= m.i2 + m.n2 {
+            // Pieces that touch are one; when they come from different sides, it is a conflict.
+            out[k] = Piece { mode: if p.mode != m.mode { CLASH } else { m.mode }, i1: m.i1, n1: p.i1 + p.n1 - m.i1, i2: m.i2, n2: p.i2 + p.n2 - m.i2 }
+            return
+        }
+    }
+    out.push(p)
+}
+
+/// xdl_do_merge without its end: `s1` and `s2` are the changes from the base to ours and to theirs.
+fn pieces(s1: Vec<bgit.xdiff.Change>, s2: Vec<bgit.xdiff.Change>, base: u64, x: Vec<u32>, y: Vec<u32>) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let a: u64 = 0
+    let b: u64 = 0
+    while a < s1.len() && b < s2.len() {
+        let c = s1[a]
+        let d = s2[b]
+        // Signed: a change that spans several of the other side starts before the first of them, until `append` joins them.
+        let off = n(c.i1) - n(d.i1)
+        let end = off + n(c.n1) - n(d.n1)
+        if c.i1 + c.n1 < d.i1 { append(mut out, Piece { mode: OURS, i1: n(c.i2), n1: n(c.n2), i2: n(d.i2) + off, n2: n(c.n1) }); a += 1; continue }
+        if d.i1 + d.n1 < c.i1 { append(mut out, Piece { mode: THEIRS, i1: n(c.i2) - off, n1: n(d.n1), i2: n(d.i2), n2: n(d.n2) }); b += 1; continue }
+        let alike = off == 0 && c.n1 == d.n1 && c.n2 == d.n2
+        if alike { for k in 0..c.n2 { if x[c.i2 + k] != y[d.i2 + k] { alike = false; break } } }
+        if !alike {
+            let i1 = n(c.i2) - (if off > 0 { off } else { 0 })
+            let i2 = n(d.i2) + (if off < 0 { off } else { 0 })
+            let n1 = n(c.i2 + c.n2) - i1 - (if end < 0 { end } else { 0 })
+            let n2 = n(d.i2 + d.n2) - i2 + (if end > 0 { end } else { 0 })
+            append(mut out, Piece { mode: CLASH, i1, n1, i2, n2 })
+        }
+        if end >= 0 { b += 1 }
+        if end <= 0 { a += 1 }
+    }
+    while a < s1.len() { let c = s1[a]; append(mut out, Piece { mode: OURS, i1: n(c.i2), n1: n(c.n2), i2: n(c.i1 + y.len()) - n(base), n2: n(c.n1) }); a += 1 }
+    while b < s2.len() { let d = s2[b]; append(mut out, Piece { mode: THEIRS, i1: n(d.i1 + x.len()) - n(base), n1: n(d.n1), i2: n(d.i2), n2: n(d.n2) }); b += 1 }
+    out
+}
+
+
+/// xdl_refine_conflicts: compare the two sides of each conflict and keep only what differs.
+fn refine(all: Vec<Piece>, x: Vec<u32>, y: Vec<u32>, classes: u64) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for m in all {
+        if m.mode != CLASH || m.n1 == 0 || m.n2 == 0 { out.push(m); continue }
+        let script = bgit.xdiff.diff(x.view_of()[u(m.i1)..u(m.i1 + m.n1)], y.view_of()[u(m.i2)..u(m.i2 + m.n2)], classes, .Histogram, [], [])
+        if script.len() == 0 { out.push(Piece { mode: SAME, ..m }); continue }
+        for c in script { out.push(Piece { mode: CLASH, i1: m.i1 + n(c.i1), n1: n(c.n1), i2: m.i2 + n(c.i2), n2: n(c.n2) }) }
+    }
+    out
+}
+
+/// xdl_simplify_non_conflicts: conflicts with at most three lines between them become one.
+fn join(all: Vec<Piece>) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    for m in all {
+        if out.len() > 0 {
+            let k = out.len() - 1
+            let p = out[k]
+            if p.mode == CLASH && m.mode == CLASH && m.i1 - (p.i1 + p.n1) <= 3 { out[k] = Piece { mode: CLASH, i1: p.i1, n1: m.i1 + m.n1 - p.i1, i2: p.i2, n2: m.i2 + m.n2 - p.i2 }; continue }
+        }
+        out.push(m)
+    }
+    out
+}
+
+/// Whether line `i` ends in CR LF; none when that cannot be told.
+fn crlf(b: [u8], at: Vec<u64>, i: u64) -> Option<bool> {
+    let n = at.len() - 1
+    if n == 0 { return .None }
+    let ends = at[i + 1] > at[i] && b[at[i + 1] - 1] == '\n'
+    if i + 1 < n || ends { return .Some(at[i + 1] - at[i] > 1 && b[at[i + 1] - 2] == '\r') }
+    if i == 0 { return .None }
+    .Some(at[i] - at[i - 1] > 1 && b[at[i] - 2] == '\r')
+}
+
+/// The lines `i..i+n`, with a line end behind the last one when `closed`.
+priv fn copy(mut out: std.bytes.Bytes, b: [u8], at: Vec<u64>, i: u64, n: u64, cr: bool, closed: bool) {
+    if n == 0 { return }
+    out.push_bytes(b[at[i]..at[i + n]])
+    if closed && b[at[i + n] - 1] != '\n' { if cr { out.push_byte('\r') }; out.push_byte('\n') }
+}
+
+fn marker(mut out: std.bytes.Bytes, c: u8, size: u64, label: str, cr: bool) {
+    for _ in 0..size { out.push_byte(c) }
+    if label.len() > 0 { out.push_byte(' '); out.push_str(label) }
+    if cr { out.push_byte('\r') }
+    out.push_byte('\n')
+}
+
+/// Merge the changes from `base` to `ours` and to `theirs`. With `union`, both sides of a conflict are kept without markers.
+pub fn merge(base: [u8], ours: [u8], theirs: [u8], marks: Marks, union: bool) -> Merged {
+    let at0 = bgit.xdiff.starts(base)
+    let at1 = bgit.xdiff.starts(ours)
+    let at2 = bgit.xdiff.starts(theirs)
+    let k = bgit.xdiff.classes(at0.len() + at1.len() + at2.len())
+    let o = k.number(base, ours, theirs, 0, at0)
+    let x = k.number(base, ours, theirs, 1, at1)
+    let y = k.number(base, ours, theirs, 2, at2)
+    let kinds = k.count()
+    let s1 = bgit.xdiff.diff(o, x, kinds, .Histogram, [], [])
+    let s2 = bgit.xdiff.diff(o, y, kinds, .Histogram, [], [])
+    let out = std.bytes.Bytes.with_capacity(if ours.len() > theirs.len() { ours.len() } else { theirs.len() })
+    if s1.len() == 0 { out.push_bytes(theirs); return Merged { text: out, conflicts: 0 } }
+    if s2.len() == 0 { out.push_bytes(ours); return Merged { text: out, conflicts: 0 } }
+    let all = join(refine(pieces(s1, s2, o.len(), x, y), x, y, kinds))
+    let i: u64 = 0
+    let conflicts: u64 = 0
+    for m in all {
+        if m.mode == SAME { continue }
+        let l1 = u(m.i1)
+        let l2 = u(m.i2)
+        let n1 = u(m.n1)
+        let n2 = u(m.n2)
+        let mode = if m.mode == CLASH && union { UNION } else { m.mode }
+        copy(mut out, ours, at1, i, l1 - i, false, false)
+        // The line ends of the markers follow the lines before the conflict, then the first line of the base.
+        let cr = crlf(ours, at1, if l1 > 0 { l1 - 1 } else { 0 }) ?? true
+        if cr { cr = crlf(theirs, at2, if l2 > 0 { l2 - 1 } else { 0 }) ?? true }
+        if cr { cr = crlf(base, at0, 0) ?? false }
+        if mode == CLASH {
+            conflicts += 1
+            marker(mut out, '<', marks.size, marks.ours, cr)
+            copy(mut out, ours, at1, l1, n1, cr, true)
+            marker(mut out, '=', marks.size, "", cr)
+            copy(mut out, theirs, at2, l2, n2, cr, true)
+            marker(mut out, '>', marks.size, marks.theirs, cr)
+        } else {
+            if mode & OURS != 0 { copy(mut out, ours, at1, l1, n1, cr, mode == UNION) }
+            if mode & THEIRS != 0 { copy(mut out, theirs, at2, l2, n2, false, false) }
+        }
+        i = l1 + n1
+    }
+    copy(mut out, ours, at1, i, at1.len() - 1 - i, false, false)
+    Merged { text: out, conflicts }
+}
+
+priv fn both(base: str, ours: str, theirs: str, union: bool) -> (str, u64) {
+    let m = merge(base, ours, theirs, Marks { ours: "A", theirs: "B", size: 7 }, union)
+    (bgit.util.text(m.text), m.conflicts)
+}
+
+test "clean and conflicting texts" {
+    let base: str = "1\n2\n3\n4\n5\n6\n7\n8\n9\n"
+    assert both(base, "one\n2\n3\n4\n5\n6\n7\n8\n9\n", "1\n2\n3\n4\n5\n6\n7\n8\nnine\n", false) == ("one\n2\n3\n4\n5\n6\n7\n8\nnine\n", 0)
+    assert both(base, base, "x\n", false) == ("x\n", 0) && both(base, "x\n", base, false) == ("x\n", 0) && both(base, "x\n", "x\n", false) == ("x\n", 0)
+    let (text, n) = both("a\nb\nc\n", "a\nX\nc\n", "a\nY\nc\n", false)
+    assert n == 1 && text == "a\n<<<<<<< A\nX\n=======\nY\n>>>>>>> B\nc\n"
+    assert both("a\nb\nc\n", "a\nX\nc\n", "a\nY\nc\n", true) == ("a\nX\nY\nc\n", 0)
+    assert both("", "x", "y", false) == ("<<<<<<< A\nx\n=======\ny\n>>>>>>> B\n", 1)
+    assert both("a\r\nb\r\n", "a\r\nX\r\n", "a\r\nY", false).0 == "a\r\n<<<<<<< A\r\nX\r\n=======\r\nY\r\n>>>>>>> B\r\n"
+}
+
+test "the lines of a merge come from its sides" (seed: u64) {
+    let r = seed * 104729 + 7
+    for _ in 0u64..40 {
+        let t: Vec<std.bytes.Bytes> = [std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new()]
+        for i in 0u64..30 {
+            for side in 0u64..3 {
+                r = (r * 1103515245 + 12345) % 2147483648
+                if side == 0 || r / 65536 % 8 > 0 { t[side].push_str("l${i % 11}\n") } else { t[side].push_str("s${r / 1048576 % 3}\n") }
+            }
+        }
+        let m = merge(t[0], t[1], t[2], Marks { ours: "A", theirs: "B", size: 7 }, false)
+        let other = merge(t[0], t[2], t[1], Marks { ours: "A", theirs: "B", size: 7 }, false)
+        // Which side is ours never decides whether there is a conflict.
+        assert (m.conflicts == 0) == (other.conflicts == 0)
+        if m.conflicts == 0 { assert bgit.util.same(m.text, other.text) }
+    }
+}

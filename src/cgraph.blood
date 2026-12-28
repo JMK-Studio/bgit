@@ -1,0 +1,180 @@
+namespace bgit.cgraph
+
+// The commit-graph file, or a chain of them: parents, tree and date of commits without unpacking them. The checksum of
+// every file is checked once. A file that is damaged or that bgit does not know counts as absent, and the commits answer.
+
+pub const NONE: u32 = 4294967295
+const NO_PARENT: u32 = 0x70000000
+const FILE_MAX: u64 = 4294967296
+
+linear struct Layer { map: std.ReadMap, count: u64, base: u64, fan: u64, ids: u64, data: u64, edges: u64, edges_end: u64 }
+
+pub linear struct CommitGraph { layers: Vec<Layer>, sigs: Vec<Option<bgit.disk.Sig>>, common: str }
+
+pub struct Entry { pub tree: bgit.util.Oid, pub date: u64, pub parents: Vec<u32> }
+
+pub fn commit_graph() -> CommitGraph { CommitGraph { layers: Vec.new_linear<Layer>(), sigs: [], common: "" } }
+
+fn close_layer(move l: Layer) {
+    let Layer { map, count: _, base: _, fan: _, ids: _, data: _, edges: _, edges_end: _ } = move l
+    bgit.odb.shut(move map)
+}
+
+/// Go on without the files.
+pub fn CommitGraph.drop(mut g: CommitGraph) {
+    while g.layers.len_linear() > 0 { let l = g.layers.pop_linear() catch { NotFound { .. } => return }; close_layer(move l) }
+    g.sigs.clear()
+}
+
+pub fn close(move g: CommitGraph) {
+    let CommitGraph { layers, sigs: _, common: _ } = move g
+    layers.drain_with { move l => close_layer(move l) }
+}
+
+pub fn CommitGraph.is_empty(g: CommitGraph) -> bool { g.layers.is_empty_linear() }
+
+@derive(Copy)
+struct Shape { count: u64, fan: u64, ids: u64, data: u64, edges: u64, edges_end: u64 }
+
+/// Where the parts of one file stand; none when it is damaged, for another hash, or not number `depth` of its chain.
+fn shape(b: [u8], depth: u64) -> Option<Shape> {
+    if b.len() < 8 + 12 + 1024 + 20 || !bgit.util.at(b, 0, "CGPH") || b[4] != 1 || b[5] != 1 || b[7].to_u64() != depth { return .None }
+    let chunks = b[6].to_u64()
+    let end = b.len() - 20
+    if 8 + (chunks + 1) * 12 > end || !bgit.util.sealed(b) { return .None }
+    let s = Shape { count: 0, fan: 0, ids: 0, data: 0, edges: 0, edges_end: 0 }
+    let ids_len: u64 = 0
+    let data_len: u64 = 0
+    for i in 0..chunks {
+        let at = 8 + i * 12
+        let from = std.bytes.load_u64_be(b, at + 4)
+        let to = std.bytes.load_u64_be(b, at + 16)
+        if from > to || to > end || from < 8 { return .None }
+        if bgit.util.at(b, at, "OIDF") { if to - from != 1024 { return .None }; s.fan = from }
+        else if bgit.util.at(b, at, "OIDL") { s.ids = from; ids_len = to - from }
+        else if bgit.util.at(b, at, "CDAT") { s.data = from; data_len = to - from }
+        else if bgit.util.at(b, at, "EDGE") { s.edges = from; s.edges_end = to }
+    }
+    if s.fan == 0 || s.ids == 0 || s.data == 0 { return .None }
+    let before: u32 = 0
+    for i in 0u64..256 {
+        let n = std.bytes.load_u32_be(b, s.fan + i * 4)
+        if n < before { return .None }
+        before = n
+    }
+    s.count = before.to_u64()
+    if ids_len != s.count * 20 || data_len != s.count * 36 { return .None }
+    .Some(s)
+}
+
+/// Add one file; false when it cannot be used.
+fn add(mut g: CommitGraph, path: str) -> bool needs { std.sys.Fs } fails { bgit.GitError } {
+    let .Some(map) = bgit.disk.map(path)? else { return false }
+    let depth = g.layers.len_linear()
+    if map.len() > FILE_MAX { bgit.odb.shut(move map); return false }
+    let at = shape(map.view_of(), depth)
+    let .Some(s) = at else { bgit.odb.shut(move map); return false }
+    let base: u64 = if depth == 0 { 0 } else { g.layers.view_linear()[depth - 1].base + g.layers.view_linear()[depth - 1].count }
+    g.layers.push_linear(Layer { map: move map, count: s.count, base, fan: s.fan, ids: s.ids, data: s.data, edges: s.edges, edges_end: s.edges_end })
+    true
+}
+
+/// Look whether there are other files than the last time, and load them. Says whether something changed.
+pub fn CommitGraph.open(mut g: CommitGraph, common: str) -> bool needs { std.sys.Fs } fails { bgit.GitError } {
+    let one = "$common/objects/info/commit-graph"
+    let folder = "$common/objects/info/commit-graphs"
+    let chain = "$folder/commit-graph-chain"
+    let sigs: Vec<Option<bgit.disk.Sig>> = [bgit.disk.sig(one), bgit.disk.sig(chain)]
+    if g.common == common && g.sigs == sigs { return false }
+    let before = g.layers.len_linear()
+    g.drop()
+    g.common = common.clone()
+    g.sigs = sigs.clone()
+    if !(sigs[0] is .None) { if add(mut g, one)? { return true } }
+    if sigs[1] is .None { return before > 0 }
+    if !bgit.disk.is_dir(folder) { fail bgit.refused("a folder of the object store is a link") }
+    let raw = bgit.disk.admin_file(chain, 1 << 20, .Any)?
+    if raw is .Some(b) {
+        let i: u64 = 0
+        while i < b.len() {
+            let ok = if bgit.util.oid_hex(b, i) is .Some(o) { add(mut g, "$folder/graph-${o.hex()}.graph")? } else { false }
+            // Half a chain has positions that lead nowhere.
+            if !ok { while g.layers.len_linear() > 0 { let l = g.layers.pop_linear() catch { NotFound { .. } => break }; close_layer(move l) }; break }
+            i += 41
+        }
+    }
+    true
+}
+
+fn bytes_of(layers: Vec<Layer>, i: u64) -> [u8] from { layers } { layers.view_linear()[i].map.view_of() }
+
+/// The position of a commit; NONE when the files do not have it.
+pub fn CommitGraph.find(g: CommitGraph, o: bgit.util.Oid) -> u32 {
+    let i = g.layers.len_linear()
+    while i > 0 {
+        i -= 1
+        let l = g.layers.view_linear()[i]
+        let (at, hit) = bgit.midx.position(l.map.view_of(), l.fan, l.ids, l.count, o)
+        if hit { return (l.base + at).to_u32() }
+    }
+    NONE
+}
+
+fn layer_of(g: CommitGraph, pos: u32) -> Option<u64> {
+    let i = g.layers.len_linear()
+    while i > 0 {
+        i -= 1
+        let l = g.layers.view_linear()[i]
+        if pos.to_u64() >= l.base { return if pos.to_u64() - l.base < l.count { .Some(i) } else { .None } }
+    }
+    .None
+}
+
+pub fn CommitGraph.oid(g: CommitGraph, pos: u32) -> Option<bgit.util.Oid> {
+    let .Some(i) = layer_of(g, pos) else { return .None }
+    let l = g.layers.view_linear()[i]
+    .Some(bgit.util.oid_raw(bytes_of(g.layers, i), l.ids + (pos.to_u64() - l.base) * 20))
+}
+
+/// The fields of the commit at a position; none when the file contradicts itself.
+pub fn CommitGraph.entry(g: CommitGraph, pos: u32) -> Option<Entry> {
+    let .Some(i) = layer_of(g, pos) else { return .None }
+    let l = g.layers.view_linear()[i]
+    let b = bytes_of(g.layers, i)
+    let at = l.data + (pos.to_u64() - l.base) * 36
+    let first = std.bytes.load_u32_be(b, at + 20)
+    let second = std.bytes.load_u32_be(b, at + 24)
+    let date = ((std.bytes.load_u32_be(b, at + 28) & 3).to_u64() << 32) | std.bytes.load_u32_be(b, at + 32).to_u64()
+    let parents: Vec<u32> = []
+    if first != NO_PARENT { parents.push(first) }
+    if second & 0x80000000 != 0 {
+        // An octopus: the rest stands in the list of edges, the last one with its top bit set.
+        let e = l.edges + (second & 0x7fffffff).to_u64() * 4
+        loop {
+            if l.edges == 0 || e + 4 > l.edges_end || parents.len() > 65536 { return .None }
+            let p = std.bytes.load_u32_be(b, e)
+            parents.push(p & 0x7fffffff)
+            if p & 0x80000000 != 0 { break }
+            e += 4
+        }
+    } else if second != NO_PARENT { parents.push(second) }
+    .Some(Entry { tree: bgit.util.oid_raw(b, at), date, parents })
+}
+
+test "a damaged commit-graph counts as absent" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("CGPH")
+    b.push_bytes([1u8, 1, 3, 0])
+    let first: u64 = 8 + 48
+    let parts: Vec<(str, u64)> = [("OIDF", first), ("OIDL", first + 1024), ("CDAT", first + 1044), ("\u{0}\u{0}\u{0}\u{0}", first + 1080)]
+    for p in parts { b.push_str(p.0); b.push_u64_be(p.1) }
+    for i in 0u64..256 { b.push_u32_be(if i < 9 { 0 } else { 1 }) }
+    for _ in 0u64..20 { b.push_byte(9) }
+    for _ in 0u64..20 { b.push_byte(1) }
+    for v in [NO_PARENT, NO_PARENT, 4, 1700000000] { b.push_u32_be(v) }
+    b.push_bytes(std.crypto.sha1(b.view_of()))
+    assert shape(b, 0) is .Some(s) && s.count == 1
+    assert shape(b, 1) is .None
+    for cut in [0u64, 7, 30, 500, b.len() - 1] { assert shape(b.view_of()[..cut], 0) is .None }
+    for i in [5u64, 40, 1100, 1150, b.len() - 1] { let w = std.bytes.Bytes.new(); w.push_bytes(b); w.set(i, w.byte(i) ^ 1); assert shape(w, 0) is .None }
+}

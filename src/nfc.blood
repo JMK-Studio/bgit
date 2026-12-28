@@ -1,0 +1,72 @@
+namespace bgit.nfc
+
+// File names on macOS. Git composes the names that the disk gives when core.precomposeunicode is set: `e` and a combining
+// acute become one `é`. bgit does so for the Latin letters below. A name that still holds a combining mark is not guessed at.
+
+const GRAVE: str = "AÀEÈIÌOÒUÙaàeèiìoòuùNǸnǹWẀwẁYỲyỳ"
+const ACUTE: str = "AÁEÉIÍOÓUÚYÝaáeéiíoóuúyýCĆcćLĹlĺNŃnńRŔrŕSŚsśZŹzźGǴgǵKḰkḱMḾmḿPṔpṕWẂwẃ"
+const CIRCUMFLEX: str = "AÂEÊIÎOÔUÛaâeêiîoôuûCĈcĉGĜgĝHĤhĥJĴjĵSŜsŝWŴwŵYŶyŷZẐzẑ"
+const TILDE: str = "AÃNÑOÕaãnñoõIĨiĩUŨuũYỸyỹEẼeẽVṼvṽ"
+const MACRON: str = "AĀaāEĒeēIĪiīOŌoōUŪuūGḠgḡYȲyȳ"
+const BREVE: str = "AĂaăEĔeĕGĞgğIĬiĭOŎoŏUŬuŭ"
+const DOT: str = "CĊcċEĖeėGĠgġIİZŻzżAȦaȧBḂbḃDḊdḋFḞfḟHḢhḣMṀmṁNṄnṅOȮoȯPṖpṗRṘrṙSṠsṡTṪtṫWẆwẇXẊxẋYẎyẏ"
+const DIAERESIS: str = "AÄEËIÏOÖUÜaäeëiïoöuüyÿYŸHḦhḧWẄwẅXẌxẍtẗ"
+const RING: str = "AÅaåUŮuůwẘyẙ"
+const DOUBLE_ACUTE: str = "OŐoőUŰuű"
+const CARON: str = "CČcčDĎdďEĚeěNŇnňRŘrřSŠsšTŤtťZŽzžAǍaǎIǏiǐOǑoǒUǓuǔGǦgǧKǨkǩjǰLĽlľHȞhȟ"
+const DOT_BELOW: str = "AẠaạEẸeẹIỊiịOỌoọUỤuụYỴyỵBḄbḅDḌdḍHḤhḥKḲkḳLḶlḷMṂmṃNṆnṇRṚrṛSṢsṣTṬtṭVṾvṿWẈwẉZẒzẓ"
+const CEDILLA: str = "CÇcçGĢgģKĶkķLĻlļNŅnņRŖrŗSŞsşTŢtţEȨeȩDḐdḑHḨhḩ"
+const OGONEK: str = "AĄaąEĘeęIĮiįUŲuųOǪoǫ"
+
+fn pairs(mark: u32) -> Option<str> {
+    match mark {
+        0x300 => .Some(GRAVE), 0x301 => .Some(ACUTE), 0x302 => .Some(CIRCUMFLEX), 0x303 => .Some(TILDE), 0x304 => .Some(MACRON), 0x306 => .Some(BREVE),
+        0x307 => .Some(DOT), 0x308 => .Some(DIAERESIS), 0x30A => .Some(RING), 0x30B => .Some(DOUBLE_ACUTE), 0x30C => .Some(CARON), 0x323 => .Some(DOT_BELOW),
+        0x327 => .Some(CEDILLA), 0x328 => .Some(OGONEK), _ => .None,
+    }
+}
+
+fn composed(letter: u32, mark: u32) -> Option<u32> {
+    let .Some(list) = pairs(mark) else { return .None }
+    let hit = false
+    let base = true
+    for c in list.chars() {
+        if hit { return .Some(c) }
+        hit = base && c == letter
+        base = !base
+    }
+    .None
+}
+
+/// Marks and letters that can join the one before them: such a name may not be in its composed form.
+fn joins(c: u32) -> bool {
+    (c >= 0x300 && c <= 0x36F) || (c >= 0x483 && c <= 0x489) || (c >= 0x591 && c <= 0x5C7) || (c >= 0x610 && c <= 0x61A) || (c >= 0x64B && c <= 0x670)
+        || (c >= 0x900 && c <= 0xDFF && c % 128 >= 0x3C) || (c >= 0x1100 && c <= 0x11FF) || (c >= 0x1AB0 && c <= 0x1AFF) || (c >= 0x1DC0 && c <= 0x1DFF)
+        || (c >= 0x20D0 && c <= 0x20FF) || c == 0x3099 || c == 0x309A || (c >= 0xFE20 && c <= 0xFE2F) || c == 0x2126 || c == 0x212A || c == 0x212B || (c >= 0xF900 && c <= 0xFAFF)
+}
+
+/// A name from the disk in its composed form; none when only a full Unicode table could tell.
+pub fn compose(name: str) -> Option<str> {
+    if std.bytes.is_ascii(name) { return .Some(name.clone()) }
+    let out: Vec<u32> = []
+    for c in name.chars() {
+        if joins(c) {
+            if out.len() == 0 { return .None }
+            let last = out.len() - 1
+            let .Some(one) = composed(out[last], c) else { return .None }
+            out[last] = one
+            continue
+        }
+        let plain: u32 = c
+        out.push(plain)
+    }
+    let b = std.bytes.Bytes.new()
+    for c in out { let _ = b.push_scalar(c) }
+    .Some(bgit.util.text(b))
+}
+
+test "composition" {
+    assert (compose("abc") ?? "") == "abc" && (compose("e\u{301}te\u{301}.txt") ?? "") == "été.txt" && (compose("ångström") ?? "") == "ångström"
+    assert (compose("A\u{30A}") ?? "") == "Å" && (compose("日本") ?? "") == "日本" && (compose("😀") ?? "") == "😀"
+    for odd in ["\u{301}a", "q\u{301}", "e\u{301}\u{323}", "か\u{3099}", "\u{1100}\u{1161}"] { assert compose(odd) is .None }
+}

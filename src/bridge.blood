@@ -1,0 +1,56 @@
+namespace bgit.bridge
+
+// The foundation of a `.bext` extension: the manifest, and one function that takes a name and JSON arguments and gives JSON.
+// The extension itself is a package of its own that exports `bext_manifest` and `bext_call` and hands them on to here. It
+// provides the file system; this library never does, so linking it grants nothing.
+
+pub const MANIFEST: str = r#"{"name":"bext_bgit","version":"2.0.0","rt_prefix":"bext_bgit","doc":"Git repositories read in process, without git","functions":[{"name":"status","mode":"json","doc":"status(root)"},{"name":"log","mode":"json","doc":"log(root, tip, limit)"},{"name":"refs","mode":"json","doc":"refs(root, folder)"},{"name":"show","mode":"json","doc":"show(root, rev)"},{"name":"show_file","mode":"json","doc":"show_file(root, rev, path)"},{"name":"diff","mode":"json","doc":"diff(root, from, to)"},{"name":"diff_stat","mode":"json","doc":"diff_stat(root, from, to)"},{"name":"changed_files","mode":"json","doc":"changed_files(root, from, to)"},{"name":"merge_base","mode":"json","doc":"merge_base(root, a, b)"},{"name":"merge_tree","mode":"json","doc":"merge_tree(root, ours, theirs)"}]}"#
+
+fn wrong(what: str) -> bgit.GitError { bgit.bad_args(what) }
+
+fn word(v: std.json.Value, i: u64) -> str fails { bgit.GitError } {
+    let .Some(x) = v.at_view(i) else { fail wrong("an argument is missing") }
+    let .Some(s) = x.as_str() else { fail wrong("an argument is no text") }
+    s
+}
+
+fn number(v: std.json.Value, i: u64) -> u64 fails { bgit.GitError } {
+    let .Some(x) = v.at_view(i) else { fail wrong("an argument is missing") }
+    let .Some(n) = bgit.util.decimal(x.encode()) else { fail wrong("an argument is no whole number") }
+    n
+}
+
+fn range(v: std.json.Value) -> bgit.Range fails { bgit.GitError } { bgit.Range.Between { from: word(v, 1)?, to: word(v, 2)? } }
+
+fn answer(mut r: bgit.Repo, name: str, v: std.json.Value, mut w: bgit.json.Writer) needs { std.sys.Fs } fails { bgit.GitError } {
+    if name == "status" { bgit.render.status_json(r.status(bgit.StatusOptions {})?, mut w) }
+    else if name == "log" { bgit.render.log_json(r.log(bgit.LogOptions { tip: word(v, 1)?, limit: number(v, 2)? })?, mut w) }
+    else if name == "refs" { let h = r.head()?; bgit.render.refs_json(h, r.refs(word(v, 1)?)?, mut w) }
+    else if name == "show" { bgit.render.show_json(r.show(word(v, 1)?)?, mut w) }
+    else if name == "show_file" { bgit.render.file_json(r.show_file(word(v, 1)?, word(v, 2)?)?, mut w) }
+    else if name == "diff" { bgit.render.diff_json(r.diff(range(v)?, [])?, mut w) }
+    else if name == "diff_stat" { bgit.render.stat_json(r.diff_stat(range(v)?, [])?, mut w) }
+    else if name == "changed_files" { bgit.render.changed_json(r.changed_files(range(v)?, [])?, mut w) }
+    else if name == "merge_base" { bgit.render.bases_json(r.merge_bases(word(v, 1)?, word(v, 2)?)?, mut w) }
+    else if name == "merge_tree" { bgit.render.merge_json(r.merge_tree(word(v, 1)?, word(v, 2)?)?, mut w) }
+    else { fail wrong("there is no such function") }
+}
+
+/// Answer one call. `args` is a JSON list whose first item is the path of the repository. The fence is on.
+pub fn call(name: str, args: [u8], options: bgit.Options) -> std.bytes.Bytes needs { std.sys.Fs } fails { bgit.GitError } {
+    let v = std.json.Value.parse_bytes(args) catch { std.json.Bad { .. } => fail wrong("the arguments are no JSON") }
+    let r = bgit.open(word(v, 0)?, bgit.Options { settings: options.settings.clone(), fence: options.fence.clone() })?
+    defer bgit.close(move r)
+    let w = bgit.json.writer()
+    answer(mut r, name, v, mut w)?
+    std.mem.take(mut w.b)
+}
+
+test "the manifest names what `call` answers" {
+    let v = std.json.Value.parse(MANIFEST)?
+    let .Some(list) = v.get_view("functions") else { assert false; return }
+    assert list.len() == 10
+    for bad in ["", "{", "[]", "[1]", "[\"/none\\u0000\"]"] {
+        provide { std.sys.MemFs } { assert try { let _ = call("status", bad, bgit.Options {})?; false } catch { bgit.GitError { .. } => true } }
+    }
+}

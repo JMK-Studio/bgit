@@ -1,0 +1,321 @@
+namespace bgit.attr
+
+// gitattributes, for three questions: does Git take a file for binary, what does it make of the content on the disk before
+// it compares it, and how does it merge two versions and mark their conflicts.
+
+const FILE_MAX: u64 = 1 << 22
+const LINE_MAX: u64 = 2048
+
+const UNKNOWN: u8 = 0
+const YES: u8 = 1
+const NO: u8 = 2
+const UNSET: u8 = 3
+const VALUE: u8 = 4
+
+const DIFF: u64 = 0
+const TEXT: u64 = 1
+const CRLF: u64 = 2
+const EOL: u64 = 3
+const IDENT: u64 = 4
+const FILTER: u64 = 5
+const ENCODING: u64 = 6
+const MERGE: u64 = 7
+const MARKERS: u64 = 8
+const NAMES: [str; 9] = ["diff", "text", "crlf", "eol", "ident", "filter", "working-tree-encoding", "merge", "conflict-marker-size"]
+
+struct State { attr: u64, to: u8, value: str }
+struct Line { pattern: bgit.ignore.Pattern, states: Vec<State> }
+struct List { base: str, lines: Vec<Line> }
+
+pub struct Attrs {
+    top: str
+    fold: bool
+    fuel: u64
+    info: List
+    user: List
+    /// Attribute files that the index has and the disk lacks: Git reads those from the index.
+    pub staged: Map<str, Vec<u8>>
+    /// The lists of the folders that were asked for: a place in `lists`, or none for a folder without a file.
+    known: Map<str, Option<u64>>
+    lists: Vec<List>
+}
+
+@derive(Copy, Eq)
+pub enum Merge { Text, Binary, Union, Driver }
+
+/// What the attributes say of one file.
+pub struct Says {
+    /// `Some(true)`: git treats it as binary; `Some(false)`: as text; `None`: its content decides.
+    pub binary: Option<bool>
+    pub eol: bgit.config.Eol
+    pub ident: bool
+    /// The name of a filter, or "".
+    pub filter: str
+    pub encoded: bool
+    pub merge: Merge
+    /// conflict-marker-size: how many characters a conflict marker has.
+    pub markers: u64
+}
+
+fn blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+
+fn valid(name: [u8]) -> bool {
+    if name.len() == 0 || name[0] == '-' { return false }
+    for c in name { if !(c == '-' || c == '.' || c == '_' || bgit.util.is_digit(c) || (bgit.util.low(c) >= 'a' && bgit.util.low(c) <= 'z')) { return false } }
+    true
+}
+
+fn parse_line(line: [u8], mut out: Vec<Line>) fails { bgit.GitError } {
+    let i: u64 = 0
+    while i < line.len() && blank(line[i]) { i += 1 }
+    if i == line.len() || line[i] == '#' || line.len() >= LINE_MAX { return }
+    if line[i] == '"' { fail bgit.unsupported("an attributes file has a quoted pattern") }
+    let from = i
+    while i < line.len() && !blank(line[i]) { i += 1 }
+    if bgit.util.at(line, from, "[attr]") { fail bgit.unsupported("an attributes file defines a macro") }
+    let p = bgit.ignore.pattern(line[from..i])
+    let states: Vec<State> = []
+    loop {
+        while i < line.len() && blank(line[i]) { i += 1 }
+        if i >= line.len() { break }
+        let start = i
+        while i < line.len() && !blank(line[i]) { i += 1 }
+        let word = line[start..i]
+        let to = YES
+        if word[0] == '-' || word[0] == '!' { to = if word[0] == '-' { NO } else { UNSET }; word = word[1..] }
+        let eq = bgit.util.find(word, 0, '=')
+        let name = word[..eq]
+        // One bad name drops the whole line.
+        if !valid(name) { return }
+        let value: str = ""
+        if eq < word.len() && to == YES { to = VALUE; value = bgit.util.name(word[eq + 1..])? }
+        if bgit.util.same(name, b"binary") {
+            // The one built-in macro: -diff -merge -text. It expands where it is set, after what stands behind it.
+            if to != YES { fail bgit.unsupported("an attributes file unsets the binary macro") }
+            for a in [DIFF, TEXT, MERGE] { states.push(State { attr: a, to: NO, value: "" }) }
+            continue
+        }
+        for a in 0..NAMES.len() { if bgit.util.same(name, NAMES[a]) { states.push(State { attr: a, to, value: value.clone() }) } }
+    }
+    if p.not || states.len() == 0 { return }
+    out.push(Line { pattern: p, states: move states })
+}
+
+fn parse(b: [u8], base: str) -> List fails { bgit.GitError } {
+    if bgit.util.find(b, 0, 0) < b.len() { fail bgit.unsupported("an attributes file holds a NUL byte") }
+    let lines: Vec<Line> = []
+    let i: u64 = if bgit.util.at(b, 0, "\u{FEFF}") { 3 } else { 0 }
+    while i < b.len() {
+        let end = bgit.util.find(b, i, '\n')
+        parse_line(b[i..end], mut lines)?
+        i = end + 1
+    }
+    List { base: base.clone(), lines: move lines }
+}
+
+fn outside(path: str) -> List needs { std.sys.Fs } fails { bgit.GitError } {
+    let raw = bgit.disk.admin_file(path, FILE_MAX, .Any)?
+    if raw is .Some(b) { parse(b, "")? } else { List { base: "", lines: [] } }
+}
+
+/// `settings` is the folder with the user's `git/attributes`, "" for none; `top` is "" in a bare repository.
+pub fn attrs(top: str, common: str, settings: str, fold: bool) -> Attrs needs { std.sys.Fs } fails { bgit.GitError } {
+    let user = if settings.len() == 0 { List { base: "", lines: [] } } else { outside(bgit.disk.followed("$settings/git/attributes"))? }
+    Attrs { top: top.clone(), fold, fuel: 1000000000, info: outside("$common/info/attributes")?, user, staged: Map.new(), known: Map.new(), lists: [] }
+}
+
+fn folder(mut a: Attrs, dir: str) -> Option<u64> needs { std.sys.Fs } fails { bgit.GitError } {
+    if a.known.lookup_str(dir) is .Some(at) { return at }
+    let rel = bgit.util.join(dir, ".gitattributes")
+    let path = "${a.top}/$rel"
+    let list: Option<List> = .None
+    let here = if a.top.len() == 0 { false } else {
+        match bgit.disk.see(path) {
+            .Gone => false
+            .Lost => fail bgit.io("an attributes file cannot be read")
+            // Git opens it without following a link, and goes on without it.
+            .Here(st) => st.kind is .File
+        }
+    }
+    if here { if bgit.disk.admin_file(path, FILE_MAX, .Any)? is .Some(b) { list = .Some(parse(b, dir)?) } }
+    else if a.staged.get_view(rel) is .Some(b) { list = .Some(parse(b.view_of(), dir)?) }
+    let got: Option<u64> = .None
+    if move list is .Some(l) { if l.lines.len() > 0 { a.lists.push(l); got = .Some(a.lists.len() - 1) } }
+    a.known.insert(dir.clone(), got)
+    got
+}
+
+fn fill(list: List, path: str, fold: bool, mut fuel: u64, mut to: [u8; 9], mut values: Vec<str>) fails { bgit.GitError } {
+    let i = list.lines.len()
+    while i > 0 {
+        i -= 1
+        let p: view bgit.ignore.Pattern = list.lines[i].pattern
+        if p.dirs { continue }
+        let hit = if p.name { bgit.ignore.by_name(p, bgit.util.base(path), fold, mut fuel)? } else { bgit.ignore.by_path(p, list.base, path, fold, mut fuel)? }
+        if !hit { continue }
+        let k = list.lines[i].states.len()
+        while k > 0 {
+            k -= 1
+            let at = list.lines[i].states[k].attr
+            if to[at] == UNKNOWN { to[at] = list.lines[i].states[k].to; values[at] = list.lines[i].states[k].value.clone() }
+        }
+    }
+}
+
+/// What `text` or the older `crlf` says; none when it says nothing.
+fn text_kind(to: u8, value: str) -> Option<bgit.config.Eol> {
+    if to == YES { return .Some(.Text) }
+    if to == NO { return .Some(.Keep) }
+    if to == VALUE && value == "auto" { return .Some(.Auto) }
+    if to == VALUE && value == "input" { return .Some(.Text) }
+    .None
+}
+
+/// The length of a conflict marker when no attribute gives another one.
+pub const MARKER_SIZE: u64 = 7
+
+/// A whole number above 0 as C reads one; anything else is the usual length, as in ll_merge.
+fn marker_size(value: str) -> u64 {
+    let b: [u8] = value
+    let n = bgit.util.decimal(if bgit.util.at(b, 0, "+") { b[1..] } else { b }) ?? 0
+    if n == 0 || n > 2147483647 { MARKER_SIZE } else { n }
+}
+
+/// The attributes of `path`, as `git diff`, `git status` and `git merge` look them up in a checkout.
+pub fn Attrs.of(mut a: Attrs, conf: bgit.config.Conf, path: str) -> Says needs { std.sys.Fs } fails { bgit.GitError } {
+    let to: [u8; 9] = [0; 9]
+    let values: Vec<str> = ["" for _ in 0u64..9]
+    fill(a.info, path, a.fold, mut a.fuel, mut to, mut values)?
+    let dir = bgit.util.dir(path).to_owned()
+    loop {
+        if folder(mut a, dir)? is .Some(at) { fill(a.lists[at], path, a.fold, mut a.fuel, mut to, mut values)? }
+        if dir.len() == 0 { break }
+        dir = bgit.util.dir(dir).to_owned()
+    }
+    fill(a.user, path, a.fold, mut a.fuel, mut to, mut values)?
+    // The order of convert_attrs: `text`, then `crlf`, then `eol`, then core.autocrlf.
+    let kind = text_kind(to[TEXT], values[TEXT])
+    if kind is .None { kind = text_kind(to[CRLF], values[CRLF]) }
+    if to[EOL] == VALUE && (values[EOL] == "lf" || values[EOL] == "crlf") && kind is .None { kind = .Some(.Text) }
+    Says {
+        binary: if to[DIFF] == NO { .Some(true) } else if to[DIFF] == YES { .Some(false) } else if to[DIFF] == VALUE { conf.driver_binary(values[DIFF]) } else { .None },
+        eol: kind ?? conf.eol, ident: to[IDENT] == YES, filter: if to[FILTER] == VALUE { values[FILTER].clone() } else { "" },
+        encoded: to[ENCODING] == VALUE && std.text.ascii_lower_str(values[ENCODING]) != "utf-8",
+        merge: if to[MERGE] == NO { .Binary } else if to[MERGE] != VALUE || values[MERGE] == "text" { .Text } else if values[MERGE] == "binary" { .Binary }
+            else if values[MERGE] == "union" { .Union } else if conf.has("merge.${values[MERGE]}.driver") { .Driver } else { .Text },
+        markers: if to[MARKERS] == VALUE { marker_size(values[MARKERS]) } else { MARKER_SIZE },
+    }
+}
+
+// ---- from the disk to Git -----------------------------------------------------------------------------------------------
+
+/// gather_stats and convert_is_binary: whether automatic conversion leaves the content alone.
+fn no_text(b: [u8]) -> bool {
+    let shown: u64 = 0
+    let odd: u64 = 0
+    let n = b.len()
+    for i in 0..n {
+        let c = b[i]
+        if c == '\r' { if i + 1 >= n || b[i + 1] != '\n' { return true }; continue }
+        if c == '\n' { continue }
+        if c == 0 { return true }
+        if c == 127 || (c < 32 && c != 8 && c != 9 && c != 27 && c != 12) { odd += 1 } else { shown += 1 }
+    }
+    if n > 0 && b[n - 1] == 26 { odd -= 1 }
+    shown / 128 < odd
+}
+
+fn holds_crlf(b: [u8]) -> bool {
+    let i = bgit.util.find(b, 0, '\r')
+    while i + 1 < b.len() { if b[i + 1] == '\n' { return true }; i = bgit.util.find(b, i + 1, '\r') }
+    false
+}
+
+/// Whether the answer of `clean` depends on what the index has for the file.
+pub fn Says.asks_index(s: Says, b: [u8]) -> bool { s.eol == .Auto && holds_crlf(b) && !no_text(b) }
+
+/// Turn the content of a file on the disk into what Git would store. `before` is what the index has, for `asks_index`.
+pub fn Says.clean(s: Says, conf: bgit.config.Conf, mut b: std.bytes.Bytes, before: [u8]) fails { bgit.GitError } {
+    if s.encoded { fail bgit.unsupported("a changed file has a working-tree-encoding") }
+    if s.filter.len() > 0 && s.filter != "lfs" && (conf.has("filter.${s.filter}.clean") || conf.has("filter.${s.filter}.process")) {
+        fail bgit.unsupported("a changed file goes through the filter of another program")
+    }
+    if s.eol != .Keep && holds_crlf(b) {
+        let leave = s.eol == .Auto && (no_text(b) || (holds_crlf(before) && !no_text(before)))
+        if !leave {
+            let out = std.bytes.Bytes.with_capacity(b.len())
+            let from: u64 = 0
+            loop {
+                let i = bgit.util.find(b, from, '\r')
+                out.push_bytes(b.view_of()[from..i])
+                if i >= b.len() { break }
+                if i + 1 >= b.len() || b.byte(i + 1) != '\n' { out.push_byte('\r') }
+                from = i + 1
+            }
+            b = move out
+        }
+    }
+    if s.ident { b = unexpanded(b) }
+}
+
+/// ident_to_git: `$Id: ...$` becomes `$Id$`.
+fn unexpanded(b: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let from: u64 = 0
+    loop {
+        let i = bgit.util.find(b, from, '$')
+        if i >= b.len() { break }
+        out.push_bytes(b[from..i + 1])
+        from = i + 1
+        if !bgit.util.at(b, from, "Id:") { continue }
+        let end = bgit.util.find(b, from + 3, '$')
+        if end >= b.len() { break }
+        if bgit.util.find(b, from + 3, '\n') < end { continue }
+        out.push_str("Id$$")
+        from = end + 1
+    }
+    out.push_bytes(b[from..])
+    out
+}
+
+/// The pointer that Git LFS stores in the place of a content.
+pub fn lfs_pointer(b: [u8]) -> str {
+    let hex = std.bytes.Bytes.new()
+    for c in std.crypto.sha256(b) { hex.push_hex(c.to_u64(), 2, .Lower) }
+    "version https://git-lfs.github.com/spec/v1\noid sha256:${bgit.util.text(hex)}\nsize ${b.len()}\n"
+}
+
+test "MemFs: attributes" {
+    provide { std.sys.MemFs } {
+        for d in ["/r/a/b", "/r/m", "/g/info", "/h/git"] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.write_text("/r/.gitattributes", "# c\n*.bin binary\n*.py diff=python\n*.txt text\n*.dat -diff\n*.id ident\n*.lfs filter=lfs diff=lfs -text\n*.log merge=union\n*.e eol=lf\nbad na/me\n")?
+        std.sys.write_text("/r/a/.gitattributes", "*.bin diff\n/b/x.dat !diff\n")?
+        std.sys.write_text("/g/info/attributes", "force.dat diff\n")?
+        std.sys.write_text("/h/git/attributes", "*.zzz -diff\n")?
+        let conf = bgit.config.plain()
+        let a = attrs("/r", "/g", "/h", false)?
+        assert (a.of(conf, "x.bin")?.binary ?? false) && !(a.of(conf, "a/x.bin")?.binary ?? true) && a.of(conf, "x.py")?.binary is .None
+        assert (a.of(conf, "q/x.dat")?.binary ?? false) && a.of(conf, "a/b/x.dat")?.binary is .None && !(a.of(conf, "a/force.dat")?.binary ?? true)
+        assert a.of(conf, "a/b/n.txt")?.eol == .Text && a.of(conf, "x.bin")?.eol == .Keep && a.of(conf, "x.lfs")?.filter == "lfs" && a.of(conf, "x.id")?.ident
+        assert a.of(conf, "x.e")?.eol == .Text && (a.of(conf, "x.zzz")?.binary ?? false)
+        std.sys.write_text("/r/m/.gitattributes", "* conflict-marker-size=10\na conflict-marker-size\nb -conflict-marker-size\nc conflict-marker-size=0\nd conflict-marker-size=-3\ne conflict-marker-size=x\nf conflict-marker-size=+12\ng conflict-marker-size=99999999999\n")?
+        for (name, size) in [("m/z", 10u64), ("m/a", 7), ("m/b", 7), ("m/c", 7), ("m/d", 7), ("m/e", 7), ("m/f", 12), ("m/g", 7), ("z", 7)] { assert a.of(conf, name)?.markers == size }
+        assert a.of(conf, "x.log")?.merge == .Union && a.of(conf, "x.bin")?.merge == .Binary && a.of(conf, "x.py")?.merge == .Text
+        for bad in ["\"a b\" text\n", "[attr]x diff\n"] { assert try { let _ = parse(bad, "")?; false } catch { bgit.GitError { .. } => true } }
+    }
+}
+
+priv fn cleaned(eol: bgit.config.Eol, text: str, before: str) -> str fails { bgit.GitError } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    Says { binary: .None, eol, ident: true, filter: "", encoded: false, merge: .Text, markers: MARKER_SIZE }.clean(bgit.config.plain(), mut b, before)?
+    bgit.util.text(b)
+}
+
+test "line ends and keywords" {
+    assert cleaned(.Text, "a\r\nb\rc\r\n", "")? == "a\nb\rc\n" && cleaned(.Keep, "a\r\n", "")? == "a\r\n"
+    assert cleaned(.Auto, "a\r\nb\n", "x\n")? == "a\nb\n" && cleaned(.Auto, "a\r\nb\rc", "")? == "a\r\nb\rc" && cleaned(.Auto, "a\r\n", "x\r\n")? == "a\r\n"
+    assert cleaned(.Auto, "a\u{0}\r\n", "")? == "a\u{0}\r\n"
+    assert cleaned(.Keep, "x $$Id: 12 $$ y $$Id: a\nb$$ $$Id$$ $$", "")? == "x $$Id$$ y $$Id: a\nb$$ $$Id$$ $$"
+    assert lfs_pointer("") == "version https://git-lfs.github.com/spec/v1\noid sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nsize 0\n"
+}
