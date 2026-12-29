@@ -298,6 +298,27 @@ fn spellings(name: str) -> [str; 6] {
     ["$name", "refs/$name", "refs/tags/$name", "refs/heads/$name", "refs/remotes/$name", "refs/remotes/$name/HEAD"]
 }
 
+/// Every ref that a short name can stand for, the first one first: the last name on the way (it differs for a symbolic ref) and
+/// its id. `@` is HEAD.
+pub fn Refs.matches(mut r: Refs, name: str) -> Vec<(str, bgit.util.Oid)> needs { std.sys.Fs } fails { bgit.GitError } {
+    let word: str = if name == "@" { "HEAD" } else { name.clone() }
+    let out: Vec<(str, bgit.util.Oid)> = []
+    if !valid(word) { return out }
+    let first = true
+    for full in spellings(word) {
+        let lone = first && !word.starts_with("refs/")
+        first = false
+        // `$GIT_DIR/config` and the like are files, but no refs.
+        if lone && !own(word) { continue }
+        let (last, oid) = r.follow(full) catch {
+            // So are COMMIT_EDITMSG and an empty FETCH_HEAD, whose names could be those of refs.
+            bgit.GitError { code, message } => { if lone && word != "HEAD" && code == .Corrupt { continue }; fail bgit.GitError { code, message } }
+        }
+        if oid is .Some(o) { out.push((last, o)) }
+    }
+    out
+}
+
 /// The first ref that a short name stands for.
 pub fn Refs.dwim(mut r: Refs, name: str) -> Option<bgit.util.Oid> needs { std.sys.Fs } fails { bgit.GitError } {
     if !valid(name) { return .None }
@@ -313,7 +334,12 @@ pub fn Refs.dwim(mut r: Refs, name: str) -> Option<bgit.util.Oid> needs { std.sy
 }
 
 /// shorten_unambiguous_ref, not strict: the short name of an upstream.
-pub fn Refs.shorten(mut r: Refs, full: str) -> str needs { std.sys.Fs } fails { bgit.GitError } {
+pub fn Refs.shorten(mut r: Refs, full: str) -> str needs { std.sys.Fs } fails { bgit.GitError } { shortened(mut r, full, false)? }
+
+/// The same, strict: no other ref answers to the short name, also none that Git would take later.
+pub fn Refs.shorten_strict(mut r: Refs, full: str) -> str needs { std.sys.Fs } fails { bgit.GitError } { shortened(mut r, full, true)? }
+
+fn shortened(mut r: Refs, full: str, strict: bool) -> str needs { std.sys.Fs } fails { bgit.GitError } {
     let heads: [str; 6] = ["", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/", "refs/remotes/"]
     let i: u64 = 5
     while i > 0 {
@@ -322,7 +348,7 @@ pub fn Refs.shorten(mut r: Refs, full: str) -> str needs { std.sys.Fs } fails { 
         if full.len() > lead.len() + tail.len() && full.starts_with(lead) && full.ends_with(tail) {
             let short: str = full[lead.len()..full.len() - tail.len()].clone()
             let clash = false
-            for j in 0..i { if j > 0 || own(short) { if r.get(spellings(short)[j])? is .Some(_) { clash = true } } }
+            for j in 0u64..(if strict { 6 } else { i }) { if j == i { continue }; if j > 0 || own(short) { if r.get(spellings(short)[j])? is .Some(_) { clash = true } } }
             if !clash { return short }
         }
         i -= 1

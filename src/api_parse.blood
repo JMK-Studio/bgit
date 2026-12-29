@@ -1,0 +1,177 @@
+namespace bgit
+
+// The questions of `git rev-parse`: where the repository is, as Git writes it, and which object a revision names. Unlike
+// `resolve`, which looks for a commit, `object` gives a tag its own id and answers for trees and blobs too.
+
+/// Where a folder lies in its repository, in the words of `git rev-parse`.
+pub struct Where {
+    /// The top of the checkout; none in a bare repository and inside a Git folder.
+    pub top: Option<str>
+    /// Absolute: `--absolute-git-dir`.
+    pub gitdir: str
+    /// `--git-dir`: ".git" at the top, "." in the Git folder itself, else absolute.
+    pub git_dir: str
+    /// `--git-common-dir`: as `git_dir`, but "../.git" below the top.
+    pub common_dir: str
+    pub inside: bool
+    pub bare: bool
+}
+
+/// Where `path`, for which the repository was opened, lies in it.
+pub fn Repo.whereabouts(r: Repo, path: str) -> Where needs { std.sys.Fs } fails { GitError } {
+    let here = bgit.disk.followed(path)
+    if !bgit.disk.is_dir(here) { here = bgit.util.dir(here).to_owned() }
+    let p = r.place
+    let away = unsupported("core.worktree leads to another folder than the one around the Git folder")
+    if p.top.len() == 0 {
+        // Below .git/worktrees/<name> Git answers for that worktree.
+        let at = here.clone()
+        while at.len() > p.gitdir.len() {
+            if !(bgit.disk.look("$at/commondir") is .None) { fail unsupported("the folder is the Git folder of a linked worktree; ask in the worktree") }
+            at = bgit.util.dir(at).to_owned()
+        }
+        if !(r.conf.worktree is .None) { fail away }
+        let own: str = if here == p.gitdir { "." } else { p.gitdir.clone() }
+        return Where { top: .None, gitdir: p.gitdir.clone(), git_dir: own.clone(), common_dir: own, inside: false, bare: r.conf.bare || !r.conf.has("core.bare") }
+    }
+    let lead: str = if p.top == "/" { "" } else { p.top.clone() }
+    if p.gitdir != "$lead/.git" { return Where { top: .Some(p.top.clone()), gitdir: p.gitdir.clone(), git_dir: p.gitdir.clone(), common_dir: p.common.clone(), inside: true, bare: false } }
+    if r.conf.worktree is .Some(w) { if bgit.disk.followed(if w.starts_with("/") { w } else { "${p.gitdir}/$w" }) != p.top { fail away } }
+    let own: str = if here == p.top { ".git" } else { p.gitdir.clone() }
+    if r.conf.bare { return Where { top: .None, gitdir: p.gitdir.clone(), git_dir: own.clone(), common_dir: own, inside: false, bare: true } }
+    let up: str = ""
+    if here != p.top { let below: str = here[lead.len() + 1..].clone(); for _ in below.split("/") { up.push("../") } }
+    Where { top: .Some(p.top.clone()), gitdir: p.gitdir.clone(), git_dir: own, common_dir: "$up.git", inside: true, bare: false }
+}
+
+/// Fail for a revision in a form that bgit does not read, before any answer: ranges, `rev:path`, `@{...}`, patterns.
+pub fn readable(rev: str) fails { GitError } {
+    let no = bad_args("\"$rev\" has a form that bgit does not read (ranges, <rev>:<path>, @{...} and patterns are git's)")
+    if rev.len() > 1024 || rev.starts_with("^") || rev.starts_with("-") { fail no }
+    for part in ["..", ":", "@{", "^@", "^!", "^-", "^{/", "*", "?", "[", "\\"] { if rev.contains(part) { fail no } }
+}
+
+/// What a revision names.
+pub struct Found {
+    pub oid: bgit.util.Oid
+    /// A name in the revision that stands for more than one thing. Git takes the first one and warns.
+    pub doubtful: Option<str>
+}
+
+/// The object that a revision names, as `git rev-parse` finds it: a full id (whether or not the object is there), a ref, a short
+/// id, with `~<n>`, `^<n>`, `^{commit}`, `^{tree}`, `^{blob}`, `^{tag}`, `^{object}` and `^{}` behind it. None when it names
+/// nothing. The id of an annotated tag is the tag's own.
+pub fn Repo.object(mut r: Repo, rev: str) -> Option<Found> needs { std.sys.Fs } fails { GitError } {
+    readable(rev)?
+    let doubtful: Option<str> = .None
+    if step(mut r, rev, false, mut doubtful)? is .Some(oid) { .Some(Found { oid, doubtful }) } else { .None }
+}
+
+fn step(mut r: Repo, rev: str, commits: bool, mut doubtful: Option<str>) -> Option<bgit.util.Oid> needs { std.sys.Fs } fails { GitError } {
+    let b: [u8] = rev
+    if rev.ends_with("}") {
+        let at = std.text.rfind(rev, "^{") ?? return .None
+        let kind: str = rev[at + 2..rev.len() - 1].clone()
+        let .Some(o) = step(mut r, rev[..at].clone(), kind == "commit", mut doubtful)? else { return .None }
+        begin(mut r)?
+        return peeled(mut r, o, kind)?
+    }
+    let i = b.len()
+    while i > 0 && bgit.util.is_digit(b[i - 1]) { i -= 1 }
+    if i == 0 || (b[i - 1] != '~' && b[i - 1] != '^') { return named(mut r, rev, commits, mut doubtful)? }
+    let .Some(o) = step(mut r, rev[..i - 1].clone(), true, mut doubtful)? else { return .None }
+    // More than Git counts to.
+    if i < b.len() && (bgit.util.decimal(b[i..]) ?? std.u64.MAX) > 2147483647 { return .None }
+    begin(mut r)?
+    r.graph.name(mut r.store, mut r.refs, "${o.hex()}${rev[i - 1..]}")?
+}
+
+fn hexes(b: [u8]) -> bool { for c in b { if bgit.util.nibble(c) > 15 { return false } }; true }
+
+/// A revision without anything behind it. `commits`: a short id counts only commits, and tags of commits.
+fn named(mut r: Repo, word: str, commits: bool, mut doubtful: Option<str>) -> Option<bgit.util.Oid> needs { std.sys.Fs } fails { GitError } {
+    let b: [u8] = word
+    if b.len() == 40 && hexes(b) { return bgit.util.oid_hex(b, 0) }
+    let hits = r.refs.matches(word)?
+    let short = b.len() >= 4 && b.len() < 40 && hexes(b)
+    if hits.len() > 0 {
+        if hits.len() > 1 { doubtful = .Some(word.clone()) }
+        else if short { begin(mut r)?; if r.store.prefixed(word)?.len() == 1 { doubtful = .Some(word.clone()) } }
+        return .Some(hits[0].1)
+    }
+    if short {
+        begin(mut r)?
+        let found = r.store.prefixed(word)?
+        if commits && found.len() > 1 {
+            let kept: Vec<bgit.util.Oid> = []
+            for o in found { if !(peeled(mut r, o, "commit")? is .None) { kept.push(o) } }
+            found = kept
+        }
+        if found.len() > 1 { fail bad_args("the short id \"$word\" is ambiguous: give more digits") }
+        return if found.len() == 1 { .Some(found[0]) } else { .None }
+    }
+    // `v1.2-3-gabcdef` names a commit through its short id.
+    let k = b.len()
+    while k > 0 && bgit.util.nibble(b[k - 1]) < 16 { k -= 1 }
+    if k > 1 && b.len() - k >= 4 && b[k - 1] == 'g' && b[k - 2] == '-' { fail bad_args("\"$word\" is written as git describe does, which bgit does not read") }
+    .None
+}
+
+/// What stands behind an object: `<rev>^{<kind>}`, "" for whatever a tag leads to.
+fn peeled(mut r: Repo, o: bgit.util.Oid, kind: str) -> Option<bgit.util.Oid> needs { std.sys.Fs } fails { GitError } {
+    let b: Vec<u8> = []
+    let got = r.store.read(o, mut b)?
+    if got == 0 { return .None }
+    if kind == "object" { return .Some(o) }
+    if kind == "tag" { return if got == bgit.odb.TAG { .Some(o) } else { .None } }
+    let cur = o
+    let steps: u64 = 0
+    while got == bgit.odb.TAG {
+        steps += 1
+        if steps > 16 { fail unsupported("a tag has too many steps") }
+        cur = bgit.graph.tag_target(b)?
+        got = r.store.read(cur, mut b)?
+    }
+    if got == 0 { return .None }
+    if kind == "tree" && got == bgit.odb.COMMIT { return .Some(bgit.graph.decode(b)?.tree) }
+    if kind == "" || kind == bgit.odb.kind_name(got) { .Some(cur) } else { .None }
+}
+
+/// The full names of the refs that a name can stand for, in Git's order: `--symbolic-full-name`. HEAD gives its branch.
+pub fn Repo.ref_names(mut r: Repo, name: str) -> Vec<str> needs { std.sys.Fs } fails { GitError } { [n.clone() for (n, _) in r.refs.matches(name)?] }
+
+/// The shortest name of a ref: `--abbrev-ref`. `strict`: one that stands for nothing else (core.warnAmbiguousRefs, Git's default).
+pub fn Repo.short_ref(mut r: Repo, full: str, strict: bool) -> str needs { std.sys.Fs } fails { GitError } { if strict { r.refs.shorten_strict(full)? } else { r.refs.shorten(full)? } }
+
+/// The first digits of an id: at least `least`, and as many as no other object shares. Without `least`, as many as Git takes for
+/// a repository of this size: 7, and more from 16,384 packed objects on.
+pub fn Repo.short_id(mut r: Repo, o: bgit.util.Oid, least: Option<u64>) -> str needs { std.sys.Fs } fails { GitError } {
+    begin(mut r)?
+    let n = std.num.clamp(least ?? digits_for(r.store.packed_count()?), 4, 40)
+    let h = o.hex()
+    if n == 40 { return h }
+    for other in r.store.prefixed(h[..n].clone())? {
+        if other == o { continue }
+        let x = other.hex()
+        while n < 40 && x[..n] == h[..n] { n += 1 }
+    }
+    h[..n].clone()
+}
+
+/// Two digits for each doubling of the number of objects make a collision unlikely.
+fn digits_for(objects: u64) -> u64 {
+    let bits: u64 = 0
+    let left = objects
+    while left > 0 { bits += 1; left = left >> 1 }
+    std.num.max((bits + 1) / 2, 7)
+}
+
+/// One setting as it counts in this repository, with the user's files; none when nobody set it.
+pub fn Repo.setting(r: Repo, user: bgit.ident.User, key: str) -> Option<str> needs { std.sys.Fs } fails { GitError } { bgit.ident.last(bgit.ident.settings(user, r.place, r.conf)?, key) }
+
+test "how many digits" { for (n, want) in [(0u64, 7u64), (1, 7), (16383, 7), (16384, 8), (65535, 8), (65536, 9), (1000000, 10)] { assert digits_for(n) == want } }
+
+test "forms that bgit leaves to git" {
+    for bad in ["^HEAD", "a..b", "a...b", "HEAD:f", ":f", "@{u}", "main@{1}", "HEAD^@", "HEAD^!", "HEAD^-", "HEAD^{/x}", "a*", "a?", "a[", "a\\b", "-"] { assert try { readable(bad)?; false } catch { GitError { code, .. } => code == .BadArgs } }
+    for good in ["", "HEAD", "@", "@~2", "v1^{}", "HEAD^{tree}", "a b", "x^2~3", "~1"] { readable(good)? }
+}

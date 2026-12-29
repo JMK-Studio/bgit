@@ -1,0 +1,211 @@
+namespace bgit.cli
+
+// `init` and `rev-parse`, the two commands that scripts and tests call most. Both print what stock git prints. `rev-parse` also
+// ends as git does: 128 with git's words where git gives up, 1 for --verify --quiet. Exit code 2 is left for what bgit does not
+// read, and then nothing is on standard output, so that a caller can ask git instead.
+
+/// `git -c` hands its settings to the programs it starts in a form that bgit does not read.
+fn parameters() needs { std.sys.Env } fails { bgit.GitError } {
+    if (std.sys.Env.var("GIT_CONFIG_PARAMETERS") ?? "").len() > 0 { fail bgit.unsupported("GIT_CONFIG_PARAMETERS is set, and bgit does not follow it") }
+}
+
+// ---- init ------------------------------------------------------------------------------------------------------------------------
+
+fn init(a: Args, from: u64) -> Output needs { std.sys.Env, std.sys.Fs } fails { bgit.GitError } {
+    words(a, 0, 1)?
+    lone()?
+    parameters()?
+    // Any of these makes another repository than the one that bgit makes.
+    for (name, usual) in [("GIT_TEMPLATE_DIR", ""), ("GIT_DEFAULT_HASH", "sha1"), ("GIT_DEFAULT_REF_FORMAT", "files")] {
+        if std.sys.Env.var(name) is .Some(v) { if v != usual { fail bgit.unsupported("$name is set, and bgit does not follow it: unset it") } }
+    }
+    let u = user()?
+    for c in a.configs {
+        let at = c.find("=") ?? fail bgit.bad_args("-c needs <name>=<value>, not \"$c\"")
+        if !c[..at].contains(".") { fail bgit.bad_args("-c needs a name with a section, such as init.defaultBranch=main, not \"$c\"") }
+        u.extra.push(bgit.config.Entry { key: setting_key(c[..at].clone()), value: c[at + 1..].clone(), bare: false })
+    }
+    if !bgit.disk.is_dir(bgit.disk.followed(a.dir)) { fail bgit.not_found("-C names no folder: ${a.dir}") }
+    let path: str = if a.words.len() == 1 { a.dir.clone() } else if a.words[1].starts_with("/") || a.words[1].len() == 0 { a.words[1].clone() } else { "${a.dir}/${a.words[1]}" }
+    let done = bgit.init(path, bgit.InitOptions { bare: a.bare, branch: a.branch.clone(), user: move u })?
+    let ignored = !done.fresh && !(a.branch is .None)
+    let out = std.bytes.Bytes.new()
+    if a.json {
+        let w = bgit.json.writer()
+        bgit.render.init_json(done, ignored, us(from), mut w)
+        w.b.push_byte('\n')
+        return Output { text: std.mem.take(mut w.b), code: 0 }
+    }
+    if !a.quiet { bgit.render.init_text(done, mut out) }
+    Output { text: out, code: 0, note: if ignored { "warning: re-init: ignored --initial-branch=${a.branch ?? ""}" } else { "" } }
+}
+
+// ---- rev-parse -------------------------------------------------------------------------------------------------------------------
+
+const NO_REPO: str = "not a git repository (or any of the parent directories): .git"
+const NO_TOP: str = "this operation must be run in a work tree"
+const NOT_ONE: str = "Needed a single revision"
+
+enum Value { Text { s: str }, Truth { v: bool }, Nothing }
+
+struct Answer { arg: str, value: Value }
+
+/// What `rev-parse` has read of its line so far.
+struct Parse { answers: Vec<Answer>, warnings: Vec<str>, verify: bool, quiet: bool, abbrev: bool, symbolic: bool, digits: Option<Option<u64>>, revs: Vec<(str, bgit.Found)>, files: bool }
+
+fn Parse.say(mut p: Parse, arg: str, s: str) { p.answers.push(Answer { arg: arg.clone(), value: .Text(s.clone()) }) }
+
+/// The answers so far; with `dead`, how git gives up after them.
+fn told(a: Args, p: Parse, dead: str, code: u8) -> Output {
+    let failed = code != 0
+    if a.json {
+        let w = bgit.json.writer()
+        if failed { bgit.render.error_json(bgit.not_found(dead), mut w) } else {
+            w.open('{')
+            w.key("results")
+            w.open('[')
+            for x in p.answers {
+                w.open('{')
+                w.kv("arg", x.arg)
+                w.key("value")
+                match x.value { .Text { s } => w.str(s), .Truth { v } => w.bool(v), .Nothing => w.null() }
+                w.close('}')
+            }
+            w.close(']')
+            w.kn("count", p.answers.len())
+            w.close('}')
+        }
+        w.b.push_byte('\n')
+        return Output { text: std.mem.take(mut w.b), code }
+    }
+    let out = std.bytes.Bytes.new()
+    for x in p.answers { match x.value { .Text { s } => { out.push_str(s); out.push_byte('\n') }, .Truth { v } => out.push_str(if v { "true\n" } else { "false\n" }), .Nothing => {} } }
+    let notes = p.warnings.clone()
+    if failed && code != 1 { notes.push("fatal: $dead") }
+    Output { text: out, code, note: std.text.join(notes, "\n") }
+}
+
+/// Whether GIT_CEILING_DIRECTORIES keeps git from the repository that stands at `found`, when it starts to look in `here`.
+fn fenced_off(here: str, found: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let plain = false
+    for c in (std.sys.Env.var("GIT_CEILING_DIRECTORIES") ?? "").split(":") {
+        // Behind an empty entry git takes the folders as they are written.
+        if c.len() == 0 { plain = true; continue }
+        if !c.starts_with("/") { continue }
+        let top = bgit.util.norm(if plain { c.clone() } else { bgit.disk.followed(c) })
+        if here != top && bgit.util.inside(here, top) && bgit.util.inside(top, found) { return true }
+    }
+    false
+}
+
+/// core.warnAmbiguousRefs, which is on unless somebody turned it off.
+fn wary(r: bgit.Repo) -> bool needs { std.sys.Env, std.sys.Fs } fails { bgit.GitError } {
+    parameters()?
+    let .Some(v) = r.setting(user()?, "core.warnambiguousrefs")? else { return true }
+    bgit.config.truth(bgit.config.Entry { key: "core.warnAmbiguousRefs", value: v, bare: false })?
+}
+
+/// core.abbrev: none for as many digits as the size of the repository asks for.
+fn digits(r: bgit.Repo) -> Option<u64> needs { std.sys.Env, std.sys.Fs } fails { bgit.GitError } {
+    parameters()?
+    let v = std.text.ascii_lower_str(r.setting(user()?, "core.abbrev")? ?? "auto")
+    if v == "auto" { return .None }
+    if v == "no" || v == "off" || v == "false" { return .Some(40) }
+    let n = bgit.util.decimal(v) ?? 0
+    if n < 4 { fail bgit.corrupt("the Git config has a bad core.abbrev") }
+    .Some(n)
+}
+
+/// Print one revision the way the flags before it say.
+fn shown(mut r: bgit.Repo, mut p: Parse, word: str, f: bgit.Found) needs { std.sys.Env, std.sys.Fs } fails { bgit.GitError } {
+    if p.abbrev || p.symbolic {
+        let names = r.ref_names(word)?
+        if names.len() > 1 && wary(r)? { p.warnings.push("error: refname '$word' is ambiguous"); p.answers.push(Answer { arg: word.clone(), value: .Nothing }); return }
+        // `HEAD~1` is a commit but no name: git prints nothing.
+        if names.len() == 0 { p.answers.push(Answer { arg: word.clone(), value: .Nothing }); return }
+        if !p.abbrev { p.say(word, names[0]); return }
+        let name = r.short_ref(names[0], true)?
+        // The setting only matters where it makes a difference.
+        let loose = r.short_ref(names[0], false)?
+        if name != loose { if !wary(r)? { name = loose } }
+        p.say(word, name)
+        return
+    }
+    let .Some(asked) = p.digits else { p.say(word, f.oid.hex()); return }
+    let least = if asked is .Some(n) { Option.Some(n) } else { digits(r)? }
+    p.say(word, r.short_id(f.oid, least)?)
+}
+
+/// One flag; what git dies of, when it does.
+fn flagged(r: bgit.Repo, a: Args, mut p: Parse, w: str) -> str needs { std.sys.Fs } fails { bgit.GitError } {
+    match w {
+        "--verify" => { p.verify = true },
+        "--quiet" => { p.quiet = true },
+        "--abbrev-ref" => { p.abbrev = true },
+        "--symbolic-full-name" => { p.symbolic = true },
+        _ => {
+            if w.starts_with("--short") {
+                p.verify = true
+                let n: Option<u64> = if w.len() > 8 { .Some(std.num.clamp(bgit.util.decimal(w[8..]) ?? 0, 4, 40)) } else { .None }
+                p.digits = .Some(n)
+                return ""
+            }
+            let at = r.whereabouts(a.dir)?
+            match w {
+                "--show-toplevel" => { let .Some(top) = at.top else { return NO_TOP }; p.say(w, top) },
+                "--git-dir" => p.say(w, at.git_dir),
+                "--absolute-git-dir" => p.say(w, at.gitdir),
+                "--git-common-dir" => p.say(w, at.common_dir),
+                "--is-inside-work-tree" => p.answers.push(Answer { arg: w.clone(), value: .Truth(at.inside) }),
+                _ => p.answers.push(Answer { arg: w.clone(), value: .Truth(at.bare) }),
+            }
+        },
+    }
+    ""
+}
+
+fn rev_parse(a: Args) -> Output needs { std.sys.Env, std.sys.Fs } fails { bgit.GitError } {
+    // Before any answer: what bgit does not read is the caller's to ask git.
+    for w in a.words[1..] { bgit.readable(w)? }
+    lone()?
+    let here = bgit.disk.followed(a.dir)
+    if !bgit.disk.is_dir(here) { fail bgit.not_found("-C names no folder: ${a.dir}") }
+    let p = Parse { answers: [], warnings: [], verify: false, quiet: false, abbrev: false, symbolic: false, digits: .None, revs: [], files: false }
+    let place = bgit.repo.find(here) catch { bgit.GitError { code, message } => { if code == .NotFound { return told(a, p, NO_REPO, 128) }; fail bgit.GitError { code, message } } }
+    if fenced_off(here, if place.top.len() > 0 { place.top } else { place.gitdir }) { return told(a, p, NO_REPO, 128) }
+    let r = bgit.open_at(move place, bgit.Options {})?
+    defer bgit.close(move r)
+    // In the Git folder of a linked worktree, HEAD would be the one of the main checkout.
+    if r.place.top.len() == 0 { let _ = r.whereabouts(a.dir)? }
+    for w in a.steps {
+        if w.starts_with("-") {
+            if p.files { fail bgit.bad_args("$w has to stand before the names of files") }
+            let dead = flagged(r, a, mut p, w)?
+            if dead.len() > 0 { return told(a, p, dead, 128) }
+            continue
+        }
+        // Below the top git joins the folder and the word, so an empty word names the folder.
+        let there = if w.len() == 0 { here != r.place.top && r.whereabouts(a.dir)?.inside } else { !(bgit.disk.look(if w.starts_with("/") { w } else { "$here/$w" }) is .None) }
+        if p.files {
+            p.say(w, w)
+            if !there { return told(a, p, "$w: no such path in the working tree.\nUse 'git <command> -- <path>...' to specify paths that do not exist locally.", 128) }
+            continue
+        }
+        if r.object(w)? is .Some(f) {
+            if f.doubtful is .Some(name) { if !p.quiet && wary(r)? { p.warnings.push("warning: refname '$name' is ambiguous.") } }
+            if p.verify { p.revs.push((w.clone(), f)) } else { shown(mut r, mut p, w, f)? }
+            continue
+        }
+        if p.verify { return told(a, p, NOT_ONE, if p.quiet { 1 } else { 128 }) }
+        // Not a revision, but it may be a file: then git prints its name, and all that follow have to be files.
+        p.say(w, w)
+        if !there { return told(a, p, "ambiguous argument '$w': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'", 128) }
+        p.files = true
+    }
+    if p.verify {
+        if p.revs.len() != 1 { return told(a, p, NOT_ONE, if p.quiet { 1 } else { 128 }) }
+        let (word, f) = p.revs.pop() catch { std.NotFound { .. } => return told(a, p, NOT_ONE, 128) }
+        shown(mut r, mut p, word, f)?
+    }
+    told(a, p, "", 0)
+}

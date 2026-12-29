@@ -628,6 +628,18 @@ pub fn Store.prefixed(mut s: Store, digits: str) -> Vec<bgit.util.Oid> needs { s
     out
 }
 
+/// How many objects the packs hold, as Git counts them: one that is in two packs counts twice, unless a multi-pack-index has both.
+pub fn Store.packed_count(mut s: Store) -> u64 needs { std.sys.Fs } fails { bgit.GitError } {
+    let n: u64 = 0
+    let covered: Set<u64> = Set.new()
+    for k in 0..s.multis.len_linear() {
+        n += s.multis.view_linear()[k].at.count
+        for p in s.multis.view_linear()[k].packs { covered.insert(p) }
+    }
+    for i in 0..s.packs.len_linear() { if !covered.contains(i) && indexed(mut s, i)? { n += count_of(s.packs, i) } }
+    n
+}
+
 test "deltas" {
     let out: Vec<u8> = []
     // Copy 3 bytes from 2, then insert "xy".

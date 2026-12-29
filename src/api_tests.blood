@@ -163,3 +163,116 @@ test "MemFs: conflict-marker-size" {
         assert r.merge_tree("main", "theirs")?.is_clean()
     }
 }
+
+priv fn found(mut r: Repo, rev: str) -> str needs { std.sys.Fs } { try { if r.object(rev)? is .Some(f) { "${f.oid.hex()}${if f.doubtful is .Some(_) { "?" } else { "" }}" } else { "none" } } catch { GitError { code, message: _ } => code.slug() } }
+
+test "MemFs: what revisions name" {
+    provide { std.sys.MemFs } {
+        made()?
+        let one = put("main", "one\n", "")?
+        let two = put("main", "two\n", one)?
+        let _ = put("other", "x\n", one)?
+        let tag = loose("tag", "object $two\ntype commit\ntag v1\ntagger A <a@x> 1700000000 +0000\n\nv1\n")?
+        std.sys.Fs.make_dir_all("/r/.git/refs/tags")?
+        std.sys.write_text("/r/.git/refs/tags/v1", "$tag\n")?
+        std.sys.write_text("/r/.git/refs/tags/other", "$one\n")?
+        std.sys.write_text("/r/.git/COMMIT_EDITMSG", "no id\n")?
+        let r = open("/r", Options {})?
+        defer close(move r)
+        let tree = r.show("HEAD")?.tree.hex()
+        for (rev, want) in [("HEAD", two.clone()), ("@", two.clone()), ("main", two.clone()), ("heads/main", two.clone()), ("HEAD~1", one.clone()), ("@^", one.clone()), ("v1~0", two.clone()), ("v1", tag.clone()), ("v1^{}", two.clone()), ("v1^{tag}", tag.clone()),
+            ("v1^{object}", tag.clone()), ("v1^{tree}", tree.clone()), ("v1^{commit}~1^{commit}", one.clone()), ("HEAD~2", "none"), ("HEAD^2", "none"), ("HEAD~99999999999", "none"), ("HEAD^{blob}", "none"), ("HEAD^{x}", "none"), ("", "none"), ("~1", "none"), ("nope", "none"),
+            ("COMMIT_EDITMSG", "none"), ("other", "$one?"), (two[..9].clone(), two.clone()), ("${tag[..8]}^{commit}", two.clone()), ("0123456789012345678901234567890123456789", "0123456789012345678901234567890123456789"), ("0123456789012345678901234567890123456789^{}", "none"),
+            ("HEAD:f", "bad_args"), ("@{u}", "bad_args"), ("a..b", "bad_args"), ("x-1-g$one", "bad_args")] {
+            let got = found(mut r, rev)
+            assert got == want
+        }
+        assert r.ref_names("HEAD")? == ["refs/heads/main"] && r.ref_names("other")? == ["refs/tags/other", "refs/heads/other"] && r.ref_names("HEAD~1")?.len() == 0
+        assert r.short_ref("refs/heads/main", true)? == "main" && r.short_ref("refs/tags/other", true)? == "tags/other" && r.short_ref("refs/tags/other", false)? == "other" && r.short_ref("HEAD", true)? == "HEAD"
+        let .Some(o) = bgit.util.oid_hex(two, 0) else { return }
+        assert r.short_id(o, .None)? == two[..7] && r.short_id(o, .Some(4))?.len() >= 4 && r.short_id(o, .Some(12))? == two[..12] && r.short_id(o, .Some(99))? == two
+        // Another object with the same first nine digits.
+        let near = "${two[..9]}${if two[9..10] == "0" { "1" } else { "0" }}${two[10..]}"
+        std.sys.write_text("/r/.git/objects/${near[..2]}/${near[2..]}", "x")?
+        assert r.short_id(o, .None)? == two[..10] && found(mut r, two[..9].clone()) == "bad_args"
+    }
+}
+
+test "MemFs: where a folder lies" {
+    provide { std.sys.MemFs } {
+        made()?
+        for d in ["/r/a/b", "/r/.git/worktrees/side", "/side/a", "/b.git/objects", "/b.git/refs"] { std.sys.Fs.make_dir_all(d)? }
+        for (p, text) in [("/r/.git/worktrees/side/HEAD", "ref: refs/heads/side\n"), ("/r/.git/worktrees/side/commondir", "../..\n"), ("/r/.git/worktrees/side/gitdir", "/side/.git\n"), ("/side/.git", "gitdir: /r/.git/worktrees/side\n"),
+            ("/b.git/HEAD", "ref: refs/heads/main\n"), ("/b.git/config", "[core]\n\tbare = true\n")] { std.sys.write_text(p, text)? }
+        for (path, top, git, common, bare) in [("/r", "/r", ".git", ".git", false), ("/r/a/b", "/r", "/r/.git", "../../.git", false), ("/r/.git", "", ".", ".", false), ("/r/.git/refs", "", "/r/.git", "/r/.git", false),
+            ("/side", "/side", "/r/.git/worktrees/side", "/r/.git", false), ("/side/a", "/side", "/r/.git/worktrees/side", "/r/.git", false), ("/b.git", "", ".", ".", true), ("/b.git/refs", "", "/b.git", "/b.git", true)] {
+            let r = open(path, Options {})?
+            defer close(move r)
+            let w = r.whereabouts(path)?
+            assert (w.top ?? "") == top && w.git_dir == git && w.common_dir == common && w.bare == bare && w.inside == (top != "")
+        }
+        // Git answers for the worktree there, and for another top here.
+        let r = open("/r/.git/worktrees/side", Options {})?
+        defer close(move r)
+        assert try { let _ = r.whereabouts("/r/.git/worktrees/side")?; false } catch { GitError { code, .. } => code == .Unsupported }
+        std.sys.write_text("/r/.git/config", "[core]\n\tworktree = /side\n")?
+        let s = open("/r", Options {})?
+        defer close(move s)
+        assert try { let _ = s.whereabouts("/r")?; false } catch { GitError { code, .. } => code == .Unsupported }
+    }
+}
+
+test "MemFs: a new repository, and one that is there" {
+    provide { std.sys.MemFs, PlainSystem } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/cfg", "[init]\n\tdefaultBranch = trunk\n")?
+        let user = bgit.ident.User { files: ["/cfg"] }
+        let a = init("/w/new/deep", InitOptions { user: bgit.ident.User { files: ["/cfg"] } })?
+        assert a.fresh && !a.bare && a.gitdir == "/w/new/deep/.git" && a.top == "/w/new/deep" && (a.branch ?? "") == "trunk"
+        assert std.sys.Fs.read_text("/w/new/deep/.git/HEAD")? == "ref: refs/heads/trunk\n"
+        let config = std.sys.Fs.read_text("/w/new/deep/.git/config")?
+        assert config.starts_with("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n")
+        for d in ["objects/info", "objects/pack", "refs/heads", "refs/tags", "info", "hooks"] { assert bgit.disk.is_dir("/w/new/deep/.git/$d") }
+        for e in std.sys.Fs.list("/w/new/deep/.git")? { assert !e.name.contains("tmp_") && !e.name.ends_with(".lock") }
+        // Again: nothing is written over, what is missing comes back.
+        std.sys.write_text("/w/new/deep/.git/HEAD", "ref: refs/heads/mine\n")?
+        std.sys.write_text("/w/new/deep/.git/config", "[core]\n\tbare = false\n[user]\n\tname = me\n")?
+        std.sys.Fs.remove("/w/new/deep/.git/description")?
+        let b = init("/w/new/deep", InitOptions { branch: .Some("other"), user: move user })?
+        assert !b.fresh && (b.branch ?? "") == "mine" && std.sys.Fs.read_text("/w/new/deep/.git/config")?.contains("name = me")
+        assert std.sys.Fs.read_text("/w/new/deep/.git/description")? == DESCRIPTION
+        // --bare would turn the Git folder of a checkout into a bare repository.
+        assert try { let _ = init("/w/new/deep/.git", InitOptions { bare: true })?; false } catch { GitError { code, .. } => code == .Refused }
+        let c = init("/w/b.git", InitOptions { bare: true })?
+        assert c.fresh && c.bare && c.top == "" && c.gitdir == "/w/b.git" && (c.branch ?? "") == "master"
+        assert std.sys.Fs.read_text("/w/b.git/config")?.contains("bare = true") && !std.sys.Fs.read_text("/w/b.git/config")?.contains("logall")
+        assert !init("/w/b.git", InitOptions { bare: true })?.fresh
+        // What a crash left is completed; a lock is somebody's.
+        std.sys.Fs.make_dir_all("/w/half/.git/refs")?
+        std.sys.write_text("/w/half/.git/HEAD", "")?
+        assert init("/w/half", InitOptions {})?.fresh && std.sys.Fs.read_text("/w/half/.git/HEAD")? == "ref: refs/heads/master\n"
+        std.sys.Fs.make_dir_all("/w/held/.git")?
+        std.sys.write_text("/w/held/.git/HEAD.lock", "")?
+        assert try { let _ = init("/w/held", InitOptions {})?; false } catch { GitError { code, .. } => code == .Busy }
+        assert !std.sys.Fs.exists("/w/held/.git/HEAD")? && std.sys.Fs.exists("/w/held/.git/HEAD.lock")?
+    }
+}
+
+priv fn no_init(path: str, branch: str, config: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("/cfg", config)?
+    try { let _ = init(path, InitOptions { branch: if branch == "" { .None } else { .Some(branch.clone()) }, user: bgit.ident.User { files: ["/cfg"] } })?; "" } catch { GitError { code, message: _ } => code.slug() }
+}
+
+test "MemFs: what init refuses leaves nothing" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/file", "x")?
+        for bad in ["a..b", "a b", "-x~", "a.lock", "a/", ".a", "a@{b"] { assert no_init("/w/x", bad, "")? == "bad_args" }
+        for (path, config, want) in [("/w/file", "", "bad_args"), ("", "", "bad_args"), ("/w/x", "[init]\ndefaultBranch = a..b\n", "bad_args"), ("/w/x", "[init]\ntemplateDir = /t\n", "unsupported"),
+            ("/w/x", "[init]\ndefaultObjectFormat = sha256\n", "unsupported"), ("/w/x", "[init]\ndefaultRefFormat = reftable\n", "unsupported"), ("/w/x", "[core]\nsharedRepository = group\n", "unsupported")] {
+            assert no_init(path, "", config)? == want
+        }
+        assert !std.sys.Fs.exists("/w/x")? && std.sys.Fs.read_text("/w/file")? == "x"
+        assert no_init("/w/x", "", "[init]\ndefaultObjectFormat = SHA1\n[core]\nsharedRepository = false\n")? == ""
+    }
+}

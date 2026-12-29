@@ -4,7 +4,7 @@ namespace bgit.ident
 // from Git's configuration in Git's order. bgit never makes one up from the account or the host: a commit without a known
 // author is refused.
 
-/// The user's own Git configuration, which only `add` and `commit` read. The library opens no environment, so the caller says
+/// The user's own Git configuration, which only `init`, `add`, `commit` and `rev-parse` read. The library opens no environment, so the caller says
 /// where it is.
 pub struct User {
     /// The home folder, for `~/` in paths.

@@ -1,6 +1,6 @@
 namespace bgit.write
 
-// Everything that bgit writes to a repository goes through here: lock files that become the file they guard, loose objects,
+// What bgit writes to a repository goes through here (`init` makes its two small text files itself): lock files that become the file they guard, loose objects,
 // and lines of a reflog. Each file is made under a name of its own (O_EXCL) and renamed into place, so a reader sees the old
 // content or the new one and never a part. No link is followed. Nothing here starts a program: neither git, nor a hook, nor
 // a filter.
@@ -17,7 +17,7 @@ fn create(path: str, mode: u32) -> std.os.Fd needs { std.sys.Fs } fails { std.sy
 pub fn discard(path: str) needs { std.sys.Fs } { try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { path: _, kind: _ } => return } }
 
 /// Make the folders of `rel` below `root`, one by one. A link or a file in the place of a folder is refused.
-fn folders(root: str, rel: str, what: str) needs { std.sys.Fs } fails { bgit.GitError } {
+pub fn folders(root: str, rel: str, what: str) needs { std.sys.Fs } fails { bgit.GitError } {
     let b: [u8] = rel
     let at: u64 = 0
     while at < b.len() {

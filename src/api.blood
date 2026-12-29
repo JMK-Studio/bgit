@@ -2,7 +2,7 @@ namespace bgit
 
 // The library: open a repository, ask, close it. A `Repo` that stays open answers the next question from what it has read,
 // and looks first whether a file has changed. No program is started: the package has `caps: [.Fs]`. What stands in this file
-// writes nothing; the two questions that write, `add` and `commit`, are in `api_write.blood`.
+// writes nothing; the two questions that write, `add` and `commit`, are in `api_write.blood`, and `init` is in `api_init.blood`.
 
 pub struct Options {
     /// The folder with the user's `git/ignore` and `git/attributes`: `XDG_CONFIG_HOME` or ~/.config. "" leaves them out.
@@ -22,8 +22,10 @@ pub linear struct Repo {
 }
 
 /// Open the repository that `path` lies in.
-pub fn open(path: str, move options: Options) -> Repo needs { std.sys.Fs } fails { GitError } {
-    let place = bgit.repo.find(path)?
+pub fn open(path: str, move options: Options) -> Repo needs { std.sys.Fs } fails { GitError } { open_at(bgit.repo.find(path)?, move options)? }
+
+/// Open the repository at a place that `bgit.repo.find` gave.
+pub fn open_at(move place: bgit.repo.Place, move options: Options) -> Repo needs { std.sys.Fs } fails { GitError } {
     let conf = bgit.config.load(place.gitdir, place.common)?
     Repo { store: bgit.odb.store(place.root, place.common), graph: bgit.graph.graph(), refs: bgit.refs.refs(place.gitdir, place.common),
            index: bgit.index.index(), conf: move conf, options: move options, place: move place }

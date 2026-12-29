@@ -1,0 +1,172 @@
+namespace bgit
+
+// Making a repository, as `git init` does. HEAD is written last, so a folder that a crash or a failure leaves half made is no
+// repository yet, and the next `init` completes it. What a repository has already is never written again: no HEAD, no config,
+// no ref and no object. Nothing is copied from a template folder and no hook is put there.
+
+pub struct InitOptions {
+    /// Without a checkout: the Git folder is the folder itself.
+    pub bare: bool = false
+    /// The first branch. Without it, init.defaultBranch counts, then "master".
+    pub branch: Option<str> = .None
+    /// The user's configuration, for init.defaultBranch.
+    pub user: bgit.ident.User = bgit.ident.User {}
+}
+
+pub struct Initialized {
+    /// The Git folder, absolute and without links; in a linked worktree its own one.
+    pub gitdir: str
+    /// The top of the checkout; "" for a bare repository.
+    pub top: str
+    pub bare: bool
+    /// The branch of HEAD (short name); none when HEAD is detached.
+    pub branch: Option<str>
+    /// False when the repository was there already.
+    pub fresh: bool
+}
+
+const DESCRIPTION: str = "Unnamed repository; edit this file 'description' to name the repository.\n"
+
+const EXCLUDE: str = "# git ls-files --others --exclude-from=.git/info/exclude
+# Lines that start with '#' are comments.
+# For a project mostly in C, the following would be a good set of
+# exclude patterns (uncomment them if you want to use them):
+# *.[oa]
+# *~
+"
+
+/// Settings of the user that make another repository than the one that bgit makes.
+fn plain_init(list: Vec<bgit.config.Entry>) fails { GitError } {
+    for (key, usual) in [("init.templatedir", ""), ("init.defaultobjectformat", " sha1 "), ("init.defaultrefformat", " files "), ("core.sharedrepository", " 0 false no off umask "), ("init.defaultsubmodulepathconfig", " 0 false no off ")] {
+        let .Some(v) = bgit.ident.last(list, key) else { continue }
+        if !usual.contains(" ${std.text.ascii_lower_str(v)} ") { fail unsupported("$key is set in the user's Git config, and bgit does not follow it. Nothing was made") }
+    }
+}
+
+/// Where the repository is to stand: absolute and without links. The last folders may be missing.
+fn site(path: str) -> str needs { std.sys.Fs } fails { GitError } {
+    if path.len() == 0 || path.contains("\0") { fail bad_args("the folder of a new repository is empty or holds a NUL byte") }
+    let at = std.sys.Fs.resolve(path) catch {
+        std.sys.IoError { path: _, kind } => {
+            if kind is .NotFound || kind is .NotDir { fail bad_args("$path cannot be a folder: a part of it is a file or is missing before ..") }
+            fail io("$path cannot be reached: ${kind.message()}")
+        }
+    }
+    match bgit.disk.see(at) {
+        .Here(st) => if !(st.kind is .Dir) { fail bad_args("$path is a file, not a folder") }
+        .Lost => fail io("$path cannot be read")
+        .Gone => if bgit.disk.look(path) is .Some(_) { fail bad_args("$path is a link that leads nowhere") }
+    }
+    at
+}
+
+/// The HEAD of a repository that is there already. An empty one is what a crash leaves, and counts as none.
+fn has_head(gitdir: str) -> bool needs { std.sys.Fs } fails { GitError } {
+    if bgit.disk.admin_file("$gitdir/HEAD", 4096, .One)? is .Some(b) { b.len() > 0 } else { false }
+}
+
+fn short_branch(head: bgit.refs.Head) -> Option<str> { if head.branch is .Some(b) { .Some(if b.starts_with("refs/heads/") { b[11..].clone() } else { b.clone() }) } else { .None } }
+
+/// Make a small file unless something stands there.
+fn leave(path: str, text: str) needs { std.sys.Fs } fails { GitError } {
+    if !(bgit.disk.look(path) is .None) { return }
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 438)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, text)?
+    } catch { std.sys.IoError { path: _, kind } => if !(kind is .Exists) { fail io("cannot write ${bgit.util.base(path)}: ${kind.message()}") } }
+}
+
+/// Make an empty file under a new name and say what the disk made of it; it is gone afterwards. None when it could not be made.
+fn trial(path: str, mode: u32, other: str) -> Option<(bool, bool)> needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+        std.sys.Fs.close_quiet(move fd)
+    } catch { std.sys.IoError { .. } => return .None }
+    let runs = if bgit.disk.look(path) is .Some(st) { st.mode == 0 || st.mode & 64 != 0 } else { false }
+    let twin = !(bgit.disk.look(other) is .None)
+    bgit.write.discard(path)
+    .Some((runs, twin))
+}
+
+/// The config of a new repository: what the disk can do, tried out as Git tries it. `description` and `config.lock` are there.
+priv fn first_config(gitdir: str, bare: bool, logs: bool) -> str needs { std.sys.Fs } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("$gitdir/config")
+    let probe = "$gitdir/tmp_probe_${pid}_$nonce"
+    // The executable bit counts when a file has it only after somebody asked for it.
+    let always = if bgit.disk.look("$gitdir/config.lock") is .Some(st) { st.mode & 64 != 0 } else { false }
+    let runs = if trial(probe, 511, probe) is .Some(t) { t.0 } else { true }
+    let out: str = "[core]\n\trepositoryformatversion = 0\n\tfilemode = ${runs && !always}\n\tbare = $bare\n"
+    if logs { out.push("\tlogallrefupdates = true\n") }
+    let links = try { std.sys.Fs.symlink("testing", probe)?; true } catch { std.sys.IoError { .. } => false }
+    if links { bgit.write.discard(probe) } else { out.push("\tsymlinks = false\n") }
+    if !(bgit.disk.look("$gitdir/DeScRiPtIoN") is .None) { out.push("\tignorecase = true\n") }
+    if std.os.macos() {
+        // A name with one sign for the letter: a disk that also finds it with two needs names composed.
+        if trial("$gitdir/tmp_\u{e4}_${pid}_$nonce", 384, "$gitdir/tmp_a\u{308}_${pid}_$nonce") is .Some(t) { out.push("\tprecomposeunicode = ${t.1}\n") }
+    }
+    out
+}
+
+/// Take the lock of a file that is still to be written; none when it is there. An empty one counts only in a repository that
+/// was complete before (`old`): else a crash left it.
+fn claim(path: str, what: str, old: bool) -> Option<bgit.write.Lock> needs { std.sys.Fs } fails { GitError } {
+    if written(path, old) { return .None }
+    let lock = bgit.write.lock(path, what)?
+    // Another process may have finished it between the look and the lock.
+    if written(path, old) { lock.drop(); return .None }
+    .Some(lock)
+}
+
+fn written(path: str, old: bool) -> bool needs { std.sys.Fs } { if bgit.disk.look(path) is .Some(st) { old || !(st.kind is .File) || st.len > 0 } else { false } }
+
+fn finish(lock: bgit.write.Lock, text: str) needs { std.sys.Fs } fails { GitError } {
+    try { lock.fill(text)?; lock.land()? } catch { GitError { code, message } => { lock.drop(); fail GitError { code, message } } }
+}
+
+/// What stands at the place already: a repository to leave alone.
+fn standing(place: bgit.repo.Place, bare: bool) -> Initialized needs { std.sys.Fs } fails { GitError } {
+    let conf = bgit.config.load(place.gitdir, place.common)?
+    if bare && conf.has("core.bare") && !conf.bare { fail refused("${place.gitdir} belongs to a checkout; --bare would change its config. Nothing was changed") }
+    let refs = bgit.refs.refs(place.gitdir, place.common)
+    let head = refs.head()?
+    let none = bare || (conf.bare && place.gitdir == place.common)
+    Initialized { gitdir: place.gitdir.clone(), top: if none { "" } else { place.top.clone() }, bare: none, branch: short_branch(head), fresh: false }
+}
+
+/// `git init`: make a repository in the folder `path`, which is made too when it is missing. A repository that is there stays
+/// as it is and only gets the folders back that it misses.
+pub fn init(path: str, o: InitOptions) -> Initialized needs { std.sys.Fs } fails { GitError } {
+    if o.branch is .Some(b) { if !bgit.refs.valid("refs/heads/$b") { fail bad_args("\"$b\" is no valid branch name") } }
+    let at = site(path)?
+    let gitdir: str = if o.bare { at.clone() } else if at == "/" { "/.git" } else { "$at/.git" }
+    if !o.bare {
+        match bgit.disk.see(gitdir) {
+            .Here(st) => {
+                if st.kind is .Symlink { fail refused("the Git folder is a symbolic link") }
+                // A linked worktree or a submodule.
+                if !(st.kind is .Dir) { return standing(bgit.repo.find(at)?, false)? }
+            }
+            .Lost => fail io("$gitdir cannot be read")
+            .Gone => {}
+        }
+    }
+    if !(bgit.disk.look("$gitdir/commondir") is .None) { fail unsupported("the Git folder shares the one of another repository") }
+    let place = bgit.repo.Place { top: if o.bare { "" } else { at.clone() }, gitdir: gitdir.clone(), common: gitdir.clone(), root: at.clone() }
+    let old = has_head(gitdir)?
+    // Whatever could refuse is asked before anything is made.
+    if old { let _ = standing(place, o.bare)? }
+    let list = bgit.ident.settings(o.user, place, bgit.config.plain())?
+    plain_init(list)?
+    let branch = o.branch.clone() ?? bgit.ident.last(list, "init.defaultbranch") ?? "master"
+    if !old && !bgit.refs.valid("refs/heads/$branch") { fail bad_args("init.defaultBranch is \"$branch\", which is no valid branch name") }
+    std.sys.Fs.make_dir_all(gitdir) catch { std.sys.IoError { path: _, kind } => fail io("cannot make $gitdir: ${kind.message()}") }
+    for d in ["objects/info", "objects/pack", "refs/heads", "refs/tags", "info", "hooks"] { bgit.write.folders(gitdir, d, "the repository")? }
+    leave("$gitdir/description", DESCRIPTION)?
+    leave("$gitdir/info/exclude", EXCLUDE)?
+    if claim("$gitdir/config", "config", old)? is .Some(lock) { finish(lock, first_config(gitdir, o.bare, !o.bare && bgit.ident.last(list, "core.logallrefupdates") is .None))? }
+    // The last step: from here on it is a repository.
+    let .Some(head) = claim("$gitdir/HEAD", "HEAD", false)? else { return standing(place, o.bare)? }
+    finish(head, "ref: refs/heads/$branch\n")?
+    Initialized { gitdir, top: place.top.clone(), bare: o.bare, branch: .Some(branch), fresh: true }
+}

@@ -3,7 +3,12 @@ namespace bgit.cli
 // The command line. It asks the library and prints. `args.blood` reads the arguments and has the help. Only `torture-check`
 // starts other programs.
 
-pub struct Output { pub text: std.bytes.Bytes, pub code: u8 }
+pub struct Output {
+    pub text: std.bytes.Bytes
+    pub code: u8
+    /// What goes to standard error beside an answer: a warning, or the words with which git gives up.
+    pub note: str = ""
+}
 
 /// The two sides that `diff` and its like compare.
 fn range(a: Args) -> bgit.Range fails { bgit.GitError } {
@@ -283,6 +288,8 @@ fn act(a: Args, from: u64) -> Output needs { std.sys.Clock, std.sys.Env, std.sys
         },
         "add" => add(a, from)?,
         "commit" => commit(a, from)?,
+        "init" => init(a, from)?,
+        "rev-parse" => rev_parse(a)?,
         "call" => call(a)?,
         _ => checked(a, settings())?,
     }
@@ -308,7 +315,9 @@ pub fn run(list: Vec<str>) -> (Output, str) needs { std.sys.Clock, std.sys.Env, 
     try {
         let a = parse_cli(list)?
         if a.words.len() == 0 { fail bgit.bad_args("there is no command; bgit --help names them") }
-        (act(a, from)?, "")
+        let out = act(a, from)?
+        let note = std.mem.take(mut out.note)
+        (out, note)
     } catch { bgit.GitError { code, message } => failed(list, code, message) }
 }
 

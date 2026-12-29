@@ -347,3 +347,33 @@ test "a commit says that no hook ran" {
     let (a, b) = (bgit.odb.EMPTY_TREE.hex(), bgit.odb.EMPTY_BLOB.hex())
     assert bgit.util.text(m.b).contains("\"parent\":\"$a\",\"parents\":[\"$a\",\"$b\"],")
 }
+
+// ---- init --------------------------------------------------------------------------------------------------------------------------
+
+/// What `git init` says.
+pub fn init_text(d: bgit.Initialized, mut out: std.bytes.Bytes) { out.push_str("${if d.fresh { "Initialized empty" } else { "Reinitialized existing" }} Git repository in ${d.gitdir}/\n") }
+
+/// `ignored`: the caller named a first branch, but the repository was there already.
+pub fn init_json(d: bgit.Initialized, ignored: bool, us: u64, mut w: bgit.json.Writer) {
+    w.open('{')
+    w.kv("git_dir", d.gitdir)
+    opt(mut w, "top", if d.top.len() > 0 { .Some(d.top.clone()) } else { .None })
+    w.kb("bare", d.bare)
+    opt(mut w, "branch", d.branch)
+    w.kb("reinitialized", !d.fresh)
+    w.kb("branch_ignored", ignored)
+    w.kn("elapsed_us", us)
+    w.close('}')
+}
+
+test "what init says" {
+    let d = bgit.Initialized { gitdir: "/w/.git", top: "/w", bare: false, branch: .Some("main"), fresh: true }
+    let out = std.bytes.Bytes.new()
+    init_text(d, mut out)
+    d.fresh = false
+    init_text(d, mut out)
+    assert bgit.util.text(out) == "Initialized empty Git repository in /w/.git/\nReinitialized existing Git repository in /w/.git/\n"
+    let w = bgit.json.writer()
+    init_json(bgit.Initialized { gitdir: "/b", top: "", bare: true, branch: .None, fresh: false }, true, 5, mut w)
+    assert bgit.util.text(w.b) == "{\"git_dir\":\"/b\",\"top\":null,\"bare\":true,\"branch\":null,\"reinitialized\":true,\"branch_ignored\":true,\"elapsed_us\":5}"
+}

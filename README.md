@@ -1,11 +1,12 @@
 # bgit
 
 Git repositories read and written in process: a library, a command line, and the base for a `.bext` extension. Pure Blood
-`0.0.26`. Use it instead of `git` for `status`, `add`, `commit`, `log`, `show`, `diff`, `refs`, `merge-base` and `merge-tree`. It
-never starts `git`, a hook, a filter or any other program, it cannot push, and the library asks for one capability: `.Fs`.
+`0.0.26`. Use it instead of `git` for `init`, `status`, `add`, `commit`, `log`, `show`, `diff`, `refs`, `rev-parse`, `merge-base` and
+`merge-tree`. It never starts `git`, a hook, a filter or any other program, it cannot push, and the library asks for one capability: `.Fs`.
 
 ```sh
 blood build --release -o ./bgit
+./bgit init -b main app
 ./bgit status
 ./bgit add src/app.blood
 ./bgit commit -m "Fix the parser"
@@ -24,6 +25,7 @@ Set `BGIT_LOCK_FENCE=1` in the environment to disable `--no-fence` for every CLI
 
 | Command | Answers like |
 |---|---|
+| `init [-b <branch>] [--bare] [-q] [-c <name>=<value>] [<directory>]` | `git init` |
 | `status [-uno\|-unormal\|-uall]` | `git status --porcelain --branch --no-renames` |
 | `add <path>... \| -A \| -u` `[-f] [-n] [-v]` | `git add` |
 | `commit -m <message> \| -F <file> [--amend] [--no-edit] [--allow-empty] [--author <who>] [--date <when>] [-q]` | `git commit --no-verify`, also to finish a merge; no other hook runs either |
@@ -33,9 +35,10 @@ Set `BGIT_LOCK_FENCE=1` in the environment to disable `--no-fence` for every CLI
 | `diff-stat` (as `diff`) | `git diff --no-renames --numstat` |
 | `changed-files` (as `diff`) | `git diff --no-renames --name-status` |
 | `refs [<folder>]` | `git show-ref` |
+| `rev-parse [<flag>...] [<rev>...]` | `git rev-parse`, for the flags and revisions below |
 | `merge-base [--all] <a> <b>` | `git merge-base` |
 | `merge-tree [--allow-unrelated-histories] [<base>] <ours> <theirs>` | `git merge-tree --write-tree -X no-renames`: the tree, then a kind and a path for each conflict |
-| `torture-check [--all] [--only <n>] [--seed <n>] [--rounds <n>]` | the 26 checks below |
+| `torture-check [--all] [--only <n>] [--seed <n>] [--rounds <n>]` | the 27 checks below |
 | `call <function> <json>` | what a `.bext` extension answers |
 
 `bgit <command> --help` has the flags, the JSON fields and an example of each command. Help and version requests still
@@ -43,14 +46,51 @@ check for unknown and repeated flags. When opening a repository, `-C` must name 
 
 Exit codes: 0 done; 1 no (conflicts, no merge base, a failed check); 2 a bad flag, or a path, revision or repository that does
 not exist; 3 refused (the fence, nothing staged, paths in dispute, ignored files); 4 no answer (`index.lock` is held, a broken
-repository, a setting that bgit does not follow).
+repository, a setting that bgit does not follow). `rev-parse` also ends with 128 where `git rev-parse` does.
 
 A flag that a command does not have, a flag that stands twice and a path that names nothing are errors with exit code 2. The
-message names the word and shows a command that works. Only `-m` may repeat: each one is a paragraph, as in Git. `-F` stands once.
+message names the word and shows a command that works. Only `-m` and the `-c` of `init` may repeat: each `-m` is a paragraph, as in Git. `-F` stands once.
 
 To make, list or remove worktrees, use `bsap`: `bsap create <repo> <dest> --branch <name>`,
 `bsap list <repo>`, `bsap remove <worktree>`. bgit works inside the worktrees that `bsap` or `git worktree` made. Push, fetch,
 checkout, branch, merge and rebase are Git's.
+
+### `init`
+
+`init` makes the repository that `git init` makes: the same folders, `HEAD`, `config`, `description` and `info/exclude`, with the same
+modes. It tries out what the disk can do (`core.filemode`, `core.ignorecase`, `core.symlinks` and, on macOS,
+`core.precomposeunicode`), as Git does.
+
+- The first branch is the one of `-b`, then `init.defaultBranch`, then `master`. The setting comes from `-c init.defaultBranch=<name>`,
+  the environment (`GIT_CONFIG_COUNT`) or Git's files; `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM` and includes count.
+- **In a repository that is there already, nothing is written over.** `HEAD`, `config`, refs and objects stay byte for byte. Only missing
+  folders, `description` and `info/exclude` come back. `-b` is then ignored with a warning, as in Git.
+- `HEAD` is written last. What a crash leaves is no repository yet, and the next `init` completes it. The new files are not synced.
+- `hooks/` is empty: no sample hooks. Git's hint about the name `master` is not printed.
+- `--bare` on the Git folder of a checkout is refused (exit code 3). Git would turn it into a bare repository.
+- With `init.templateDir`, `GIT_TEMPLATE_DIR`, SHA-256, reftable or `core.sharedRepository`, bgit makes nothing (exit code 4).
+
+JSON: `{"git_dir","top","bare","branch","reinitialized","branch_ignored","elapsed_us"}`. `top` is null for a bare repository.
+
+### `rev-parse`
+
+`rev-parse` prints what `git rev-parse` prints, one line for each flag and revision, in their order: a flag such as `--abbrev-ref`
+counts for what follows it. It works in checkouts, their subfolders, linked worktrees, submodules, bare repositories and Git folders.
+
+- Flags: `--show-toplevel`, `--git-dir`, `--absolute-git-dir`, `--git-common-dir`, `--is-inside-work-tree`, `--is-bare-repository`,
+  `--abbrev-ref`, `--symbolic-full-name`, `--short`, `--short=<n>`, `--verify`, `-q`.
+- Revisions: a full or short id, a ref, `HEAD`, `@`, with `~<n>`, `^<n>`, `^{commit}`, `^{tree}`, `^{blob}`, `^{tag}`, `^{object}` and `^{}`
+  behind it. An annotated tag gives its own id; `v1^{}` gives the commit.
+- `--short` gives 7 digits, more in a repository with 16,384 packed objects or more, and more where another object starts with the same
+  ones. `core.abbrev` counts. `--short=<n>` takes 4 to 40; as in Git, a smaller number means 4 and a larger one 40. It implies `--verify`.
+- **The exit codes are Git's**: 128 with Git's words where Git gives up (no repository, no such revision, no commit yet, no
+  checkout), and 1 without a word for `--verify --quiet`. In a repository without a commit, `--abbrev-ref HEAD` prints `HEAD` and ends
+  with 128.
+- **Exit code 2 means: ask Git.** Ranges, `<rev>:<path>`, `@{u}`, `@{<n>}`, `^{/text}`, patterns, `--`, an ambiguous short id and every other flag end
+  with it, and nothing is on standard output. In the Git folder of a linked worktree (`.git/worktrees/<name>`), it is exit code 4.
+- `GIT_CEILING_DIRECTORIES` counts here. The other commands do not read it.
+
+JSON: `{"results":[{"arg","value"}],"count"}`. `value` is text, true or false, or null where Git prints nothing.
 
 ### `add`
 
@@ -185,7 +225,10 @@ All functions say `needs { std.sys.Fs } fails { bgit.GitError }`, unless a line 
 |---|---|
 | `bgit.open(path, move options) -> Repo`, `bgit.close(move r)` | the repository around `path`; `close` cannot fail |
 | `Options { settings: str = "", fence: Option<FencePolicy> }` | `settings`: the folder with the user's `git/ignore` and `git/attributes`; the fence is on by default |
+| `init(path, InitOptions { bare, branch, user }) -> Initialized` | make a repository, or find it there: `gitdir`, `top`, `bare`, `branch`, `fresh` |
 | `r.resolve(rev) -> Oid`, `r.head() -> Head`, `r.refs(folder) -> Vec<Named>` | a commit; the branch and its commit; refs with their ids, and what annotated tags lead to |
+| `r.object(rev) -> Option<Found>`, `r.short_id(oid, least) -> str` | any object as `rev-parse` names it, a tag by its own id; its first digits |
+| `r.ref_names(name) -> Vec<str>`, `r.short_ref(full, strict) -> str`, `r.whereabouts(path) -> Where` | full and short ref names; where a folder lies in the repository |
 | `r.log(LogOptions { tip, base, paths, limit }) -> Log` | commits, the newest first |
 | `r.merge_bases(a, b) -> Vec<Oid>`, `r.merge_base(a, b) -> Option<Oid>`, `r.ahead_behind(a, b) -> (u64, u64)` | common ancestors and distances |
 | `r.merge_tree(ours, theirs) -> Merge`, `r.merge_tree_over(base, ours, theirs) -> Merge` | the merged tree, its conflicts, the files that merged; `Merge.is_clean()` |
@@ -257,8 +300,8 @@ does that; it writes a new file and renames it. Loose objects and packs may have
 - **No rename detection.** A moved file is one deleted and one added. `merge-tree` matches `-X no-renames`; it does not see that
   both sides moved a file.
 - **For what reads, only the repository's own configuration counts.** Global and system files are not read; `settings` adds the
-  user's `git/ignore` and `git/attributes`. Conflicts always have the `merge` style. `add` and `commit` read the user's and the
-  system's files too (`/etc/gitconfig`, or `GIT_CONFIG_SYSTEM`), with their includes.
+  user's `git/ignore` and `git/attributes`. Conflicts always have the `merge` style. `init`, `add`, `commit` and `rev-parse` (for
+  `core.abbrev` and `core.warnAmbiguousRefs`) read the user's and the system's files too (`/etc/gitconfig`, or `GIT_CONFIG_SYSTEM`), with their includes.
 - **Settings that bgit does not follow are errors, never guesses.** With one of these in the repository's configuration, `status`,
   `diff`, `diff-stat`, `changed-files`, `merge-tree` and `show <rev>` fail with `Unsupported` (exit code 4): `include.path` and
   `includeIf`, `core.excludesFile`, `core.attributesFile`, `core.symlinks=false`, and `diff.algorithm` set to `patience` or
@@ -274,6 +317,7 @@ does that; it writes a new file and renames it. Loose objects and packs may have
 - `add` and `commit` fail with `Unsupported` where the configuration sets `core.sharedRepository`, `core.sparseCheckout`,
   `core.safecrlf=true`, `commit.cleanup=strip`, another `i18n.commitEncoding` than UTF-8, or `commit.gpgSign` (`--no-gpg-sign`
   commits without a signature), and where `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` and their like are set.
+- `rev-parse` prints Git's `fatal:` and `warning:` lines, but not its extra `error:` line for a `^{<type>}` of the wrong type.
 - `add` stages nothing when one of its paths is ignored; Git stages the others. It adds no new submodules and knows no pathspec
   magic (`:(top)`). A name with brackets that exists, such as `app/[id]/page.tsx`, is that file and no pattern.
 - `commit` takes no paths, has no `-a`, and opens no editor. A second `-F` is an error; Git takes the last one. `--date` takes ISO 8601, the form of a mail
@@ -307,6 +351,16 @@ disk, so the Mac columns give the range of several runs. Linux is a small virtua
 
 A good part of the time waits for the disk: bgit syncs the new objects, which Git leaves out unless `core.fsync` asks for it. That
 is why `add` is behind Git on Linux. The peak of memory is about 4 to 5 MiB.
+
+`init` and `rev-parse` in a small repository, a new process for each call, medians of 150 interleaved rounds. Most of the time is the
+start of a process: `bgit --version` alone takes 2.6 ms on the Mac and 1.3 ms on Linux.
+
+| | bgit, Mac | git 2.98, Mac | bgit, Linux | git 2.55, Linux |
+|---|---|---|---|---|
+| `init -q -b main` | 3.2 to 4.1 ms | 7.3 to 9.1 ms | 2.0 ms | 4.3 ms |
+| `rev-parse HEAD` | 2.6 to 3.0 ms | 4.2 to 4.8 ms | 1.8 ms | 1.8 ms |
+| `rev-parse --show-toplevel` | 2.4 to 2.7 ms | 4.1 to 4.6 ms | 1.5 ms | 1.7 ms |
+| `rev-parse --abbrev-ref HEAD` | 2.5 to 2.8 ms | 4.1 to 4.7 ms | 1.6 ms | 1.7 ms |
 
 In an open `Repo`, on the fixtures of the checks: `log` of 50 commits among 50,000 packed refs about 0.1 ms, a criss-cross
 `merge_tree` with three conflicts about 0.2 ms.
@@ -356,10 +410,10 @@ blood build . --release --emit cdylib --rt-prefix bext_bgit -o bext_bgit.bext.dy
 Its functions are `status`, `log`, `refs`, `show`, `show_file`, `diff`, `diff_stat`, `changed_files`, `merge_base` and `merge_tree`.
 `bgit call log '[".","HEAD",5]'` shows an answer without an extension.
 
-## The 26 checks
+## The 27 checks
 
 `bgit torture-check --all` makes its fixtures with stock `git` in the folder for temporary files, and asks stock `git` for the
-right answers. Use a new Git for these comparisons: 2.98.0 on macOS and 2.56.1 on Linux pass. Git 2.43.0 prints UTC dates differently,
+right answers. Use a new Git for these comparisons: 2.98.0 on macOS and 2.55.0 and 2.56.1 on Linux pass. Git 2.43.0 prints UTC dates differently,
 accepts a numeric prefix in malformed marker sizes and can detect renames even with `-X no-renames`.
 No check fails for being slow. A child that hangs for two minutes is stopped.
 
@@ -391,6 +445,7 @@ No check fails for being slow. A child that hangs for two minutes is stopped.
 | 24 | `--help` for every command; every wrong command line ends with exit code 2 and shows one that works |
 | 25 | `commit` in an unfinished `git merge`, 35 kinds and random ones, also in linked worktrees and with `-F`: Git's parents, trees, messages and logs, nothing left of the merge, and `git fsck --full --strict` on both sides |
 | 26 | Telemetry on and off: the same answers and exit codes, one line for each call without a word of the user, none when it is off, and a log that cannot be written changes nothing |
+| 27 | `rev-parse` in 18 folders (subfolders, worktrees, bare, detached, no commit, submodule): Git's output, messages and exit codes, also with 17,000 packed objects and with settings. `init`: every file, folder and mode as Git leaves them, again in the same place, with `git fsck --full --strict`, `add` and `commit`; eight at once; refusals change nothing |
 
 `--seed` and `--rounds` make checks 11, 17 and 25 fuzzers. The run always removes its folders, also after a failure; the line of a failed
 check says what differed, and `--only` with the same seed makes the case again. Only a run that is killed leaves its

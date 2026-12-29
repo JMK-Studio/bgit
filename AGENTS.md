@@ -9,12 +9,12 @@ Before you write or edit Blood code, run `blood guide`, `blood guide std`, `bloo
 
 Two packages in one workspace:
 
-- `src/` is the library `bgit`. It has `caps: [.Fs]`, starts nothing and provides nothing outside `test` blocks. Only `Repo.add`
-  and `Repo.commit` write, and only through `bgit.write`.
+- `src/` is the library `bgit`. It has `caps: [.Fs]`, starts nothing and provides nothing outside `test` blocks. Only `bgit.init`,
+  `Repo.add` and `Repo.commit` write.
 - `cli/` is the program `bgit.cli`. `cli/main.blood` has the only `provide`: the host, `std.os.Libc` for the owner of a file and the
   telemetry log, threads for the syncs (`HostSystem`, a layer of `bgit.System`), and `btelemetry.TelemetrySys`.
-  `cli/torture.blood`, `cli/torture_write.blood`, `cli/torture_merge.blood`, `cli/torture_telemetry.blood` and `cli/lab.blood` are
-  the only files that start other programs.
+  `cli/torture.blood`, `cli/torture_write.blood`, `cli/torture_merge.blood`, `cli/torture_telemetry.blood`,
+  `cli/torture_plumbing.blood` and `cli/lab.blood` are the only files that start other programs.
 
 The public API and every difference from Git stand in [README.md](README.md). Change them together with the code.
 
@@ -27,6 +27,7 @@ The public API and every difference from Git stand in [README.md](README.md). Ch
 | Files | What |
 |---|---|
 | `api`, `api_write`, `render`, `json`, `bridge`, `error` | the public side; `api_write` has `add` and `commit` |
+| `api_init`, `api_parse` | making a repository; what `rev-parse` asks: where a folder lies, which object a revision names, short ids |
 | `repo`, `disk`, `config` | finding the repository; reading its files without following links |
 | `odb`, `midx`, `cgraph` | objects, packs, multi-pack-index, commit-graph |
 | `refs`, `graph`, `commit`, `tree` | refs, history, merge bases, revisions |
@@ -35,12 +36,12 @@ The public API and every difference from Git stand in [README.md](README.md). Ch
 | `merge3`, `merge_tree` | merging lines and trees in memory |
 | `write`, `stage`, `record`, `ident` | locks, loose objects and logs; the next index file; trees and commits; who and when |
 | `unfinished` | the merge that `git merge` left open: `MERGE_HEAD`, `MERGE_MODE`, `MERGE_MSG`, and their end |
-| `cli/args`, `cli/message`, `cli/main` | flags, help and the names for telemetry; the message of `-m` and `-F`; the commands |
+| `cli/args`, `cli/message`, `cli/main`, `cli/plumbing` | flags, help and the names for telemetry; the message of `-m` and `-F`; the commands; `init` and `rev-parse` |
 
 ## Rules for changes
 
 - **Stock Git is the judge.** A new answer gets a comparison in `cli/torture.blood`. What writes gets a case in
-  `cli/torture_write.blood`, a merge one in `cli/torture_merge.blood`: Git and bgit do the same work in twin repositories, and the
+  `cli/torture_write.blood`, a merge one in `cli/torture_merge.blood`, `init` and `rev-parse` in `cli/torture_plumbing.blood`: Git and bgit do the same work in twin repositories, and the
   ids have to be the same, and so have the names of the files in the Git folder. Compare with Git's global configuration masked.
   Require a successful `git fsck --full --strict` on both sides of each write comparison.
 - **Fail closed.** What bgit cannot read as Git would is a typed error, never a guess. Damage is `Corrupt`, a way out of the
@@ -62,6 +63,11 @@ The public API and every difference from Git stand in [README.md](README.md). Ch
   (`place.gitdir`), never in `place.common`. Clear it only after the branch has moved, `MERGE_HEAD` first. Without `-m` or `-F`,
   `MERGE_MSG` loses its comment lines; with `--no-edit` it keeps them, as in Git. Refuse paths in dispute, `--amend`, an autostash, and
   any line of `MERGE_HEAD` that does not lead to a commit. A cherry-pick or revert is still finished with Git.
+- **`init` never writes over anything (since 2.5.2).** `HEAD` and `config` go through their lock files with a second look under the lock, and
+  `HEAD` comes last. An empty `HEAD` counts as missing. Refuse a setting that would make another repository before the first folder is made.
+- **`rev-parse` ends as Git does (since 2.5.2)**: 128 with Git's words, 1 for `--verify --quiet`. Exit code 2 is only for what bgit does not
+  read, and then standard output is empty, because a shim asks Git next. `Args.steps` keeps the order of flags and revisions: each flag
+  counts for what follows it. Never answer from another HEAD than the one of the folder.
 - **Telemetry stays in `main`.** Only `bgit.cli` depends on `btelemetry`, never the library. `main` starts one span and finishes it on
   its one way out. `label` (`cli/args.blood`) gives a word of `COMMANDS`, `help`, `version` or nothing: never pass on a word of the
   user. It changes no answer and no exit code, and `--help` does not speak of it. The torture children run with
@@ -86,4 +92,4 @@ blood build --release -o ./bgit
 bsynth scan --repo . --json
 ```
 
-The gate is 0 lint findings, 26/26 checks and 0 hazards. Use a new seed each time you change an answer.
+The gate is 0 lint findings, 27/27 checks and 0 hazards. Use a new seed each time you change an answer.
