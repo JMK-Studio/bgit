@@ -427,6 +427,30 @@ git ls-files --debug > ../mine; git ls-files -s > ../ids; git diff-files --quiet
 
 // ---- 24: the command line --------------------------------------------------------------------------------------------------------------------------
 
+fn read_aliases(l: bgit.cli.lab.Lab) -> u64 needs { std.sys.Env, std.sys.Process } fails { bgit.cli.lab.Broken } {
+    // More than five commits and different staged and unstaged files make ignored flags visible.
+    let _ = bgit.cli.lab.sh(l, "cd w; echo app >> src/app.blood; git commit -qam app; echo a > staged; git add staged; git commit -qm staged; echo b >> staged; git add staged; echo y >> src/app.blood", [])?
+    let asked: u64 = 0
+    for (alias, original, git) in [
+        ("log --limit 5", "log -n 5", "git log -n 5 --format='%H%x09%aI%x09%an%x09%s'"),
+        ("log --limit=5", "log -n 5", "git log -n 5 --format='%H%x09%aI%x09%an%x09%s'"),
+        ("diff --stat", "diff-stat", "git diff --no-renames --numstat"),
+        ("diff --stat --cached", "diff-stat --cached", "git diff --no-renames --numstat --cached"),
+        ("diff HEAD~2 HEAD --stat -- src", "diff-stat HEAD~2 HEAD -- src", "git diff --no-renames --numstat HEAD~2 HEAD -- src")] {
+        let expected = bgit.cli.lab.sh(l, "cd w; $git", [])?
+        for json in [false, true] {
+            let left = if !json { alias } else if alias.contains(" -- ") { "--json $alias" } else { "$alias --json" }
+            let right = if json { "--json $original" } else { original }
+            let (code, out, err) = bgit.cli.lab.tool(l, "w", left.split(" "))?
+            let (other, want, note) = bgit.cli.lab.tool(l, "w", right.split(" "))?
+            need(code == 0 && other == 0 && err == "" && note == "" && out != "" && out == want, "`$alias` differs from `$original` (json=$json): $err$note")?
+            need(if json { out.starts_with("{") } else { out == expected }, "`$alias` gave the wrong output (json=$json)")?
+            asked += 2
+        }
+    }
+    asked
+}
+
 fn command_line(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Process } fails { bgit.cli.lab.Broken } {
     let _ = bgit.cli.lab.sh(l, "git init -q -b main w; cd w; mkdir src; echo 1 > src/app.blood; echo r > README.md; git add .; git commit -qm 1; echo 2 >> README.md; git commit -qam 2; echo 3 >> README.md; git commit -qam 3; git branch topic; echo x >> src/app.blood", [])?
     let commands: Vec<str> = ["init", "rev-parse", "status", "add", "commit", "log", "show", "diff", "diff-stat", "changed-files", "refs", "merge-base", "merge-tree", "call", "torture-check"]
@@ -460,6 +484,8 @@ fn command_line(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Process
         ("status --untracked-files=typo", "typo"), ("-C README.md status", "README.md"), ("status -- nosuch", "nosuch"), ("log nosuch", "nosuch"), ("log -- nosuch", "nosuch"), ("log main..nosuch", "nosuch"), ("show nosuch", "nosuch"), ("show HEAD:nosuch", "nosuch"), ("diff nosuch", "nosuch"), ("diff -- nosuch", "nosuch"), ("diff-stat HEAD -- nosuch", "nosuch"),
         ("changed-files nosuch HEAD", "nosuch"), ("refs refs/nosuch", "nosuch"), ("merge-base main nosuch", "nosuch"), ("merge-base main", "merge-base"), ("merge-tree main", "merge-tree"), ("merge-tree nosuch main", "nosuch"), ("add nosuch", "nosuch"), ("add", "nothing is named"),
         ("commit", "-m"), ("commit -F", "-F"), ("commit -F nosuch", "nosuch"), ("commit -F src", "src"), ("commit -m x -F README.md", "-F"), ("init a b", "b"), ("init -b a..b x", "a..b"), ("init README.md", "README.md"), ("init --shared x", "--shared"), ("rev-parse HEAD:x", "HEAD:x"), ("rev-parse --show-prefix", "--show-prefix"), ("nosuch", "nosuch"), ("status extra", "extra"), ("log -n x", "x"), ("log -n", "-n"), ("status -uno -uall", "-uall"), ("diff --cached --staged", "--staged"), ("add -A --all", "--all"), ("commit --amend --amend -m x", "--amend"), ("-C nosuch status", "nosuch"),
+        ("log --limit", "--limit"), ("log --limit=", "--limit"), ("log --limit bad", "bad"), ("log --limit=-1", "--limit"), ("log -n 5 --limit=5", "--limit"), ("log --limit 5 -n 5", "-n"),
+        ("diff --stat --stat", "--stat"), ("diff --stat=1", "--stat"), ("diff-stat --stat", "--stat"), ("diff --stat --cached HEAD", "--cached"),
         ("torture-check --only 99", "checks"), ("help nosuch", "nosuch"), ("", "no command"), ("call log", "call")] {
         let words: Vec<str> = if line.len() == 0 { [] } else { [x.clone() for x in line.split(" ")] }
         let (code, out, wrong) = bgit.cli.lab.tool(l, "w", words)?
@@ -478,5 +504,6 @@ fn command_line(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Process
     }
     // A file that is gone is still something to ask for.
     let _ = bgit.cli.lab.sh(l, "cd w; git rm -q README.md; git commit -qm gone; \"$$BGIT\" log -- README.md | grep -c . | grep -q 4; \"$$BGIT\" diff HEAD~1 HEAD -- README.md | grep -q '^deleted'; \"$$BGIT\" status -- src", [])?
-    "$asked command lines: help for every command, and exit code 2 with the bad word and a command that works for every wrong one"
+    asked += read_aliases(l)?
+    "$asked command lines: help, log and diff aliases in text and JSON, and exit code 2 with a working example for bad arguments"
 }

@@ -1,6 +1,6 @@
 Package {
     name: "bgit"
-    version: "2.5.2"
+    version: "2.5.3"
     entry: "bgit.cli.main"
     src: "src"
     caps: [.Fs]

@@ -3,12 +3,12 @@ namespace bgit.cli
 // What stands on the command line, and the help. Each command has its own flags: a flag that it does not know, one that is
 // given twice, and a missing value are errors that name the flag. A flag that is quietly ignored would be a wrong answer.
 
-pub const VERSION: str = "2.5.2"
+pub const VERSION: str = "2.5.3"
 
 const USAGE: str = "Use this instead of git for init, status, add, commit, log, show, diff, refs, rev-parse, merge-base and merge-tree.
 Example: bgit add src/app.blood && bgit commit -m \"Fix the parser\" --json
 
-bgit 2.5.2 reads and writes the repository itself. It never starts git, a hook or a filter, and it cannot push.
+bgit 2.5.3 reads and writes the repository itself. It never starts git, a hook or a filter, and it cannot push.
 Commit hooks are skipped. Run their checks yourself.
 
 Usage: bgit [-C <dir>] [--json] [--no-fence] <command> [arguments] [-- <path>...]
@@ -17,9 +17,9 @@ Usage: bgit [-C <dir>] [--json] [--no-fence] <command> [arguments] [-- <path>...
   status         what is staged, changed and untracked
   add            stage files: bgit add <path>... | -A | -u
   commit         commit what is staged, or finish a merge: bgit commit -m <message>
-  log            commits, the newest first: bgit log -n 20 main..topic
+  log            commits, the newest first: bgit log --limit 20 main..topic
   show           a commit with its patch, or one file: bgit show HEAD:src/app.blood
-  diff           the patch; diff-stat counts lines, changed-files names files
+  diff           the patch; diff --stat (diff-stat) counts lines, changed-files names files
   refs           branches and tags with their ids
   rev-parse      where the repository is, and the id of a revision: bgit rev-parse HEAD
   merge-base     the common ancestor of two commits
@@ -119,11 +119,11 @@ HEAD.lock or a branch lock is held, MERGE_HEAD or a staged blob is invalid, a me
 setting is unsupported
 Example: bgit commit -m \"Fix the parser\" -m \"It dropped the last token.\" --json
 " },
-    Command { name: "log", flags: "-n=", example: "bgit log -n 20", help: "bgit log [-n <count>] [<rev>|<base>..<tip>] [-- <path>...]
+    Command { name: "log", flags: "--limit=", example: "bgit log -n 20", help: "bgit log [-n <count>|--limit <count>] [<rev>|<base>..<tip>] [-- <path>...]
 
 Commits, the newest first: id, date, author and subject with tabs between them.
 
-  -n <count>   at most so many commits (50)
+  -n <count>, --limit <count>, --limit=<count>   maximum commits (default 50)
 
 JSON: tip, base, commits[{sha,parents[],author,email,date,subject}], count, truncated
 Example: bgit log -n 20 main..topic -- src
@@ -136,14 +136,15 @@ JSON of a commit: sha, tree, parents[], author, email, date, committer, committe
 JSON of a file: path, oid, executable, symlink, size, encoding (utf-8 or base64), content
 Example: bgit show HEAD~2:README.md
 " },
-    Command { name: "diff", flags: "--cached", example: "bgit diff --cached", help: "bgit diff [--cached] [<rev>|<a> <b>|<a>..<b>|<a>...<b>] [-- <path>...]
+    Command { name: "diff", flags: "--cached --stat", example: "bgit diff --cached", help: "bgit diff [--stat] [--cached] [<rev>|<a> <b>|<a>..<b>|<a>...<b>] [-- <path>...]
 
 The patch between the index and the checkout, or between what you name. diff-stat counts the lines of the
 same comparison and changed-files names its files.
 
   --cached, --staged   HEAD against the index: what bgit commit would commit
+  --stat               added and deleted lines per file, exactly as bgit diff-stat (also with --json)
 
-JSON: encoding, content (the patch), withheld[{path,why}]
+JSON: encoding, content (the patch), withheld[{path,why}]. For --stat see bgit diff-stat --help.
 Example: bgit diff main...topic -- src
 " },
     Command { name: "diff-stat", flags: "--cached", example: "bgit diff-stat HEAD", help: "bgit diff-stat [--cached] [<rev>|<a> <b>|<a>..<b>|<a>...<b>] [-- <path>...]
@@ -280,6 +281,7 @@ pub struct Args { dir: str, json: bool, fence: bool, cached: bool, all: bool, un
 
 /// The long name of a flag that the command takes, and the value that stands in the same word.
 fn known(cmd: str, w: str) -> (str, Option<str>) {
+    if cmd == "log" && w == "-n" { return ("--limit", .None) }
     if cmd == "add" { match w { "-A" => return ("--all", .None), "-u" => return ("--update", .None), "-f" => return ("--force", .None), "-n" => return ("--dry-run", .None), "-v" => return ("--verbose", .None), _ => {} } }
     if cmd == "commit" {
         match w { "-m" => return ("--message", .None), "-F" => return ("--file", .None), "-n" => return ("--no-verify", .None), "-q" => return ("--quiet", .None), _ => {} }
@@ -306,7 +308,7 @@ pub fn named(list: Vec<str>) -> str {
         i += 1
         if w == "--" { return "" }
         if w == "-C" || w == "-c" || w == "--only" || w == "--seed" || w == "--rounds" { i += 1; continue }
-        if w == "-n" && i < list.len() && !(bgit.util.decimal(list[i]) is .None) { i += 1; continue }
+        if (w == "-n" || w == "--limit") && i < list.len() && !(bgit.util.decimal(list[i]) is .None) { i += 1; continue }
         if !w.starts_with("-") || w == "-" { return w }
     }
     ""
@@ -375,7 +377,7 @@ fn parse_flags(list: Vec<str>, lock_fence: bool) -> Args fails { bgit.GitError }
             "-uall" => { a.untracked = .Files }
             "-unormal" => { a.untracked = .Folders }
             "--untracked-files" => { a.untracked = match inside ?? "" { "no" => .None, "all" => .Files, "normal" => .Folders, _ => fail bgit.bad_args("$w needs no, normal or all after =") } }
-            "-n" => { a.limit = number(value, w)? }
+            "--limit" => { a.limit = number(value, w)? }
             "--only" => { a.only = number(value, w)? }
             "--seed" => { a.seed = number(value, w)? }
             "--rounds" => { a.rounds = number(value, w)? }
@@ -404,6 +406,7 @@ fn parse_flags(list: Vec<str>, lock_fence: bool) -> Args fails { bgit.GitError }
     if a.messages.len() > 0 && !(a.file is .None) { fail bgit.bad_args("-m and -F exclude each other: give the message once") }
     let paths = " status add log diff diff-stat changed-files ".contains(" $cmd ")
     if a.paths.len() > 0 && !paths { fail bgit.bad_args("$cmd takes no paths behind -- (\"${a.paths[0]}\")") }
+    if cmd == "diff" && seen.contains("--stat") { a.words[0] = "diff-stat" }
     a
 }
 
@@ -436,6 +439,26 @@ test "each command has its own flags" {
         ("nonsense", "nonsense"), ("commit --force -m x", "--force"), ("commit --push -m x", "--push"), ("show HEAD -- x", "--")] {
         let said = refusal([x.clone() for x in line.split(" ")])
         assert said.contains(flag) && said != "another code"
+    }
+}
+
+test "log limits and diff stats share their original commands" {
+    for line in ["log -n 5", "log --limit 5", "log --limit=5", "--limit 5 log"] {
+        let a = parse(line.split(" "))?
+        assert a.limit == 5 && a.words == ["log"]
+    }
+    for line in ["log --limit", "log --limit=", "log --limit -1", "log --limit=x", "log --limit 1 --limit=2", "log -n 1 --limit 2", "add --limit 5"] {
+        assert refusal(line.split(" ")).contains("--limit")
+    }
+    assert refusal(["log", "--limit=5", "-n", "2"]).contains("-n")
+    assert parse(["diff", "--stat"])?.words == ["diff-stat"]
+    let staged = parse(["diff", "--stat", "--cached"])?
+    assert staged.cached && staged.words == ["diff-stat"]
+    let stats = parse(["diff", "--stat", "--json", "a", "b", "--", "src"])?
+    assert stats.json && stats.words == ["diff-stat", "a", "b"] && stats.paths == ["src"]
+    assert parse(["diff", "--", "--stat"])?.words == ["diff"]
+    for line in ["diff --stat --stat", "diff --stat=yes", "diff-stat --stat", "log --stat"] {
+        assert refusal(line.split(" ")).contains("--stat")
     }
 }
 

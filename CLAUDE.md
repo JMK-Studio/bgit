@@ -18,3 +18,5 @@
    `--verify --quiet`); exit code 2 with nothing on standard output means that the caller has to ask Git. `init` never writes over
    what is there. Check 27 compares both with Git.
 9. `main` records each call with `btelemetry`. Pass it only the names that `label` gives, and keep it out of the library and of `--help`.
+10. Since `2.5.3`, `log --limit N` and `log --limit=N` share the single `-n N` count. `diff --stat` uses `diff-stat`
+    for both text and JSON. Keep these aliases in check 24.

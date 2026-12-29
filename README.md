@@ -10,7 +10,8 @@ blood build --release -o ./bgit
 ./bgit status
 ./bgit add src/app.blood
 ./bgit commit -m "Fix the parser"
-./bgit log -n 20 main..topic
+./bgit log --limit 20 main..topic
+./bgit diff --stat --cached --json
 ./bgit merge-tree main topic --json
 ./bgit torture-check --all
 ```
@@ -29,10 +30,10 @@ Set `BGIT_LOCK_FENCE=1` in the environment to disable `--no-fence` for every CLI
 | `status [-uno\|-unormal\|-uall]` | `git status --porcelain --branch --no-renames` |
 | `add <path>... \| -A \| -u` `[-f] [-n] [-v]` | `git add` |
 | `commit -m <message> \| -F <file> [--amend] [--no-edit] [--allow-empty] [--author <who>] [--date <when>] [-q]` | `git commit --no-verify`, also to finish a merge; no other hook runs either |
-| `log [-n <count>] [<rev>\|<base>..<tip>]` | `git log`: id, date, author and subject with tabs between them |
+| `log [-n <count>\|--limit <count>] [<rev>\|<base>..<tip>]` | `git log`: id, date, author and subject with tabs between them |
 | `show <rev>`, `show <rev>:<path>` | `git show`; a merge is compared with its first parent |
 | `diff [--cached] [<rev>\|<a> <b>\|<a>..<b>\|<a>...<b>]` | `git diff --no-renames --full-index` |
-| `diff-stat` (as `diff`) | `git diff --no-renames --numstat` |
+| `diff-stat` or `diff --stat` (same arguments as `diff`) | `git diff --no-renames --numstat` |
 | `changed-files` (as `diff`) | `git diff --no-renames --name-status` |
 | `refs [<folder>]` | `git show-ref` |
 | `rev-parse [<flag>...] [<rev>...]` | `git rev-parse`, for the flags and revisions below |
@@ -40,6 +41,9 @@ Set `BGIT_LOCK_FENCE=1` in the environment to disable `--no-fence` for every CLI
 | `merge-tree [--allow-unrelated-histories] [<base>] <ours> <theirs>` | `git merge-tree --write-tree -X no-renames`: the tree, then a kind and a path for each conflict |
 | `torture-check [--all] [--only <n>] [--seed <n>] [--rounds <n>]` | the 27 checks below |
 | `call <function> <json>` | what a `.bext` extension answers |
+
+`log -n 5`, `log --limit 5` and `log --limit=5` each show up to five commits. The default is 50.
+Give the count once. Missing, invalid or repeated counts exit 2. `diff --stat` and `diff-stat` share text and JSON output.
 
 `bgit <command> --help` has the flags, the JSON fields and an example of each command. Help and version requests still
 check for unknown and repeated flags. When opening a repository, `-C` must name a directory. A file gives exit code 2.
@@ -442,7 +446,7 @@ No check fails for being slow. A child that hangs for two minutes is stopped.
 | 21 | 62 refusals check the exit code, the reason and that no byte changed |
 | 22 | No hook, filter, editor or signer runs, each commit says so, and nothing reaches a remote |
 | 23 | Times, device, inode, owner and size in the index are the ones that Git writes |
-| 24 | `--help` for every command; every wrong command line ends with exit code 2 and shows one that works |
+| 24 | Help for every command, text and JSON parity for `log --limit` and `diff --stat`, exit 2 and a working example for bad arguments |
 | 25 | `commit` in an unfinished `git merge`, 35 kinds and random ones, also in linked worktrees and with `-F`: Git's parents, trees, messages and logs, nothing left of the merge, and `git fsck --full --strict` on both sides |
 | 26 | Telemetry on and off: the same answers and exit codes, one line for each call without a word of the user, none when it is off, and a log that cannot be written changes nothing |
 | 27 | `rev-parse` in 18 folders (subfolders, worktrees, bare, detached, no commit, submodule): Git's output, messages and exit codes, also with 17,000 packed objects and with settings. `init`: every file, folder and mode as Git leaves them, again in the same place, with `git fsck --full --strict`, `add` and `commit`; eight at once; refusals change nothing |

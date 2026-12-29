@@ -58,6 +58,8 @@ The public API and every difference from Git stand in [README.md](README.md). Ch
   from Git's configuration; bgit never makes one up. Do not add a way to push or to move a ref by force.
 - **Every wrong word on the command line ends with exit code 2**, names the word and shows a command that works. A new flag stands in
   `COMMANDS` (`cli/args.blood`) with its help. Never ignore a flag.
+- Keep `log -n`, `--limit N` and `--limit=N` on one count and duplicate check. Route `diff --stat` to `diff-stat`
+  after flag validation. Check 24 compares both forms in text and JSON.
 - **`commit` finishes a merge natively (since 2.5.1).** The parents are HEAD, then `MERGE_HEAD` in its order, less the ones that another
   parent reaches (`reduce_heads`; `MERGE_MODE=no-ff` keeps all). The merge state lies in the worktree's own Git folder
   (`place.gitdir`), never in `place.common`. Clear it only after the branch has moved, `MERGE_HEAD` first. Without `-m` or `-F`,
