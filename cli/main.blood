@@ -8,10 +8,10 @@ pub struct Output { pub text: std.bytes.Bytes, pub code: u8 }
 /// The two sides that `diff` and its like compare.
 fn range(a: Args) -> bgit.Range fails { bgit.GitError } {
     let n = a.words.len() - 1
-    if a.cached { if n > 0 { fail bgit.bad_args("--cached compares with HEAD and takes no revision") }; return .Staged }
+    if a.cached { if n > 0 { fail bgit.bad_args("--cached compares with HEAD and takes no revision (\"${a.words[1]}\")") }; return .Staged }
     if n == 0 { return .Checkout }
     if n == 2 { return .Between { from: a.words[1].clone(), to: a.words[2].clone() } }
-    if n > 2 { fail bgit.bad_args("there are too many revisions; put paths behind --") }
+    if n > 2 { fail bgit.bad_args("unexpected third revision \"${a.words[3]}\". Put paths behind --") }
     let w = a.words[1].clone()
     let at = w.find("..") ?? return .Since { rev: w }
     let three = w[at..].starts_with("...")
@@ -43,7 +43,7 @@ fn answer(mut r: bgit.Repo, a: Args) -> Output needs { std.sys.Fs } fails { bgit
             if at < a.words[1].len() {
                 o.base = .Some(if at == 0 { "HEAD" } else { a.words[1][..at].clone() })
                 let to: str = a.words[1][at + 2..].clone()
-                if to.starts_with(".") { fail bgit.bad_args("log takes <base>..<tip>") }
+                if to.starts_with(".") { fail bgit.bad_args("invalid log range \"${a.words[1]}\". Use <base>..<tip>") }
                 if to.len() > 0 { o.tip = to }
             } else { o.tip = a.words[1].clone() }
         }
@@ -97,7 +97,7 @@ fn settings() -> str needs { std.sys.Env } {
 
 fn opened(a: Args, settings: str) -> bgit.Repo needs { std.sys.Fs } fails { bgit.GitError } {
     // `open` looks in the folders above, so a misspelled folder would get the answer of another repository.
-    if bgit.disk.look(bgit.disk.followed(a.dir)) is .None { fail bgit.not_found("-C names no folder: ${a.dir}") }
+    if !bgit.disk.is_dir(bgit.disk.followed(a.dir)) { fail bgit.not_found("-C names no folder: ${a.dir}") }
     bgit.open(a.dir, bgit.Options { settings: settings.clone(), fence: if a.fence { .Some(bsafe.fence.FencePolicy {}) } else { .None } }) catch {
         bgit.GitError { code, message } => fail bgit.GitError { code, message: if code == .NotFound { "$message: ${a.dir}" } else { message } }
     }
@@ -277,6 +277,7 @@ fn act(a: Args, from: u64) -> Output needs { std.sys.Clock, std.sys.Env, std.sys
     match a.words[0] {
         "version" => plain("bgit $VERSION\n", 0),
         "help" => {
+            words(a, 0, 1)?
             let of: str = if a.words.len() > 1 { a.words[1] } else { "" }
             if of != "" && command(of) is .None { fail bgit.bad_args("there is no command $of") }
             plain(help(of), 0)
@@ -315,8 +316,12 @@ pub fn run(list: Vec<str>) -> (Output, str) needs { std.sys.Clock, std.sys.Env, 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, HostSystem } {
         let list = std.os.args()
-        let (out, wrong) = if named(list) == "torture-check" && !list.contains("--help") && !list.contains("-h") {
-            try { let a = parse(list)?; (bgit.cli.torture.run(a)?, "") } catch { bgit.GitError { code, message } => failed(list, code, message) }
+        let (out, wrong) = if named(list) == "torture-check" {
+            try {
+                let a = parse(list)?
+                if a.words[0] == "torture-check" { words(a, 0, 0)?; (bgit.cli.torture.run(a)?, "") }
+                else { (act(a, std.perf.now_ns())?, "") }
+            } catch { bgit.GitError { code, message } => failed(list, code, message) }
         } else { run(list) }
         if wrong.len() > 0 { std.sys.Stdio.eprintln(wrong) }
         // A reader that has gone away (`bgit log | head`) is no failure of the answer.

@@ -39,7 +39,7 @@ The public API and every difference from Git stand in [README.md](README.md). Ch
 
 - **Stock Git is the judge.** A new answer gets a comparison in `cli/torture.blood`. What writes gets a case in
   `cli/torture_write.blood`: Git and bgit do the same work in twin repositories, and the ids have to be the same. Compare with Git's
-  global configuration masked.
+  global configuration masked. Require a successful `git fsck --full --strict` on both sides of each write comparison.
 - **Fail closed.** What bgit cannot read as Git would is a typed error, never a guess. Damage is `Corrupt`, a way out of the
   repository is `Refused`, a feature that is missing is `Unsupported`.
 - Every file of the Git folder is opened through `bgit.disk`, and every file of the checkout through `bsafe.pinned`. One exception:
@@ -47,7 +47,8 @@ The public API and every difference from Git stand in [README.md](README.md). Ch
 - Whatever gives file content away or stages it asks `barred` first.
 - **A write is all or nothing.** Take the lock, ask everything that could refuse, write every file under another name, `settle`
   (sync all, then rename the objects), `land` the lock last. A failure calls `abandon` and `drop`. A lock that exists is an error:
-  never wait for it and never remove it.
+  never wait for it and never remove it. Verify changed blobs before building a commit. Lock the worktree's HEAD as well as
+  the shared branch when committing on a branch.
 - **bgit runs no hook and no filter, and cannot push.** `commit --help` and each commit say which hooks were skipped. The author comes
   from Git's configuration; bgit never makes one up. Do not add a way to push or to move a ref by force.
 - **Every wrong word on the command line ends with exit code 2**, names the word and shows a command that works. A new flag stands in

@@ -10,7 +10,7 @@ if [ "$2" = g ]; then T=git; else T="$BGIT"; fi
 t() { if "$T" "$@" >/dev/null 2>&1; then echo "ok $1"; else echo "no $1"; fi; }
 base() { git init -q -b main w; cd w; mkdir -p d/e src; echo 1 > a; echo 2 > b; echo 3 > d/c; echo 4 > d/e/f; echo run > run.sh; chmod +x run.sh; ln -s a link; echo int > src/x.c; git add .; git commit -qm base; }
 unmerged() { base; git checkout -q -b s; echo s > a; echo s > new; git rm -q b; git add .; git commit -qm s; git checkout -q main; echo m > a; echo m > new; echo m >> b; git add .; git commit -qm m; git merge -q s >/dev/null 2>&1 || :; }
-state() { gd=$(git rev-parse --absolute-git-dir); cd "$(git rev-parse --show-toplevel)"; git ls-files -s; git ls-files -v; echo '-- status'; git status --porcelain --branch; echo '-- fsck'; git fsck --full --strict --no-dangling 2>&1 || :; echo '-- tree'; git write-tree 2>&1 || :
+state() { gd=$(git rev-parse --absolute-git-dir); cd "$(git rev-parse --show-toplevel)"; git ls-files -s; git ls-files -v; echo '-- status'; git status --porcelain --branch; echo '-- fsck'; git fsck --full --strict --no-dangling || exit 1; echo '-- tree'; git write-tree 2>&1 || :
 echo '-- refs'; git for-each-ref; cat "$gd/HEAD"; echo '-- commits'; git log --all --format=raw; echo '-- logs'; cat "$gd/logs/HEAD" 2>/dev/null || :; for r in $(git for-each-ref --format='%(refname)' refs/heads); do echo "$r"; cat "$(git rev-parse --git-common-dir)/logs/$r" 2>/dev/null || echo none; done
 echo '-- left'; ls "$gd" | grep -E 'SQUASH|MERGE|lock' || :; git diff --no-renames --full-index; git diff --cached --no-renames --full-index; }
 mkdir -p "$1/$2"; cd "$1/$2"
@@ -108,7 +108,8 @@ fn adding(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Fs, std.sys.P
 
 // ---- 16: commit ---------------------------------------------------------------------------------------------------------------
 
-const COMMIT: [(str, str); 36] = [
+const COMMIT: [(str, str); 37] = [
+    ("prefixes around a directory", r#"base; mkdir foo; echo a > foo/a; echo b > foo/bar; echo c > foo-bar; echo d > foo.txt; echo e > foo0; t add -A; t commit -m prefixes; echo f >> foo/a; t add foo/a; t commit -m nested"#),
     ("the first commit", r#"git init -q -b main w; cd w; mkdir -p foo x/y/z; echo a > foo/bar; echo b > foo-bar; echo c > foo0; echo d > foo.c; : > empty; ln -s foo l; echo x > run; chmod +x run; echo z > x/y/z/f; t add -A; t commit -m one"#),
     ("one after the other", r#"base; for i in 1 2 3; do echo $i >> a; echo $i > d/e/n$i; mkdir -p "p$i/q"; echo $i > "p$i/q/f"; t add -A; t commit -m "commit $i"; done; mv d ../d; t add -u; t commit -m gone"#),
     ("everything deleted", r#"base; git rm -rq .; t commit -m gone; echo n > n; t add n; t commit -m back"#),
@@ -211,7 +212,10 @@ fn worktrees(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Fs, std.sy
     all_twins(l, SIDES)?
     // The lock of one worktree does not stop another one, and the shared folder gets no index of its own.
     let _ = bgit.cli.lab.sh(l, r#"mkdir k; cd k; git init -q -b main w; cd w; echo 1 > a; git add a; git commit -qm a; git worktree add -q ../side -b side; echo x >> ../side/a; echo x >> a
-: > .git/index.lock; "$BGIT" -C ../side add a; "$BGIT" -C ../side commit -q -m side; ! "$BGIT" add a 2>/dev/null; mv .git/index.lock ../old; "$BGIT" add a; "$BGIT" commit -q -m main; : > .git/worktrees/side/index.lock; ! "$BGIT" -C ../side add a 2>/dev/null; test -z "$(git fsck --full --strict)""#, [])?
+: > .git/index.lock; : > .git/HEAD.lock; "$BGIT" -C ../side add a; "$BGIT" -C ../side commit -q -m side
+test -f .git/HEAD.lock; mv .git/HEAD.lock ../head; test -f .git/worktrees/side/index; test ! -d .git/worktrees/side/objects
+test "$(cat .git/worktrees/side/HEAD)" = "ref: refs/heads/side"; test "$(cat .git/refs/heads/side)" = "$(git -C ../side rev-parse HEAD)"
+! "$BGIT" add a 2>/dev/null; mv .git/index.lock ../old; "$BGIT" add a; "$BGIT" commit -q -m main; : > .git/worktrees/side/index.lock; ! "$BGIT" -C ../side add a 2>/dev/null; git fsck --full --strict"#, [])?
     "${SIDES.len()} layouts of worktrees committed in: ids, HEADs, indexes and logs are git's, and one worktree's lock leaves the others free"
 }
 
@@ -219,7 +223,7 @@ fn worktrees(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Fs, std.sy
 
 fn locks(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Process } fails { bgit.cli.lab.Broken } {
     let _ = bgit.cli.lab.sh(l, "git init -q -b main w; cd w; echo 1 > a; git add a; git commit -qm a; echo x >> a; git add a; echo y >> a", [])?
-    for (path, words) in [("index", "add a"), ("index", "commit -m x"), ("refs/heads/main", "commit -m x")] {
+    for (path, words) in [("index", "add a"), ("index", "commit -m x"), ("HEAD", "commit -m x"), ("refs/heads/main", "commit -m x")] {
         let _ = bgit.cli.lab.sh(l, "echo theirs > \"w/.git/$$1.lock\"", [path.clone()])?
         let before = bgit.cli.lab.sums(l, "w")?
         let (code, out, wrong) = bgit.cli.lab.tool(l, "w", words.split(" "))?
@@ -233,10 +237,10 @@ for i in 1 2 3 4 5 6 7 8; do echo $i > f$i; done
 for i in 1 2 3 4 5 6 7 8; do ( while :; do if [ $i -gt 6 ]; then git add f$i 2>/dev/null && break; else c=0; "$BGIT" add f$i 2>/dev/null || c=$?; echo $c >> ../codes; [ $c = 0 ] && break; fi; done ) & done; wait
 test "$(git ls-files | wc -l | tr -d ' ')" = 8; "$BGIT" commit -q -m all; test -z "$(git status --porcelain)"
 for i in 1 2 3 4 5 6 7 8; do ( while :; do c=0; "$BGIT" commit -q --allow-empty -m "c$i" 2>/dev/null || c=$?; echo $c >> ../codes; [ $c = 0 ] && break; done ) & done; wait
-test "$(git log --format=%s | wc -l | tr -d ' ')" = 10; test "$(git log --format=%s | sort -u | wc -l | tr -d ' ')" = 10; test "$(git log --merges --oneline)" = ''; test "$(wc -l < .git/logs/HEAD | tr -d ' ')" = 10; test -z "$(git fsck --full --strict)"; test ! -e .git/index.lock
+test "$(git log --format=%s | wc -l | tr -d ' ')" = 10; test "$(git log --format=%s | sort -u | wc -l | tr -d ' ')" = 10; test "$(git log --merges --oneline)" = ''; test "$(wc -l < .git/logs/HEAD | tr -d ' ')" = 10; git fsck --full --strict; test ! -e .git/index.lock; test ! -e .git/HEAD.lock
 sort -u ../codes | tr '\n' ' '"#, [])?
     need(codes == "0 " || codes == "0 4 ", "the exit codes of the race are $codes")?
-    "a held index.lock or branch lock ends with exit code 4 and changes no byte; 16 writers at once lose nothing"
+    "a held index.lock, HEAD.lock or branch lock ends with exit code 4 and changes no byte; 16 writers at once lose nothing"
 }
 
 // ---- 20: the fence of add ---------------------------------------------------------------------------------------------------------------
@@ -269,7 +273,10 @@ for f in .env d/.env.local id_rsa d/key.pem credentials.json; do echo SECRET > "
 // ---- 21: refusals -------------------------------------------------------------------------------------------------------------------------
 
 /// How the repository is made, what bgit is told, its exit code, and a part of its message. Nothing may change.
-const REFUSED: [(str, str, u8, str); 33] = [
+const REFUSED: [(str, str, u8, str); 36] = [
+    ("echo x >> a; git add a", "-C a commit -m x", 2, "-C names no folder: a"),
+    (r#"git update-index --add --cacheinfo "100644,$(git rev-parse HEAD),wrong""#, "commit -m x", 4, "wrong"),
+    (r#"git update-index --add --cacheinfo "120000,$(git rev-parse HEAD^{tree}),bad-link""#, "commit -m x", 4, "bad-link"),
     ("echo x >> a", "commit -m x", 3, "nothing is staged"),
     ("git checkout -q -b s; echo s > a; git commit -qam s; git checkout -q main; echo m > a; git commit -qam m; git merge -q s >/dev/null 2>&1 || :", "commit -m x", 3, "not finished"),
     ("git checkout -q -b s; echo s > a; git commit -qam s; git checkout -q main; echo m > a; git commit -qam m; git merge -q s >/dev/null 2>&1 || :; mv .git/MERGE_HEAD ..", "commit -m x", 3, "in dispute, first a"),
@@ -396,7 +403,8 @@ fn command_line(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Process
     let (_, commit, _) = bgit.cli.lab.tool(l, ".", ["commit", "--help"])?
     need(commit.contains("NO HOOK RUNS") && commit.contains("cannot push") && commit.contains("The author is the one that Git's configuration sets"), "commit --help says: $commit")?
     // What is not there never ends with 0.
-    for (line, part) in [("status -- nosuch", "nosuch"), ("log nosuch", "nosuch"), ("log -- nosuch", "nosuch"), ("log main..nosuch", "nosuch"), ("show nosuch", "nosuch"), ("show HEAD:nosuch", "nosuch"), ("diff nosuch", "nosuch"), ("diff -- nosuch", "nosuch"), ("diff-stat HEAD -- nosuch", "nosuch"),
+    for (line, part) in [("status --help --bogus", "--bogus"), ("--version --bogus", "--bogus"), ("status --help -h", "-h"), ("--version -V", "-V"), ("help add extra", "extra"), ("torture-check extra", "extra"), ("refs typo", "typo"), ("diff HEAD HEAD extra", "extra"),
+        ("status --untracked-files=typo", "typo"), ("-C README.md status", "README.md"), ("status -- nosuch", "nosuch"), ("log nosuch", "nosuch"), ("log -- nosuch", "nosuch"), ("log main..nosuch", "nosuch"), ("show nosuch", "nosuch"), ("show HEAD:nosuch", "nosuch"), ("diff nosuch", "nosuch"), ("diff -- nosuch", "nosuch"), ("diff-stat HEAD -- nosuch", "nosuch"),
         ("changed-files nosuch HEAD", "nosuch"), ("refs refs/nosuch", "nosuch"), ("merge-base main nosuch", "nosuch"), ("merge-base main", "merge-base"), ("merge-tree main", "merge-tree"), ("merge-tree nosuch main", "nosuch"), ("add nosuch", "nosuch"), ("add", "nothing is named"),
         ("commit", "-m"), ("nosuch", "nosuch"), ("status extra", "extra"), ("log -n x", "x"), ("log -n", "-n"), ("status -uno -uall", "-uall"), ("diff --cached --staged", "--staged"), ("add -A --all", "--all"), ("commit --amend --amend -m x", "--amend"), ("-C nosuch status", "nosuch"),
         ("torture-check --only 99", "checks"), ("help nosuch", "nosuch"), ("", "no command"), ("call log", "call")] {

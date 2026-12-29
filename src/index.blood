@@ -59,8 +59,27 @@ pub fn Index.path(ix: Index, i: u64) -> view str from { ix } { ix.names[ix.rows[
 
 fn broken() -> bgit.GitError { bgit.corrupt("the index is not in Git's form") }
 
-/// Whether a path of an unfinished merge is `path` or lies below it.
-pub fn Index.disputed(ix: Index, path: str) -> bool { for c in ix.conflicts { if bgit.util.inside(c.path, path) { return true } }; false }
+/// First conflict at or after this name. The parser checks the order of all stages.
+pub fn Index.conflict_before(ix: Index, path: str) -> u64 {
+    let lo: u64 = 0
+    let hi = ix.conflicts.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if std.text.cmp(ix.conflicts[mid].path, path) is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Search separately for the file and its descendants. Names like foo-bar can stand between foo and foo/bar.
+pub fn Index.disputed(ix: Index, path: str) -> bool {
+    if ix.conflicts.len() == 0 { return false }
+    if path.len() == 0 { return true }
+    let i = ix.conflict_before(path)
+    if i == ix.conflicts.len() { return false }
+    if ix.conflicts[i].path == path { return true }
+    let j = ix.conflict_before("$path/")
+    j < ix.conflicts.len() && bgit.util.inside(ix.conflicts[j].path, path)
+}
 
 /// The offset encoding of version 4.
 fn varint(b: [u8], mut at: u64) -> u64 fails { bgit.GitError } {
@@ -148,8 +167,9 @@ pub fn parse(b: [u8], mut ix: Index) fails { bgit.GitError } {
         let flags = std.bytes.load_u16_be(b, at + 60).to_u32()
         let stage = (flags >> 12) & 3
         let wide: u64 = if flags & EXTENDED != 0 { 2 } else { 0 }
-        if wide > 0 && version < 3 { fail broken() }
+        if wide > 0 && (version < 3 || end - at < 64) { fail broken() }
         let more = if wide > 0 { std.bytes.load_u16_be(b, at + 62).to_u32() } else { 0 }
+        if more & (SKIP | INTENT) != more { fail broken() }
         let mode = mode_of(bgit.util.be32(b, at + 24)?)?
         let head = at
         let start = at + 62 + wide
@@ -169,9 +189,12 @@ pub fn parse(b: [u8], mut ix: Index) fails { bgit.GitError } {
             if stop >= end { fail broken() }
             names.push_bytes(b[start..stop])
             at += (62 + wide + (stop - start) + 8) / 8 * 8
+            if at > end { fail broken() }
+            for byte in b[stop..at] { if byte != 0 { fail broken() } }
         }
         let to = names.len()
         if to == from || to > 4000000000 { fail broken() }
+        if (flags & 4095).to_u64() != std.num.min(to - from, 4095) { fail broken() }
         if !inner(names[from..to]) { fail bgit.refused("the index names a path outside the checkout or inside the Git folder") }
         // Git wants strictly ascending names; only the stages of a merge share one.
         if n > 0 {
@@ -368,7 +391,7 @@ priv fn file(version: u32, entries: Vec<(str, u32, u32)>, extra: [u8]) -> std.by
     for e in entries {
         if version == 4 {
             // Strip the whole last name: the simplest valid prefix.
-            let whole = entry("", e.1, e.2)
+            let whole = entry("", e.1, e.2 | e.0.len().to_u32())
             b.push_bytes(whole)
             b.push_byte(last.len().to_u8())
             b.push_str(e.0)
@@ -428,6 +451,22 @@ test "unfinished merges and skipped files"  {
     assert ix.rows.len() == 2 && ix.path(1) == "c" && ix.rows[1].skip && !ix.rows[0].skip
     assert ix.conflicts.len() == 2 && ix.conflicts[0].path == "b" && ix.conflicts[0].stages[0].mode != 0 && ix.conflicts[0].stages[1].mode == 0 && ix.conflicts[0].stages[2].mode != 0
     assert ix.disputed("d") && ix.disputed("b") && !ix.disputed("a")
+}
+
+test "conflict insertion points and directory prefixes" {
+    let ix = index()
+    parse(file(2, [("foo-bar", 33188, 4096), ("foo.txt", 33188, 8192), ("foo/a", 33188, 12288), ("z", 33188, 4096)], b""), mut ix)?
+    assert ix.disputed("") && ix.disputed("foo") && ix.disputed("foo/a") && ix.disputed("z")
+    assert !ix.disputed("fo") && !ix.disputed("foo/b") && !ix.disputed("zz")
+    assert ix.conflict_before("foo") == 0 && ix.conflict_before("foo/") == 2 && ix.conflict_before("zz") == 4
+}
+
+test "index padding cannot extend into the checksum" {
+    let ix = index()
+    let f = file(2, [("abc", 33188, 0)], b"")
+    assert try { parse(f.view_of()[..f.len() - 1], mut ix)?; false } catch { bgit.GitError { code, .. } => code == .Corrupt }
+    let wrong = file(2, [("abc", 33188, 4)], b"")
+    assert try { parse(wrong, mut ix)?; false } catch { bgit.GitError { code, .. } => code == .Corrupt }
 }
 
 test "the cache tree" {

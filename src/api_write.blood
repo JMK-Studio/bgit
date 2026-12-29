@@ -386,9 +386,11 @@ fn recorded(mut r: Repo, o: CommitOptions) -> Committed needs { std.sys.Fs, Syst
         fail refused(if o.amend { "without its changes the amended commit would be empty (--allow-empty makes it all the same)" } else { "nothing is staged: the index is the same as HEAD (stage files with bgit add; --allow-empty commits all the same)" })
     }
     let news: Set<str> = Set.new()
+    let verified: Set<bgit.util.Oid> = Set.new()
     for c in list2 {
         bgit.stage.above(c.path, mut news)
-        if c.new.mode != 0 && c.new.mode != bgit.tree.GITLINK && c.new.oid != c.old.oid && !r.store.has(c.new.oid)? { fail corrupt("the index names an object that the repository does not have: ${c.path}") }
+        if c.new.mode == 0 || c.new.mode == bgit.tree.GITLINK || !verified.insert(c.new.oid) { continue }
+        if r.store.stored(c.new.oid, mut raw)? != bgit.odb.BLOB { fail corrupt("the index names a missing object or a non-blob for ${c.path}") }
     }
     let extra: str = if old is .Some(x) { bgit.util.text(x.extra) } else { "" }
     let kind: str = if o.amend { " (amend)" } else if parents.len() == 0 { " (initial)" } else { "" }
@@ -430,6 +432,10 @@ fn moved(mut r: Repo, mut w: bgit.write.Objects, head: bgit.refs.Head, oid: bgit
         while up.len() > 10 { if r.refs.get(up)? is .Some(_) { fail refused("the branch $up is in the way of $name") }; up = bgit.util.dir(up).to_owned() }
         if r.refs.all(name)?.len() > 0 { fail refused("there are branches below $name") }
     }
+    // Keep HEAD on the same branch through the final rename. A detached HEAD is itself the ref locked below.
+    let guard: Option<bgit.write.Lock> = .None
+    if head.branch is .Some(_) { guard = .Some(bgit.write.lock("${r.place.gitdir}/HEAD", "HEAD")?) }
+    defer release(guard)
     let lock = bgit.write.ref_lock(base, name)?
     try {
         let now = r.refs.head()?
@@ -449,3 +455,5 @@ fn moved(mut r: Repo, mut w: bgit.write.Objects, head: bgit.refs.Head, oid: bgit
         if still { lock.drop() } else { lock.land()? }
     } catch { GitError { code, message } => { lock.drop(); fail GitError { code, message } } }
 }
+
+fn release(guard: Option<bgit.write.Lock>) needs { std.sys.Fs } { if guard is .Some(l) { l.drop() } }

@@ -741,7 +741,7 @@ fn check(n: u64, l: bgit.cli.lab.Lab) -> str needs { std.sys.Clock, std.sys.Env,
 struct Line { n: u64, ok: bool, note: str, ms: u64 }
 
 pub fn run(a: bgit.cli.Args) -> bgit.cli.Output needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { bgit.GitError } {
-    if a.only > NAMES.len() { fail bgit.bad_args("there are ${NAMES.len()} checks") }
+    if a.only > NAMES.len() { fail bgit.bad_args("--only ${a.only} is out of range. There are ${NAMES.len()} checks") }
     let base = std.sys.Fs.resolve(std.sys.temp_dir()) catch { std.sys.IoError { .. } => fail bgit.io("there is no folder for temporary files") }
     let top = "$base/bgit-torture-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
     std.sys.Fs.create_dir(top) catch { std.sys.IoError { .. } => fail bgit.io("cannot make $top") }

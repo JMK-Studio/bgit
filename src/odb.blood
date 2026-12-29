@@ -527,6 +527,11 @@ pub fn Store.read(mut s: Store, name: bgit.util.Oid, mut out: Vec<u8>) -> u8 nee
     if o == EMPTY_BLOB { out.clear(); return BLOB }
     let kept = s.ids.get(o, mut out)
     if kept != 0 { return kept }
+    s.stored(o, mut out)?
+}
+
+/// Read and verify the actual object. A commit must not rely on an in-memory merge, a replacement or a virtual empty blob.
+pub fn Store.stored(mut s: Store, o: bgit.util.Oid, mut out: Vec<u8>) -> u8 needs { std.sys.Fs } fails { bgit.GitError } {
     if s.dirs.len() == 0 { let _ = s.scan()? }
     for _ in 0u64..64 {
         let got: Option<u8> = try { Option.Some(proven(mut s, o, mut out)?) } catch { bgit.GitError { code, message } => {

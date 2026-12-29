@@ -9,6 +9,7 @@ const USAGE: str = "Use this instead of git for status, add, commit, log, show, 
 Example: bgit add src/app.blood && bgit commit -m \"Fix the parser\" --json
 
 bgit 2.5.0 reads and writes the repository itself. It never starts git, a hook or a filter, and it cannot push.
+Commit hooks are skipped. Run their checks yourself.
 
 Usage: bgit [-C <dir>] [--json] [--no-fence] <command> [arguments] [-- <path>...]
 
@@ -101,7 +102,7 @@ more, --author most). bgit never makes one up: without a name and an address it 
 JSON: commit, tree, branch, parent, files_staged, author, subject, hooks_run (always false),
 hooks_skipped[], elapsed_us
 Exit codes: 0 done; 2 a bad flag, no message, no author; 3 nothing staged, paths in dispute, an unfinished
-merge; 4 index.lock is held, or a setting that bgit does not follow
+merge; 4 index.lock, HEAD.lock or a branch lock is held, a staged blob is invalid, or a setting is unsupported
 Example: bgit commit -m \"Fix the parser\" -m \"It dropped the last token.\" --json
 " },
     Command { name: "log", flags: "-n=", example: "bgit log -n 20", help: "bgit log [-n <count>] [<rev>|<base>..<tip>] [-- <path>...]
@@ -216,6 +217,7 @@ fn known(cmd: str, w: str) -> (str, Option<str>) {
     }
     if w == "--staged" { return ("--cached", .None) }
     if w == "-h" { return ("--help", .None) }
+    if w == "-V" { return ("--version", .None) }
     if w.starts_with("--") { let at = w.find("=") ?? return (w.clone(), .None); return (w[..at].clone(), .Some(w[at + 1..].clone())) }
     (w.clone(), .None)
 }
@@ -250,8 +252,12 @@ pub fn parse(list: Vec<str>) -> Args fails { bgit.GitError } {
         if w == "--" { while i < list.len() { a.paths.push(list[i].clone()); i += 1 }; break }
         if !w.starts_with("-") || w == "-" { a.words.push(w); continue }
         let (flag, inside) = known(cmd, w)
-        if flag == "--help" { if inside is .None { a.words = if cmd == "" || cmd == "help" { ["help"] } else { ["help", cmd.clone()] }; return a } }
-        if flag == "--version" || flag == "-V" { if inside is .None { a.words = ["version"]; return a } }
+        // Validate the entire line before printing help or the version.
+        if flag == "--help" || flag == "--version" {
+            if !(inside is .None) { fail bgit.bad_args("$w takes no value") }
+            if !seen.insert(flag.clone()) { fail bgit.bad_args("the flag $w stands there twice") }
+            continue
+        }
         let takes = flag == "-C" || own.contains(" $flag= ")
         let plain = flag == "--json" || flag == "--no-fence" || own.contains(" $flag ")
         if !takes && !plain { fail bgit.bad_args(if c is .None { "there is no flag $w" } else { "$cmd has no flag $w" }) }
@@ -272,7 +278,7 @@ pub fn parse(list: Vec<str>) -> Args fails { bgit.GitError } {
             "-uno" => { a.untracked = .None }
             "-uall" => { a.untracked = .Files }
             "-unormal" => { a.untracked = .Folders }
-            "--untracked-files" => { a.untracked = match inside ?? "" { "no" => .None, "all" => .Files, "normal" => .Folders, _ => fail bgit.bad_args("--untracked-files is no, normal or all") } }
+            "--untracked-files" => { a.untracked = match inside ?? "" { "no" => .None, "all" => .Files, "normal" => .Folders, _ => fail bgit.bad_args("$w needs no, normal or all after =") } }
             "-n" => { a.limit = number(value, w)? }
             "--only" => { a.only = number(value, w)? }
             "--seed" => { a.seed = number(value, w)? }
@@ -293,8 +299,11 @@ pub fn parse(list: Vec<str>) -> Args fails { bgit.GitError } {
         }
     }
     if c is .None && cmd != "" && cmd != "help" { fail bgit.bad_args("there is no command $cmd") }
+    if seen.contains("--help") && seen.contains("--version") { fail bgit.bad_args("--help and --version exclude each other") }
+    if seen.contains("--help") { a.words = if cmd == "" || cmd == "help" { ["help"] } else { ["help", cmd.clone()] }; return a }
+    if seen.contains("--version") { a.words = ["version"]; return a }
     let paths = " status add log diff diff-stat changed-files ".contains(" $cmd ")
-    if a.paths.len() > 0 && !paths { fail bgit.bad_args("$cmd takes no paths behind --") }
+    if a.paths.len() > 0 && !paths { fail bgit.bad_args("$cmd takes no paths behind -- (\"${a.paths[0]}\")") }
     a
 }
 
@@ -324,4 +333,12 @@ test "help for every command" {
         for f in c.flags.split(" ") { if f.len() > 0 && f != "--untracked-files" { assert help(c.name).contains(f.replace("=", "")) } }
     }
     assert help("commit").contains("NO HOOK RUNS") && help("").starts_with("Use this instead")
+}
+
+test "help and version still validate flags" {
+    assert refusal(["status", "--help", "--oops"]).contains("--oops")
+    assert refusal(["--version", "--oops"]).contains("--oops")
+    assert refusal(["--help", "-h"]).contains("-h")
+    assert refusal(["-V", "--version"]).contains("--version")
+    assert parse(["torture-check", "-V"])?.words == ["version"]
 }

@@ -34,7 +34,8 @@ Every command takes `-C <dir>`, `--json`, `--no-fence` and `--help`. Paths stand
 | `torture-check [--all] [--only <n>] [--seed <n>] [--rounds <n>]` | the 24 checks below |
 | `call <function> <json>` | what a `.bext` extension answers |
 
-`bgit <command> --help` has the flags, the JSON fields and an example of each command.
+`bgit <command> --help` has the flags, the JSON fields and an example of each command. Help and version requests still
+check for unknown and repeated flags. When opening a repository, `-C` must name a directory. A file gives exit code 2.
 
 Exit codes: 0 done; 1 no (conflicts, no merge base, a failed check); 2 a bad flag, or a path, revision or repository that does
 not exist; 3 refused (the fence, nothing staged, paths in dispute, ignored files); 4 no answer (`index.lock` is held, a broken
@@ -66,14 +67,19 @@ fails, nothing is staged and no object stays behind.
   and `GIT_AUTHOR_EMAIL`, `author.*`, `user.*`, `EMAIL`; `include` and `includeIf` in the user's files count. Without a name and an
   address there is no commit (exit code 2); bgit makes none up.
 - **There is no push**, so there is no force-push.
-- An empty commit, paths in dispute and an unfinished merge are refused (exit code 3).
+- An empty commit needs `--allow-empty`. Paths in dispute and an unfinished merge always stop a commit (exit code 3).
+  Use `bgit add` to stage a resolution. It uses binary search to find the affected stages even in a large merge.
+- Before writing a tree, bgit reads each distinct changed file or symlink object from the object store and verifies its
+  type and ID. A missing, damaged or non-blob object stops the commit with exit code 4. Submodule entries point to commits
+  in other repositories and are exempt.
 
 JSON: `{"commit","tree","branch","parent","files_staged","author","subject","hooks_run":false,"hooks_skipped":[],"elapsed_us"}`.
 
 ### How a write reaches the disk
 
-`index.lock` and the lock of the branch are made with `O_CREAT|O_EXCL`. A lock that exists is an error at once (exit code 4): bgit
-neither waits nor removes it. Every new file is written under another name. Then all of them are sent to the disk together
+Both writes take `index.lock`. A commit also takes the worktree's `HEAD.lock` and, on a branch, the shared branch lock.
+This keeps HEAD on that branch through the final rename. The locks use `O_CREAT|O_EXCL`. An existing lock stops the write
+immediately (exit code 4). bgit leaves that lock in place. Every new file is written under another name. Then all of them are sent to the disk together
 (`F_BARRIERFSYNC` on macOS, `fdatasync` on Linux), and only then renamed: objects first, the index or the branch last. A crash
 leaves the old state or the new one.
 
@@ -218,7 +224,7 @@ does that; it writes a new file and renames it. Loose objects and packs may have
   (`status` works), names that are not UTF-8.
 - A separate Git folder needs `core.worktree`. The Git folder and the worktree have to name each other.
 - Git's untracked cache is not used. An index that `add` writes does not have one, and has version 2 or 3, also when it had
-  version 4 before.
+  version 4 before. The reader checks entry lengths, extended flags and padding even when Git skips the checksum.
 - `add` and `commit` fail with `Unsupported` where the configuration sets `core.sharedRepository`, `core.sparseCheckout`,
   `core.safecrlf=true`, `commit.cleanup=strip`, another `i18n.commitEncoding` than UTF-8, or `commit.gpgSign` (`--no-gpg-sign`
   commits without a signature), and where `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` and their like are set.
@@ -325,12 +331,12 @@ No check fails for being slow. A child that hangs for two minutes is stopped.
 | 13 | `conflict-marker-size`: 17 rules, valid and odd, give Git's trees |
 | 14 | Changed files with a backslash in the name: Git's diffs; only fenced names and second hard links are withheld |
 | 15 | `add` and `git add` in twin repositories, 40 kinds of change: the same index, status and diffs |
-| 16 | `commit` and `git commit`, 36 kinds: the same commit ids, refs, logs and `git fsck --full --strict` |
+| 16 | 37 commit cases compare IDs, refs and logs, including file and directory prefixes. Both repositories must pass `git fsck --full --strict` |
 | 17 | Random work staged and committed by both: the same ids |
 | 18 | Commits in linked worktrees, also of a bare repository; the lock of one leaves the others free |
-| 19 | A held `index.lock` or branch lock changes nothing; 16 writers at once, Git among them, lose nothing |
+| 19 | A held `index.lock`, `HEAD.lock` or branch lock stops the write without changes. Concurrent writers preserve all 16 updates |
 | 20 | Secrets are refused by name, withheld by folder and pattern, and in no object |
-| 21 | 36 refusals: the exit code, the reason, and not one changed byte |
+| 21 | 39 refusals check the exit code, the reason and that no byte changed |
 | 22 | No hook, filter, editor or signer runs, each commit says so, and nothing reaches a remote |
 | 23 | Times, device, inode, owner and size in the index are the ones that Git writes |
 | 24 | `--help` for every command; every wrong command line ends with exit code 2 and shows one that works |

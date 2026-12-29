@@ -77,7 +77,7 @@ pub fn Repo.head(mut r: Repo) -> bgit.refs.Head needs { std.sys.Fs } fails { Git
 
 /// Every ref below `folder`: "refs" for all, "refs/heads", "refs/tags". Sorted by name. `peeled` is what an annotated tag leads to.
 pub fn Repo.refs(mut r: Repo, folder: str) -> Vec<bgit.refs.Named> needs { std.sys.Fs } fails { GitError } {
-    if folder != "refs" && (!folder.starts_with("refs/") || !bgit.refs.valid(folder)) { fail bad_args("a folder of refs starts with refs/") }
+    if folder != "refs" && (!folder.starts_with("refs/") || !bgit.refs.valid(folder)) { fail bad_args("invalid ref folder \"$folder\". Use refs/ followed by a valid name") }
     let out = r.refs.all(folder)?
     for i in 0..out.len() { if out[i].loose && out[i].name.starts_with("refs/tags/") { out[i].peeled = bgit.graph.under_tag(mut r.store, out[i].oid)? } }
     out

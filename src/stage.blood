@@ -49,17 +49,21 @@ pub struct Edit {
 
 /// What stands at a path in the index: a row, a path in dispute, or nothing and the place where it would stand.
 pub fn spot(ix: bgit.index.Index, path: str) -> Edit {
-    if ix.find(path) is .Some(i) { return Edit { at: ix.ats[i], end: ix.ends(ix.raw, i), body: std.bytes.Bytes.new(), less: 1, more: 0, news: true } }
     let at = ix.tail.to_u32()
     let next = ix.before(path)
-    if next < ix.rows.len() { at = ix.ats[next] }
-    for c in ix.conflicts {
+    if next < ix.rows.len() {
+        at = ix.ats[next]
+        if ix.path(next) == path { return Edit { at, end: ix.ends(ix.raw, next), body: std.bytes.Bytes.new(), less: 1, more: 0, news: true } }
+    }
+    let pos = ix.conflict_before(path)
+    if pos < ix.conflicts.len() {
+        let c = ix.conflicts[pos]
         if c.path == path {
             let n: u64 = 0
             for e in c.stages { if e.mode != 0 { n += 1 } }
             return Edit { at: c.at, end: c.end, body: std.bytes.Bytes.new(), less: n, more: 0, news: true }
         }
-        if std.text.cmp(c.path, path) is .Greater { if c.at < at { at = c.at }; break }
+        if c.at < at { at = c.at }
     }
     Edit { at, end: at, body: std.bytes.Bytes.new(), less: 0, more: 0, news: true }
 }
