@@ -1,7 +1,7 @@
 namespace bgit.odb
 
 // The object store: loose objects, version 2 pack indexes, the multi-pack-index, and packs with offset and reference
-// deltas. Every object that leaves this file has been hashed: its content is what its id names. Nothing is written; what a
+// deltas. Every object that leaves this file has been hashed: its content is what its id names. It only reads; what a
 // merge makes is kept in memory only.
 
 pub const COMMIT: u8 = 1
@@ -527,6 +527,7 @@ pub fn Store.read(mut s: Store, name: bgit.util.Oid, mut out: Vec<u8>) -> u8 nee
     if o == EMPTY_BLOB { out.clear(); return BLOB }
     let kept = s.ids.get(o, mut out)
     if kept != 0 { return kept }
+    if s.dirs.len() == 0 { let _ = s.scan()? }
     for _ in 0u64..64 {
         let got: Option<u8> = try { Option.Some(proven(mut s, o, mut out)?) } catch { bgit.GitError { code, message } => {
             if s.multis.len_linear() == 0 { fail bgit.GitError { code, message } }
@@ -553,6 +554,31 @@ pub fn Store.want(mut s: Store, o: bgit.util.Oid, kind: u8, mut out: Vec<u8>) ne
     let got = s.read(o, mut out)?
     if got == 0 { fail bad("${o.hex()} is missing") }
     if got != kind { fail bad("${o.hex()} is a ${kind_name(got)}, not a ${kind_name(kind)}") }
+}
+
+/// `want` for an object that is likely to be young, such as the commit of HEAD: the loose files first, then the packs.
+pub fn Store.near(mut s: Store, o: bgit.util.Oid, kind: u8, mut out: Vec<u8>) needs { std.sys.Fs } fails { bgit.GitError } {
+    if s.dirs.len() == 0 { let _ = s.scan()? }
+    for d in s.dirs {
+        if loose_file(d, o)? is .Some(b) {
+            let got = loose(mut s.scratch, b, mut out)?
+            if bgit.util.object_id(kind_name(got), out) != o { fail bad("its content does not match its id (SHA-1 mismatch)") }
+            if got == kind { return }
+        }
+    }
+    s.want(o, kind, mut out)?
+}
+
+/// Whether the repository has an object of this id. Its content is not read.
+pub fn Store.has(mut s: Store, o: bgit.util.Oid) -> bool needs { std.sys.Fs } fails { bgit.GitError } {
+    if o == EMPTY_TREE || o == EMPTY_BLOB { return true }
+    let h = o.hex()
+    for _ in 0u64..64 {
+        for d in s.dirs { if bgit.disk.look("$d/${h[..2]}/${h[2..]}") is .Some(st) { if st.kind is .File && st.len > 0 { return true } } }
+        if !(locate(mut s, o)? is .None) { return true }
+        if !s.scan()? { return false }
+    }
+    fail bgit.busy("the packs kept changing while an object was looked for")
 }
 
 /// Keep an object that only this process knows. Nothing is written.

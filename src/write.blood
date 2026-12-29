@@ -1,0 +1,245 @@
+namespace bgit.write
+
+// Everything that bgit writes to a repository goes through here: lock files that become the file they guard, loose objects,
+// and lines of a reflog. Each file is made under a name of its own (O_EXCL) and renamed into place, so a reader sees the old
+// content or the new one and never a part. No link is followed. Nothing here starts a program: neither git, nor a hook, nor
+// a filter.
+
+/// Lock files, refs and logs before the umask; objects are read-only, as Git makes them.
+const PLAIN: u32 = 438      // 0666
+const OBJECT: u32 = 292     // 0444
+
+fn wrote(what: str, kind: std.sys.IoKind) -> bgit.GitError { bgit.io("cannot write $what: ${kind.message()}") }
+
+fn create(path: str, mode: u32) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)? }
+
+/// Remove a file that bgit made itself. That it is gone already is no failure.
+pub fn discard(path: str) needs { std.sys.Fs } { try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { path: _, kind: _ } => return } }
+
+/// Make the folders of `rel` below `root`, one by one. A link or a file in the place of a folder is refused.
+fn folders(root: str, rel: str, what: str) needs { std.sys.Fs } fails { bgit.GitError } {
+    let b: [u8] = rel
+    let at: u64 = 0
+    while at < b.len() {
+        at = bgit.util.find(b, at, '/')
+        let path = "$root/${rel[..at]}"
+        match bgit.disk.see(path) {
+            .Here(st) => if !(st.kind is .Dir) { fail bgit.refused("a folder of $what is a link or no folder") }
+            .Lost => fail bgit.io("a folder of $what cannot be read")
+            .Gone => std.sys.Fs.create_dir(path) catch { std.sys.IoError { path: _, kind } => if !(kind is .Exists) { fail wrote(what, kind) } }
+        }
+        at += 1
+    }
+}
+
+// ---- locks ----------------------------------------------------------------------------------------------------------------
+
+/// The right to replace one file, held by the file `<path>.lock`. Give it back with `land` or `drop`.
+pub struct Lock { path: str, what: str }
+
+/// Take the lock of `path`. Another holder is `Busy` at once: bgit neither waits nor guesses whether the lock is a leftover.
+/// `what` names the file in messages.
+pub fn lock(path: str, what: str) -> Lock needs { std.sys.Fs } fails { bgit.GitError } {
+    let fd = create("$path.lock", PLAIN) catch {
+        std.sys.IoError { path: _, kind } => {
+            if kind is .Exists { fail bgit.busy("$what.lock exists: another Git process is at work here, or one was killed and left it. Nothing was changed. If no Git process runs, remove $what.lock and try again") }
+            fail wrote("$what.lock", kind)
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    Lock { path: path.clone(), what: what.clone() }
+}
+
+pub fn Lock.drop(l: Lock) needs { std.sys.Fs } { discard("${l.path}.lock") }
+
+/// Write what the file is to hold next into the lock file. `Objects.settle` sends it to the disk, then `land` puts it in place.
+pub fn Lock.fill(l: Lock, b: [u8]) needs { std.sys.Fs } fails { bgit.GitError } {
+    try {
+        let fd = std.sys.Fs.open("${l.path}.lock", .WriteOnlyNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, b)?
+    } catch { std.sys.IoError { path: _, kind } => fail wrote(l.what, kind) }
+}
+
+/// Replace the file and give the lock back. When this fails, the old file stands and the lock is still held.
+pub fn Lock.land(l: Lock) needs { std.sys.Fs } fails { bgit.GitError } { std.sys.Fs.rename("${l.path}.lock", l.path) catch { std.sys.IoError { path: _, kind } => fail wrote(l.what, kind) } }
+
+
+// ---- loose objects ----------------------------------------------------------------------------------------------------------
+
+/// Writes loose objects to the shared object folder, with one set of buffers for all of them. The files wait under other
+/// names until `settle` gives them their own; an operation that fails calls `abandon`, and nothing of them stays.
+pub struct Objects {
+    dir: str
+    raw: std.bytes.Bytes
+    packed: Vec<u8>
+    scratch: std.compress.deflate.CompressScratch
+    /// The files that wait, with the names they get, in the order in which they were made: what a tree names is before it.
+    waiting: Vec<(str, str)>
+    seen: Set<bgit.util.Oid>
+    /// How many files were made.
+    pub made: u64
+}
+
+/// For the shared Git folder `common`. The object folder has to be a folder, not a link.
+pub fn objects(common: str) -> Objects needs { std.sys.Fs } fails { bgit.GitError } {
+    if !bgit.disk.is_dir("$common/objects") { fail bgit.refused("the object folder is a link or missing") }
+    Objects { dir: "$common/objects", raw: std.bytes.Bytes.new(), packed: [], scratch: std.compress.deflate.CompressScratch.new(), waiting: [], seen: Set.new(), made: 0 }
+}
+
+/// Take an object in hand and give its id. Nothing is written until `save`.
+pub fn Objects.hold(mut w: Objects, kind: str, b: [u8]) -> bgit.util.Oid {
+    w.raw.clear()
+    w.raw.reserve(b.len() + 32)
+    w.raw.push_str(kind)
+    w.raw.push_byte(' ')
+    w.raw.push_u64(b.len())
+    w.raw.push_byte(0)
+    w.raw.push_bytes(b)
+    let d = std.crypto.sha1(w.raw)
+    bgit.util.oid_raw(d, 0)
+}
+
+/// Whether the loose object is there already. As Git does, make it young again: a prune that runs now must not take it.
+fn fresh(path: str) -> bool needs { std.sys.Fs } fails { bgit.GitError } {
+    match bgit.disk.see(path) {
+        .Gone => false
+        .Lost => fail bgit.io("a loose object cannot be read")
+        .Here(st) => {
+            if !(st.kind is .File) { fail bgit.refused("a loose object is a link or no regular file") }
+            // An empty file is what a crash leaves of an object: write it again.
+            if st.len == 0 { return false }
+            try { std.sys.Fs.set_times_nofollow(path, .Now, .Now)?; true } catch { std.sys.IoError { path: _, kind: _ } => false }
+        }
+    }
+}
+
+/// Write the object that `hold` took, unless it is there. It has its name only after `settle`.
+pub fn Objects.save(mut w: Objects, o: bgit.util.Oid) needs { std.sys.Fs } fails { bgit.GitError } {
+    if !w.seen.insert(o) { return }
+    let h = o.hex()
+    let fan = "${w.dir}/${h[..2]}"
+    let path = "$fan/${h[2..]}"
+    match bgit.disk.see(fan) {
+        .Here(st) => {
+            if !(st.kind is .Dir) { fail bgit.refused("a folder of loose objects is a link") }
+            if fresh(path)? { return }
+        }
+        .Gone => std.sys.Fs.create_dir(fan) catch { std.sys.IoError { path: _, kind } => if !(kind is .Exists) { fail wrote("an object", kind) } }
+        .Lost => fail bgit.io("a folder of loose objects cannot be read")
+    }
+    w.packed.clear()
+    // Level 1, as Git packs loose objects.
+    let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(w.raw, 1, mut w.scratch, mut w.packed)
+    // `git gc` and `git prune` know this name and clear it away when a killed process leaves it.
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    let temp = "$fan/tmp_obj_${pid}_${nonce}_${w.made}"
+    let fd = create(temp, OBJECT) catch { std.sys.IoError { path: _, kind } => fail wrote("an object", kind) }
+    try {
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, w.packed)?
+    } catch { std.sys.IoError { path: _, kind } => { discard(temp); fail wrote("an object", kind) } }
+    w.waiting.push((temp, path))
+    w.made += 1
+}
+
+/// Give the waiting objects their names. The bytes of all of them and of the lock file `l`, which names them, are on their
+/// way to the disk (`SyncMode.Ordered`) before the first one has its name. Then come the renames, the one of `l` last
+/// (`Lock.land`). A crash leaves the old state or the new one, never a name with half a file behind it. To sync them together
+/// costs a fraction of one sync after each write.
+pub fn Objects.settle(mut w: Objects, l: Lock) needs { std.sys.Fs, bgit.System } fails { bgit.GitError } {
+    let files: Vec<str> = [temp.clone() for (temp, _) in w.waiting]
+    files.push("${l.path}.lock")
+    bgit.System.sync(files)?
+    try { for (temp, path) in w.waiting { std.sys.Fs.rename(temp, path)? } } catch { std.sys.IoError { path: _, kind } => fail wrote("an object", kind) }
+    w.waiting.clear()
+}
+
+/// Remove the files that still wait.
+pub fn Objects.abandon(mut w: Objects) needs { std.sys.Fs } {
+    for (temp, _) in w.waiting { discard(temp) }
+    w.waiting.clear()
+}
+
+/// `hold` and `save`.
+pub fn Objects.put(mut w: Objects, kind: str, b: [u8]) -> bgit.util.Oid needs { std.sys.Fs } fails { bgit.GitError } {
+    let o = w.hold(kind, b)
+    w.save(o)?
+    o
+}
+
+// ---- refs and logs ------------------------------------------------------------------------------------------------------------
+
+/// The lock of the ref `name` below `base`, with the folders on its way.
+pub fn ref_lock(base: str, name: str) -> Lock needs { std.sys.Fs } fails { bgit.GitError } {
+    folders(base, bgit.util.dir(name).to_owned(), "refs")?
+    lock("$base/$name", name)?
+}
+
+/// Whether the ref `name` gets a line in its log: it has a log, or `make` says that it gets one. A link on the way is refused
+/// here, before anything is written.
+pub fn logged(base: str, name: str, make: bool) -> bool needs { std.sys.Fs } fails { bgit.GitError } {
+    let rel = "logs/$name"
+    match bgit.disk.see("$base/$rel") {
+        .Here(st) => if !(st.kind is .File) || st.nlink > 1 { fail bgit.refused("a reflog is a link or no regular file") }
+        .Lost => fail bgit.io("a reflog cannot be read")
+        .Gone => { if !make { return false }; folders(base, bgit.util.dir(rel).to_owned(), "logs")? }
+    }
+    // The look above does not see a link in the place of a folder.
+    if !bgit.disk.plain_way(base, rel) { fail bgit.refused("a folder of logs is a link or no folder") }
+    true
+}
+
+/// Append `line` to the log of the ref `name`, for which `logged` was true.
+pub fn log(base: str, name: str, line: str) needs { std.sys.Fs } fails { bgit.GitError } {
+    try {
+        let fd = std.sys.Fs.open("$base/logs/$name", .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, line)?
+    } catch { std.sys.IoError { path: _, kind } => fail wrote("a reflog", kind) }
+}
+
+test "MemFs: locks, objects and logs" {
+    provide { std.sys.MemFs, bgit.PlainSystem } {
+        for d in ["/g/objects", "/g/refs/heads"] { std.sys.Fs.make_dir_all(d)? }
+        let l = lock("/g/index", "index")?
+        assert try { let _ = lock("/g/index", "index")?; false } catch { bgit.GitError { code, message } => code == .Busy && message.contains("index.lock exists") }
+        let w = objects("/g")?
+        l.fill(b"one")?
+        w.settle(l)?
+        assert std.sys.Fs.exists("/g/index.lock")? && !std.sys.Fs.exists("/g/index")?
+        l.land()?
+        assert std.sys.Fs.read_text("/g/index")? == "one" && !std.sys.Fs.exists("/g/index.lock")?
+        let again = lock("/g/index", "index")?
+        again.fill(b"two")?
+        again.drop()
+        assert std.sys.Fs.read_text("/g/index")? == "one" && !std.sys.Fs.exists("/g/index.lock")?
+        let r = ref_lock("/g", "refs/heads/a/b/c")?
+        r.fill(b"x\n")?
+        let o = w.put("blob", b"text\n")?
+        assert o == bgit.util.object_id("blob", b"text\n") && w.made == 1
+        assert w.put("blob", b"text\n")? == o && w.made == 1
+        // Until then the object is there under no name that Git reads.
+        assert !std.sys.Fs.exists("/g/objects/${o.hex()[..2]}/${o.hex()[2..]}")?
+        w.settle(r)?
+        r.land()?
+        let gone = w.put("blob", b"other\n")?
+        w.abandon()
+        assert w.made == 2 && std.sys.Fs.list("/g/objects/${gone.hex()[..2]}")?.len() == 0
+        let more = objects("/g")?
+        assert more.put("blob", b"text\n")? == o && more.made == 0
+        let out: Vec<u8> = []
+        let scratch = std.compress.deflate.InflateScratch.new()
+        assert bgit.odb.loose(mut scratch, std.sys.Fs.read("/g/objects/${o.hex()[..2]}/${o.hex()[2..]}")?, mut out)? == bgit.odb.BLOB && bgit.util.text(out) == "text\n"
+        assert std.sys.Fs.list("/g/objects/${o.hex()[..2]}")?.len() == 1
+        assert std.sys.Fs.read_text("/g/refs/heads/a/b/c")? == "x\n"
+        assert try { let _ = ref_lock("/g", "refs/heads/a/b/c/d")?; false } catch { bgit.GitError { code, .. } => code == .Refused }
+        assert !logged("/g", "HEAD", false)? && logged("/g", "HEAD", true)? && !std.sys.Fs.exists("/g/logs/HEAD")?
+        log("/g", "HEAD", "one\n")?
+        assert logged("/g", "HEAD", false)?
+        log("/g", "HEAD", "two\n")?
+        assert std.sys.Fs.read_text("/g/logs/HEAD")? == "one\ntwo\n"
+        std.sys.Fs.symlink("/out", "/g/logs/refs")?
+        assert try { let _ = logged("/g", "refs/heads/a", true)?; false } catch { bgit.GitError { code, .. } => code == .Refused }
+    }
+}

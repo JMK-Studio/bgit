@@ -9,13 +9,15 @@ Before you write or edit Blood code, run `blood guide`, `blood guide std`, `bloo
 
 Two packages in one workspace:
 
-- `src/` is the library `bgit`. It has `caps: [.Fs]`, starts nothing, writes nothing and provides nothing outside `test` blocks.
-- `cli/` is the program `bgit.cli`. `cli/main.blood` has the only `provide { std.sys.Host }`. `cli/torture.blood` and `cli/lab.blood`
-  are the only files that start other programs.
+- `src/` is the library `bgit`. It has `caps: [.Fs]`, starts nothing and provides nothing outside `test` blocks. Only `Repo.add`
+  and `Repo.commit` write, and only through `bgit.write`.
+- `cli/` is the program `bgit.cli`. `cli/main.blood` has the only `provide`: the host, `std.os.Libc` for the owner of a file, and
+  threads for the syncs (`HostSystem`, a layer of `bgit.System`).
+  `cli/torture.blood`, `cli/torture_write.blood` and `cli/lab.blood` are the only files that start other programs.
 
 The public API and every difference from Git stand in [README.md](README.md). Change them together with the code.
 
-- Blood only: 0% Python. No other language, wrapper or test script. The shell lines in `cli/torture.blood` make fixtures.
+- Blood only: 0% Python. No other language, wrapper or test script. The shell lines in the torture files make fixtures.
 - Functions stay at 450 lines or less.
 - No personal paths, private hosts or private repository names in code, docs and tests.
 
@@ -23,22 +25,33 @@ The public API and every difference from Git stand in [README.md](README.md). Ch
 
 | Files | What |
 |---|---|
-| `api`, `render`, `json`, `bridge`, `error` | the public side |
+| `api`, `api_write`, `render`, `json`, `bridge`, `error` | the public side; `api_write` has `add` and `commit` |
 | `repo`, `disk`, `config` | finding the repository; reading its files without following links |
 | `odb`, `midx`, `cgraph` | objects, packs, multi-pack-index, commit-graph |
 | `refs`, `graph`, `commit`, `tree` | refs, history, merge bases, revisions |
-| `index`, `work`, `ignore`, `wild`, `attr`, `nfc`, `spec` | the index and the checkout |
+| `index`, `work`, `seek`, `ignore`, `wild`, `attr`, `nfc`, `spec` | the index and the checkout; `seek` looks at one path for `add` |
 | `delta`, `xdiff`, `patch` | which files differ, which lines, and the text of it |
 | `merge3`, `merge_tree` | merging lines and trees in memory |
+| `write`, `stage`, `record`, `ident` | locks, loose objects and logs; the next index file; trees and commits; who and when |
+| `cli/args`, `cli/main` | flags and help; the commands |
 
 ## Rules for changes
 
-- **Stock Git is the judge.** A new answer gets a comparison in `cli/torture.blood`. Compare with Git's global configuration masked.
+- **Stock Git is the judge.** A new answer gets a comparison in `cli/torture.blood`. What writes gets a case in
+  `cli/torture_write.blood`: Git and bgit do the same work in twin repositories, and the ids have to be the same. Compare with Git's
+  global configuration masked.
 - **Fail closed.** What bgit cannot read as Git would is a typed error, never a guess. Damage is `Corrupt`, a way out of the
   repository is `Refused`, a feature that is missing is `Unsupported`.
 - Every file of the Git folder is opened through `bgit.disk`, and every file of the checkout through `bsafe.pinned`. One exception:
-  a name with a backslash, which `bsafe` does not open, is read by `bgit.disk.checkout_file` after the fence has judged the name.
-- Whatever gives file content away asks `barred` first.
+  a name with a backslash, which `bsafe` does not open, is read by `bgit.disk.checkout_read` after the fence has judged the name.
+- Whatever gives file content away or stages it asks `barred` first.
+- **A write is all or nothing.** Take the lock, ask everything that could refuse, write every file under another name, `settle`
+  (sync all, then rename the objects), `land` the lock last. A failure calls `abandon` and `drop`. A lock that exists is an error:
+  never wait for it and never remove it.
+- **bgit runs no hook and no filter, and cannot push.** `commit --help` and each commit say which hooks were skipped. The author comes
+  from Git's configuration; bgit never makes one up. Do not add a way to push or to move a ref by force.
+- **Every wrong word on the command line ends with exit code 2**, names the word and shows a command that works. A new flag stands in
+  `COMMANDS` (`cli/args.blood`) with its help. Never ignore a flag.
 - An error message never holds file content.
 - No test has a tight time limit. A watchdog against a hang waits 5,000 ms or more.
 - Fixtures never delete: each case gets a folder of its own, and the run removes its one temporary folder at the end, whether the
@@ -54,7 +67,8 @@ blood check && blood lint && blood test
 blood build --release -o ./bgit
 ./bgit torture-check --all
 ./bgit torture-check --only 11 --seed 7 --rounds 20
+./bgit torture-check --only 17 --seed 7 --rounds 20
 bsynth scan --repo . --json
 ```
 
-The gate is 0 lint findings, 14/14 checks and 0 hazards. Use a new seed each time you change an answer.
+The gate is 0 lint findings, 24/24 checks and 0 hazards. Use a new seed each time you change an answer.

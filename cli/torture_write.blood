@@ -1,0 +1,421 @@
+namespace bgit.cli.torture
+
+// The checks of `add` and `commit`. Most of them make the same repository twice, let Git work in one and bgit in the other
+// with the same words and the same dates, and compare everything: index, status, refs, logs, and the ids of the commits. Two
+// commits with one id have the same tree, parents, people, dates and message. Here bgit runs as a program of its own.
+
+/// `$1/$2` is the folder of this side; `t` runs git on the side `g` and bgit on the side `b`, and says whether it worked.
+const TWIN: str = r#"export GIT_AUTHOR_DATE='1700000000 +0130' GIT_COMMITTER_DATE='1700000100 -0200'
+if [ "$2" = g ]; then T=git; else T="$BGIT"; fi
+t() { if "$T" "$@" >/dev/null 2>&1; then echo "ok $1"; else echo "no $1"; fi; }
+base() { git init -q -b main w; cd w; mkdir -p d/e src; echo 1 > a; echo 2 > b; echo 3 > d/c; echo 4 > d/e/f; echo run > run.sh; chmod +x run.sh; ln -s a link; echo int > src/x.c; git add .; git commit -qm base; }
+unmerged() { base; git checkout -q -b s; echo s > a; echo s > new; git rm -q b; git add .; git commit -qm s; git checkout -q main; echo m > a; echo m > new; echo m >> b; git add .; git commit -qm m; git merge -q s >/dev/null 2>&1 || :; }
+state() { gd=$(git rev-parse --absolute-git-dir); cd "$(git rev-parse --show-toplevel)"; git ls-files -s; git ls-files -v; echo '-- status'; git status --porcelain --branch; echo '-- fsck'; git fsck --full --strict --no-dangling 2>&1 || :; echo '-- tree'; git write-tree 2>&1 || :
+echo '-- refs'; git for-each-ref; cat "$gd/HEAD"; echo '-- commits'; git log --all --format=raw; echo '-- logs'; cat "$gd/logs/HEAD" 2>/dev/null || :; for r in $(git for-each-ref --format='%(refname)' refs/heads); do echo "$r"; cat "$(git rev-parse --git-common-dir)/logs/$r" 2>/dev/null || echo none; done
+echo '-- left'; ls "$gd" | grep -E 'SQUASH|MERGE|lock' || :; git diff --no-renames --full-index; git diff --cached --no-renames --full-index; }
+mkdir -p "$1/$2"; cd "$1/$2"
+"#
+
+/// A folder of its own, the name for messages, and the work.
+struct Case { dir: str, name: str, work: str }
+
+/// `$@` are folders: do the work of each with git and with bgit, all at the same time.
+const BOTH: str = r#"for d in "$@"; do mkdir -p "$d"; for s in g b; do ( c=0; sh -e "$d.sh" "$d" $s > "$d/$s.out" 2> "$d/$s.err" || c=$?; echo $c > "$d/$s.code" ) & done; done; wait"#
+
+/// The same work with git and with bgit: what they leave has to be the same, and so has what each command says of itself.
+/// Gives what is wrong, and counts the commits.
+fn twins(l: bgit.cli.lab.Lab, cases: Vec<Case>, mut commits: u64) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { bgit.cli.lab.Broken } {
+    let wrong: Vec<str> = []
+    let from: u64 = 0
+    while from < cases.len() {
+        let to = if from + 4 < cases.len() { from + 4 } else { cases.len() }
+        for i in from..to { bgit.cli.lab.write(l, "${cases[i].dir}.sh", "$TWIN${cases[i].work}\nstate\n")? }
+        let _ = bgit.cli.lab.sh(l, BOTH, [cases[i].dir.clone() for i in from..to])?
+        for i in from..to {
+            let name = cases[i].name.clone()
+            let sides: Vec<str> = []
+            for s in ["g", "b"] {
+                let at = "${cases[i].dir}/$s"
+                let code = bgit.util.text(bgit.cli.lab.read(l, "$at.code")?).trim().clone()
+                if code != "0" { wrong.push("$name, with ${if s == "g" { "git" } else { "bgit" }}: the script ended with $code: ${bgit.util.text(bgit.cli.lab.read(l, "$at.err")?).trim()}") }
+                sides.push(bgit.util.text(bgit.cli.lab.read(l, "$at.out")?))
+            }
+            if sides[0] != sides[1] { wrong.push("$name: ${bgit.cli.lab.unlike(sides[0], sides[1])}") }
+            for x in sides[1].split("\n") { if x == "ok commit" { commits += 1 } }
+        }
+        from = to
+    }
+    wrong
+}
+
+/// Every case, and one failure that names all that went wrong.
+fn all_twins(l: bgit.cli.lab.Lab, list: [(str, str)]) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { bgit.cli.lab.Broken } {
+    let cases: Vec<Case> = []
+    for i in 0..list.len() { let (name, work) = list[i]; cases.push(Case { dir: "c$i", name: name.clone(), work: work.clone() }) }
+    let commits: u64 = 0
+    let wrong = twins(l, cases, mut commits)?
+    need(wrong.len() == 0, "${wrong.len()} of ${cases.len()}: ${std.text.join(wrong, " | ")}")?
+}
+
+// ---- 15: add ----------------------------------------------------------------------------------------------------------------
+
+const ADD: [(str, str); 40] = [
+    ("a new repository", r#"git init -q -b main w; cd w; mkdir -p foo x/y/z; echo a > foo/bar; echo b > foo-bar; echo c > foo0; echo d > foo.c; : > empty; ln -s foo l; ln -s nowhere x/dead; echo x > run; chmod +x run; echo z > x/y/z/f; t add -A"#),
+    ("files by name", r#"base; echo x >> a; echo n > n; echo y >> b; t add a n"#),
+    ("a folder", r#"base; echo x >> d/e/f; echo n > d/n; mv d/c ../c; echo x >> a; t add d"#),
+    ("a folder with a slash", r#"base; echo n > d/n; t add d/"#),
+    ("from a folder below", r#"base; echo x >> d/c; echo x >> a; echo x >> d/e/f; cd d; t add c ../a"#),
+    ("the folder below", r#"base; echo x >> d/c; echo x >> a; echo n > d/n; cd d; t add ."#),
+    ("everything from a folder below", r#"base; echo x >> d/c; echo x >> a; echo n > n; cd d; t add -A"#),
+    ("patterns", r#"base; mkdir src/deep; echo y > src/y.c; echo z > src/deep/z.c; echo h > src/h.h; echo q > q.h; echo x >> a; t add 'src/*.c' '*.h'; t add '?'"#),
+    ("a pattern for nothing", r#"base; echo x >> a; t add '*.none'; t add a '*.none'"#),
+    ("tracked files", r#"base; echo x >> a; mv b ../b; echo n > n; t add -u"#),
+    ("tracked files of a folder", r#"base; echo x >> a; echo x >> d/c; echo n > d/n; t add -u d"#),
+    ("deleted files", r#"base; mv a ../a; mv d ../d; t add a; t add d; t add a"#),
+    ("a file for a folder and back", r#"base; mv a ../a; mkdir a; echo in > a/in; mv d ../d; echo file > d; mv b ../b; ln -s src b; mv link ../link; echo plain > link; t add -A"#),
+    ("a file for a folder, by name", r#"base; mv d ../d; echo file > d; mv a ../a; mkdir a; echo in > a/in; t add d; t add a/in"#),
+    ("the executable bit", r#"base; chmod +x a; chmod -x run.sh; echo n > n; chmod +x n; t add -A"#),
+    ("without core.fileMode", r#"base; git config core.fileMode false; chmod +x a; chmod -x run.sh; echo x >> run.sh; echo n > n; chmod +x n; t add -A"#),
+    ("ignored files", r#"base; mkdir -p i/j k/l m/n; printf '*.o\n!keep.o\n/k/\ni/**/z\nm/*\n!m/n\na\n' > .gitignore; echo '!deep.o' > i/.gitignore; echo local > .git/info/exclude; touch x.o keep.o i/deep.o i/j/z i/j/y k/l/q m/n/r m/s local 'tail '; echo x >> a; t add -A"#),
+    ("ignored files by force", r#"base; mkdir -p k/l; printf '*.o\nk/\n' > .gitignore; touch x.o k/l/q k/p.o; t add -f x.o; t add -f k"#),
+    ("an ignored file by name", r#"base; echo '*.o' > .gitignore; touch x.o; t add x.o"#),
+    ("the user's ignore file", r#"base; printf '*.o\n' > ../ign; git config --file ../conf core.excludesFile "$PWD/../ign"; export GIT_CONFIG_GLOBAL="$PWD/../conf"; touch x.o y; t add -A"#),
+    ("core.autocrlf", r#"base; git config core.autocrlf true; printf '1\r\n2\r\n' > a; printf 'n\r\n' > n; printf 'mixed\r\nx\n' > m; printf 'b\r\n\0' > z; t add -A"#),
+    ("the user's core.autocrlf", r#"base; git config --file ../conf core.autocrlf input; export GIT_CONFIG_GLOBAL="$PWD/../conf"; printf '1\r\n2\r\n' > a; printf 'n\r\n' > n; t add -A"#),
+    ("attributes", r#"base; printf '*.t text\n*.b -text\n*.i ident\n*.crlf eol=crlf\n*.auto text=auto\n' > .gitattributes; for e in t b i crlf auto; do printf '$Id: old $\r\nx\r\n' > "f.$e"; done; t add -A"#),
+    ("intent to add", r#"base; echo i > i; : > e; echo k > k; git add -N i e k; echo x >> a; t add i e; t add a"#),
+    ("an index of version 4", r#"base; git update-index --index-version 4; echo x >> a; echo n > d/n; mv b ../b; t add -A; git update-index --index-version 4; echo y >> a; t add a"#),
+    ("flags of the index", r#"base; git update-index --assume-unchanged a; git update-index --skip-worktree b; echo x >> a; echo x >> b; echo x >> d/c; t add -A; t add d/c"#),
+    ("a settled merge", r#"unmerged; echo done > a; echo done > new; t add a; git ls-files -s; mv b ../b; t add -A"#),
+    ("a submodule", r#"base; cd ..; git clone -q w up; cd w; git -c protocol.file.allow=always submodule --quiet add ../up sub; git commit -qm sub; cd sub; echo n > n; git add n; git commit -qm n; echo dirt >> a; cd ..; echo x >> a; t add sub; t add -A"#),
+    ("odd names", r#"base; printf x > "$(printf 'tab\there')"; printf x > "$(printf 'line\nend')"; printf x > 'quo"te'; printf x > 'back\slash'; printf x > ' lead'; printf x > 'trail '; mkdir 'sp ace' 'd\e'; touch 'sp ace/f' 'd\e/f' ./-dash; t add -A"#),
+    ("names beyond ASCII", r#"base; printf x > "$(printf 'e\314\201')"; mkdir "$(printf 'u\314\210')"; printf x > "$(printf 'u\314\210/\303\245')"; printf x > "$(printf '\303\251t\303\251')"; t add -A"#),
+    ("names with brackets", r#"base; mkdir -p 'app/[id]'; echo p > 'app/[id]/page'; echo q > 'q?'; t add 'app/[id]/page' 'q?'"#),
+    ("another case", r#"base; mv a A; mkdir -p D; echo n > D/n; t add -A"#),
+    ("a dry run", r#"base; echo x >> a; echo n > n; t add -n -A; t add --dry-run a"#),
+    ("an untracked cache", r#"base; git update-index --force-untracked-cache; git status >/dev/null; echo x >> a; echo n > d/n; t add -A; echo m > d/m; t add d"#),
+    ("a change within one second", r#"base; echo x > a; t add a; echo y > a; t add b; echo n > n; t add n"#),
+    ("twice", r#"base; echo x >> a; t add -A; t add -A; t add a"#),
+    ("nothing by that name", r#"base; echo x >> a; t add nosuch; t add a nosuch; t add ../w2; t add a/b"#),
+    ("behind a link", r#"base; ln -s d way; echo x >> d/c; t add way/c; t add way/new; t add way"#),
+    ("a FIFO and large files", r#"base; mkfifo p; head -c 1500000 /dev/zero > big; for i in 1 2 3 4 5 6 7 8 9; do cat src/x.c a b d/c; done > some; t add -A"#),
+    ("content that a pack has", r#"base; echo x >> a; git commit -qam x; git repack -adq; echo 1 > a; cp b copy; t add -A"#)]
+
+fn adding(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { bgit.cli.lab.Broken } {
+    all_twins(l, ADD)?
+    "${ADD.len()} kinds of change staged: the index, the status and the diffs are git's"
+}
+
+// ---- 16: commit ---------------------------------------------------------------------------------------------------------------
+
+const COMMIT: [(str, str); 36] = [
+    ("the first commit", r#"git init -q -b main w; cd w; mkdir -p foo x/y/z; echo a > foo/bar; echo b > foo-bar; echo c > foo0; echo d > foo.c; : > empty; ln -s foo l; echo x > run; chmod +x run; echo z > x/y/z/f; t add -A; t commit -m one"#),
+    ("one after the other", r#"base; for i in 1 2 3; do echo $i >> a; echo $i > d/e/n$i; mkdir -p "p$i/q"; echo $i > "p$i/q/f"; t add -A; t commit -m "commit $i"; done; mv d ../d; t add -u; t commit -m gone"#),
+    ("everything deleted", r#"base; git rm -rq .; t commit -m gone; echo n > n; t add n; t commit -m back"#),
+    ("folders and files that trade places", r#"base; mv a ../a; mkdir a; echo in > a/in; mv d ../d; echo file > d; t add -A; t commit -m one; mv a ../a2; echo a > a; mv d ../d2; mkdir d; echo c > d/c; t add -A; t commit -m two"#),
+    ("only modes and types", r#"base; chmod +x a; mv link ../link; ln -s b link; t add -A; t commit -m modes"#),
+    ("git and bgit in turn", r#"base; echo 1 >> d/c; t add d/c; git commit -qm one; echo 2 >> d/e/f; git add .; t commit -m two; echo 3 > d/e/g; t add .; t commit -m three; echo 4 >> a; git commit -qam four; t commit --allow-empty -m five"#),
+    ("only a part is staged", r#"base; echo x >> a; echo x >> b; t add a; echo y >> a; t commit -m part"#),
+    ("paragraphs", r#"base; echo x >> a; t add a; t commit -m one -m 'two
+three' -m four"#),
+    ("a message with blanks", r#"base; echo x >> a; t add a; t commit -m '
+
+  lead  and   trail
+
+
+body
+# not a comment
+	tab
+
+
+'"#),
+    ("a message beyond ASCII", r#"base; echo x >> a; t add a; t commit -m "$(printf 'Bl\303\245 \342\234\223\n\n\303\251')""#),
+    ("no message", r#"base; echo x >> a; t add a; t commit -m ''; t commit -m '   '"#),
+    ("nothing staged", r#"base; t commit -m none; echo x >> a; t commit -m none; git init -q -b main ../n; cd ../n; t commit -m none; cd ../w"#),
+    ("an empty commit", r#"base; t commit --allow-empty -m none; git init -q -b main ../n; cd ../n; t commit --allow-empty -m first; git log --format=raw; cd ../w"#),
+    ("an amended commit", r#"base; echo x >> a; t add a; t commit -m one; echo y >> a; t add a; t commit --amend -m two; t commit --amend --no-edit; echo z > d/z; t add d; t commit --amend --no-edit"#),
+    ("an amended first commit", r#"base; echo x >> a; t add a; t commit --amend -m again; git rm -rq .; t commit --amend -m none"#),
+    ("an amended commit that would be empty", r#"base; echo x >> a; git commit -qam x; git checkout -q HEAD~1 -- a; t commit --amend --no-edit; t commit --amend --no-edit --allow-empty"#),
+    ("an amended merge", r#"base; git checkout -q -b s; echo s > s; git add s; git commit -qm s; git checkout -q main; echo m > m; git add m; git commit -qm m; git merge -q --no-edit s; echo x >> m; t add m; t commit --amend -m merged; t commit --amend --no-edit"#),
+    ("an amended author", r#"base; echo x >> a; t add a; t commit -m x --author 'One Two <one@two>'; t commit --amend --no-edit --author='Three <3@x>'; t commit --amend --no-edit --date='2020-01-02T03:04:05+0600'"#),
+    ("another author", r#"base; echo x >> a; t add a; t commit -m x --author='"Dr." A. B <a@b>'; t commit --allow-empty -m y --author='  A. N. Other,  <  a.n@other  >'; t commit --allow-empty -m z --author='nobody'"#),
+    ("dates", r#"base; for d in '2005-04-07T22:13:13+0200' '2005-04-07 22:13:13 -0730' 'Thu, 07 Apr 2005 22:13:13 +0200' 'Thu Apr 7 22:13:13 2005 +0200' '@1234 +0000' '1234567890 -0100' '2005-04-07T22:13:13Z' '2005-04-07T22:13:13' '2005-12-07 22:13:13'; do t commit --allow-empty -m "$d" --date "$d"; done"#),
+    ("dates in another zone", r#"base; export TZ=Europe/Stockholm; for d in '2005-07-07T22:13:13' '2005-12-07 22:13:13' '2023-03-26T04:00:00' '1700000000'; do t commit --allow-empty -m "$d" --date "$d"; done; export TZ=America/St_Johns GIT_AUTHOR_DATE='2005-07-07T22:13:13' GIT_COMMITTER_DATE='2005-12-07T22:13:13'; t commit --allow-empty -m env"#),
+    ("the people of the configuration", r#"base; unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL; git config --file ../conf user.name Global; git config --file ../conf user.email global@example.com; export GIT_CONFIG_GLOBAL="$PWD/../conf"; t commit --allow-empty -m global
+git config user.name 'The Repository'; git config user.email repo@example.com; t commit --allow-empty -m own; git config author.email author@example.com; git config committer.name Machine; t commit --allow-empty -m roles; GIT_AUTHOR_NAME=Env; export GIT_AUTHOR_NAME; t commit --allow-empty -m env; t commit --amend --no-edit --allow-empty"#),
+    ("the people of an included file", r#"base; unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL; git config --file ../work user.email work@example.com; git config --file ../conf user.name Global; git config --file ../conf user.email home@example.com; git config --file ../conf "includeIf.gitdir:$(cd .. && pwd -P)/.path" work; git config --file ../conf 'includeIf.onbranch:other.path' none; export GIT_CONFIG_GLOBAL="$PWD/../conf"; t commit --allow-empty -m x"#),
+    ("the people of the environment's configuration", r#"base; unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL; export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=User.Name GIT_CONFIG_VALUE_0=Counted GIT_CONFIG_KEY_1=user.email GIT_CONFIG_VALUE_1=c@example.com; git config user.name Repo; t commit --allow-empty -m x"#),
+    ("a detached HEAD", r#"base; echo x >> a; git commit -qam x; git checkout -q HEAD~1; echo y >> b; t add b; t commit -m detached; t commit --amend -m again"#),
+    ("packed refs and objects", r#"base; echo x >> a; git commit -qam x; git gc -q; echo y >> d/e/f; t add d; t commit -m y; git pack-refs --all; echo z >> b; t add b; t commit -m z"#),
+    ("a new branch with a slash", r#"base; git checkout -q --orphan feat/deep/x; t commit -m orphan; echo x >> a; t add a; t commit -m next"#),
+    ("a branch below another one", r#"base; git symbolic-ref HEAD refs/heads/main/sub; t commit -m x; git symbolic-ref HEAD refs/heads/main"#),
+    ("no logs", r#"base; git config core.logAllRefUpdates false; git checkout -q -b quiet; echo x >> a; t add a; t commit -m x"#),
+    ("intent to add", r#"base; echo i > i; echo j > d/j; git add -N i d/j; t commit -m none; echo x >> a; t add a; t commit -m a; t add i; t commit -m i"#),
+    ("an index of version 4", r#"base; git update-index --index-version 4; echo x >> a; t add a; t commit -m a; git update-index --index-version 4; t commit --allow-empty -m b"#),
+    ("a file in dispute", r#"unmerged; t commit -m x"#),
+    ("a squashed merge", r#"base; git checkout -q -b s; echo s > s; git add s; git commit -qm s; git checkout -q main; git merge -q --squash s >/dev/null; t commit -m squashed"#),
+    ("a submodule", r#"base; cd ..; git clone -q w up; cd w; git -c protocol.file.allow=always submodule --quiet add ../up sub; t commit -m sub; cd sub; echo n > n; git add n; git commit -qm n; cd ..; t add sub; t commit -m next"#),
+    ("options that change nothing", r#"base; echo x >> a; t add a; t commit --no-verify -q -m x; echo y >> a; t add a; t commit -n --no-gpg-sign -m y"#),
+    ("an id that stands already", r#"base; echo x >> a; t add a; t commit -m x; git reset -q --hard HEAD~1; echo x >> a; t add a; t commit -m x"#)]
+
+fn committing(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { bgit.cli.lab.Broken } {
+    all_twins(l, COMMIT)?
+    "${COMMIT.len()} kinds of commit: the ids of the commits, the refs, the logs and git fsck --full --strict are the same as after git commit"
+}
+
+// ---- 17: random work ------------------------------------------------------------------------------------------------------------
+
+/// The words of one step. Both sides get the same.
+fn step(mut r: std.rand.Rng, i: u64) -> str {
+    let out: str = "cd \"$$top\"; set -- w"
+    for _ in 0u64..6 {
+        let k = r.below(8)
+        let word: str = if k < 3 { "edit" } else if k == 3 { "new" } else if k == 4 { "gone" } else if k == 5 { "mode" } else if k == 6 { "stage" } else { "drop" }
+        out.push(" '$word:${PATHS[r.below(12)]}'")
+    }
+    out.push("; mess \"$$@\"; ")
+    let how = r.below(6)
+    if how < 3 { out.push("t add -A; ") } else if how == 3 { out.push("t add -u; ") } else { for _ in 0u64..3 { out.push("t add '${PATHS[r.below(12)]}'; ") } }
+    out.push(if r.below(5) == 0 { "t commit --amend -m 'again $i'\n" } else { "t commit -m 'step $i'\n" })
+    out
+}
+
+fn random_work(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { bgit.cli.lab.Broken } {
+    let commits: u64 = 0
+    let cases: Vec<Case> = []
+    for i in 0..l.rounds {
+        let r = std.rand.seeded(l.seed * 7000003 + i)
+        bgit.cli.lab.write(l, "h$i", history(mut r, 12))?
+        // The shell function `mess` has the body of the script of the reading check.
+        let work = "mkdir away; top=$$PWD; git init -q -b main w; cd w; git fast-import --quiet < ../../../h$i; git checkout -q -B main b12; ${if i % 2 == 0 { "git repack -adq; git pack-refs --all; " } else { "" }}mess() { $MESS; }\n"
+        for k in 0u64..8 { work.push(step(mut r, k)) }
+        cases.push(Case { dir: "r$i", name: "seed ${l.seed}, round $i", work })
+    }
+    let wrong = twins(l, cases, mut commits)?
+    need(wrong.len() == 0, "${wrong.len()} of ${cases.len()}: ${std.text.join(wrong, " | ")}")?
+    need(commits > 0 || l.rounds == 0, "no random work ended in a commit")?
+    "$commits commits of random work on ${l.rounds} random histories (seed ${l.seed}): every id as git makes it"
+}
+
+// ---- 18: linked worktrees ---------------------------------------------------------------------------------------------------------
+
+const SIDES: [(str, str); 6] = [
+    ("a linked worktree", r#"base; git worktree add -q ../side -b side; git worktree add -q --detach ../det; cd ../side; echo x >> a; mkdir n; echo n > n/f; mv b ../b; t add -A; t commit -m side; t commit --amend -m side2; cd ../det; echo y >> d/c; t add d/c; t commit -m det; state; cd ../w; state; echo z >> a; t add a; t commit -m main; cd ../side"#),
+    ("a worktree from below, and packed refs", r#"base; git worktree add -q ../side -b deep/side; git pack-refs --all; cd ../side/d; echo x >> c; echo n > n; t add . ; t commit -m one; echo x >> ../a; t add ../a; t commit -m two"#),
+    ("a worktree of a worktree", r#"base; git worktree add -q ../one -b one; cd ../one; git worktree add -q ../two -b two; cd ../two; echo x >> a; t add a; t commit -m two; cd ../one; state; echo x >> b; t add b; t commit -m one"#),
+    ("a worktree with a configuration of its own", r#"base; unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL; git config user.name Shared; git config user.email s@example.com; git config extensions.worktreeConfig true; git worktree add -q ../side -b side; cd ../side; git config --worktree user.name Side; echo x >> a; t add a; t commit -m side; cd ../w; echo x >> b; t add b; t commit -m main; cd ../side"#),
+    ("a worktree of a bare repository", r#"base; cd ..; git clone -q --bare w bare; cd bare; git worktree add -q ../side -b side; cd ../side; echo x >> a; echo n > n; t add -A; t commit -m side"#),
+    ("the ignore file of the shared folder", r#"base; echo '*.o' > .git/info/exclude; git worktree add -q ../side -b side; cd ../side; touch x.o y; t add -A; t commit -m side"#)]
+
+fn worktrees(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { bgit.cli.lab.Broken } {
+    all_twins(l, SIDES)?
+    // The lock of one worktree does not stop another one, and the shared folder gets no index of its own.
+    let _ = bgit.cli.lab.sh(l, r#"mkdir k; cd k; git init -q -b main w; cd w; echo 1 > a; git add a; git commit -qm a; git worktree add -q ../side -b side; echo x >> ../side/a; echo x >> a
+: > .git/index.lock; "$BGIT" -C ../side add a; "$BGIT" -C ../side commit -q -m side; ! "$BGIT" add a 2>/dev/null; mv .git/index.lock ../old; "$BGIT" add a; "$BGIT" commit -q -m main; : > .git/worktrees/side/index.lock; ! "$BGIT" -C ../side add a 2>/dev/null; test -z "$(git fsck --full --strict)""#, [])?
+    "${SIDES.len()} layouts of worktrees committed in: ids, HEADs, indexes and logs are git's, and one worktree's lock leaves the others free"
+}
+
+// ---- 19: locks ----------------------------------------------------------------------------------------------------------------------
+
+fn locks(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Process } fails { bgit.cli.lab.Broken } {
+    let _ = bgit.cli.lab.sh(l, "git init -q -b main w; cd w; echo 1 > a; git add a; git commit -qm a; echo x >> a; git add a; echo y >> a", [])?
+    for (path, words) in [("index", "add a"), ("index", "commit -m x"), ("refs/heads/main", "commit -m x")] {
+        let _ = bgit.cli.lab.sh(l, "echo theirs > \"w/.git/$$1.lock\"", [path.clone()])?
+        let before = bgit.cli.lab.sums(l, "w")?
+        let (code, out, wrong) = bgit.cli.lab.tool(l, "w", words.split(" "))?
+        need(code == 4 && out == "" && wrong.contains(".lock exists") && wrong.contains("Nothing was changed"), "`$words` with $path.lock ends with $code: $wrong")?
+        need(bgit.cli.lab.sums(l, "w")? == before, "`$words` changed something although $path.lock is held")?
+        let _ = bgit.cli.lab.sh(l, "mv \"w/.git/$$1.lock\" old", [path.clone()])?
+    }
+    // Eight at once, Git among them: each gets its turn or is told that the lock is held, and nothing gets lost.
+    let codes = bgit.cli.lab.sh(l, r#"git init -q -b main many; cd many; git commit -q --allow-empty -m first
+for i in 1 2 3 4 5 6 7 8; do echo $i > f$i; done
+for i in 1 2 3 4 5 6 7 8; do ( while :; do if [ $i -gt 6 ]; then git add f$i 2>/dev/null && break; else c=0; "$BGIT" add f$i 2>/dev/null || c=$?; echo $c >> ../codes; [ $c = 0 ] && break; fi; done ) & done; wait
+test "$(git ls-files | wc -l | tr -d ' ')" = 8; "$BGIT" commit -q -m all; test -z "$(git status --porcelain)"
+for i in 1 2 3 4 5 6 7 8; do ( while :; do c=0; "$BGIT" commit -q --allow-empty -m "c$i" 2>/dev/null || c=$?; echo $c >> ../codes; [ $c = 0 ] && break; done ) & done; wait
+test "$(git log --format=%s | wc -l | tr -d ' ')" = 10; test "$(git log --format=%s | sort -u | wc -l | tr -d ' ')" = 10; test "$(git log --merges --oneline)" = ''; test "$(wc -l < .git/logs/HEAD | tr -d ' ')" = 10; test -z "$(git fsck --full --strict)"; test ! -e .git/index.lock
+sort -u ../codes | tr '\n' ' '"#, [])?
+    need(codes == "0 " || codes == "0 4 ", "the exit codes of the race are $codes")?
+    "a held index.lock or branch lock ends with exit code 4 and changes no byte; 16 writers at once lose nothing"
+}
+
+// ---- 20: the fence of add ---------------------------------------------------------------------------------------------------------------
+
+fn fenced_add(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Process } fails { bgit.cli.lab.Broken } {
+    let _ = bgit.cli.lab.sh(l, r#"mkdir out; echo SECRET > out/s; git init -q -b main w; cd w; mkdir d; echo 1 > a; echo SECRET-old > old.pem; git add .; git commit -qm a
+for f in .env d/.env.local id_rsa d/key.pem credentials.json; do echo SECRET > "$f"; done; ln ../out/s hard; echo x >> a; echo n > n; echo SECRET-new >> old.pem; ln -s ../out/s link"#, [])?
+    let secrets: Vec<str> = [".env", "d/.env.local", "id_rsa", "d/key.pem", "hard", "old.pem"]
+    let before = bgit.cli.lab.sums(l, "w")?
+    for s in secrets {
+        let (code, out, wrong) = bgit.cli.lab.tool(l, "w", ["add", "a", s.clone()])?
+        need(code == 3 && out == "" && wrong.contains(s) && wrong.contains("Nothing was staged") && !wrong.contains("SECRET"), "`add a $s` ends with $code: $wrong")?
+    }
+    need(bgit.cli.lab.sums(l, "w")? == before, "a refused add changed something")?
+    for words in ["add .", "add -A", "add d", "add -u", "add *"] {
+        let (code, out, wrong) = bgit.cli.lab.tool(l, "w", words.split(" "))?
+        need(code == 0 && wrong == "" && out.contains("withheld") && !out.contains("SECRET"), "`$words` ends with $code: $out$wrong")?
+    }
+    let staged = bgit.cli.lab.sh(l, "cd w; git diff --cached --name-only | tr '\\n' ' '", [])?
+    need(staged == "a link n " || staged == "a credentials.json link n ", "staged are $staged")?
+    let text = bgit.cli.lab.sh(l, "cd w; git cat-file --batch-all-objects --batch | grep -ac 'SECRET$$\\|SECRET-new' || :", [])?.trim().clone()
+    need(text == "0" || staged.contains("credentials"), "$text lines of the secrets are among the objects")?
+    let (_, json, _) = bgit.cli.lab.tool(l, "w", ["add", "-A", "--json"])?
+    for s in secrets { need(json.contains("\"path\":\"$s\""), "$s is not among the withheld: $json")? }
+    let (code, _, wrong) = bgit.cli.lab.tool(l, "w", ["--no-fence", "add", ".env", "hard"])?
+    need(code == 0 && bgit.cli.lab.sh(l, "cd w; git show :.env", [])? == "SECRET\n", "--no-fence add .env ends with $code: $wrong")?
+    "${secrets.len()} secrets refused by name with nothing staged, left out by folder and pattern, and in no object; --no-fence takes them"
+}
+
+// ---- 21: refusals -------------------------------------------------------------------------------------------------------------------------
+
+/// How the repository is made, what bgit is told, its exit code, and a part of its message. Nothing may change.
+const REFUSED: [(str, str, u8, str); 33] = [
+    ("echo x >> a", "commit -m x", 3, "nothing is staged"),
+    ("git checkout -q -b s; echo s > a; git commit -qam s; git checkout -q main; echo m > a; git commit -qam m; git merge -q s >/dev/null 2>&1 || :", "commit -m x", 3, "not finished"),
+    ("git checkout -q -b s; echo s > a; git commit -qam s; git checkout -q main; echo m > a; git commit -qam m; git merge -q s >/dev/null 2>&1 || :; mv .git/MERGE_HEAD ..", "commit -m x", 3, "in dispute, first a"),
+    ("git checkout -q -b s; echo s > n; git add n; git commit -qm s; git checkout -q main; git merge -q --no-ff --no-commit s", "commit -m x", 3, "MERGE_HEAD"),
+    ("echo x >> a; git add a", "commit", 2, "-m"),
+    ("echo x >> a; git add a", "commit a -m x", 2, "takes no paths"),
+    ("echo x >> a; git add a", "commit -m x --author Me", 2, "--author"),
+    ("echo x >> a; git add a", "commit -m x --date yesterday", 2, "yesterday"),
+    ("echo x >> a; git add a; git config commit.gpgSign true", "commit -m x", 4, "--no-gpg-sign"),
+    ("echo x >> a; git add a; git config commit.cleanup strip", "commit -m x", 4, "commit.cleanup"),
+    ("echo x >> a; git add a; git config i18n.commitEncoding latin1", "commit -m x", 4, "commitEncoding"),
+    ("echo x >> a; git config core.sharedRepository group", "add a", 4, "sharedRepository"),
+    ("echo x >> a; git config core.sparseCheckout true", "add a", 4, "sparse"),
+    ("echo x >> a; git add a; git config include.path ../x", "commit -m x", 4, "includes"),
+    ("echo x >> a", "add", 2, "nothing is named"),
+    ("echo x >> a", "add a nosuch", 2, "nosuch"),
+    ("echo x >> a", "add -u nosuch", 2, "nosuch"),
+    ("echo x >> a", "add -A -u", 2, "-u"),
+    ("echo x >> a; echo x > ../out", "add a ../out", 2, "../out"),
+    ("echo x >> a; echo n > .gitignore; echo n > n", "add a n", 3, "ignore rules"),
+    ("echo x >> a; ln -s d way", "add a way/c", 3, "symbolic link"),
+    ("echo x >> a; git init -q in; echo i > in/f", "add a in/f", 4, "another Git repository"),
+    ("echo x >> a; mkfifo p", "add a p", 3, "regular file"),
+    ("echo x >> a; printf x >> .git/index", "add a", 4, ""),
+    ("echo x >> a; mv .git/objects ../o; ln -s ../../o .git/objects", "add a", 3, "object"),
+    ("echo x >> a; git add a; mv .git/logs ../logs; ln -s ../../logs .git/logs", "commit -m x", 3, "log"),
+    ("echo x >> a; git add a; ln .git/logs/HEAD ../log", "commit -m x", 3, "log"),
+    ("echo x >> a; git add a; mv .git/refs/heads ../heads; ln -s ../../heads .git/refs/heads", "commit -m x", 3, "link"),
+    ("echo x >> a; git add a; ln .git/refs/heads/main ../main", "commit -m x", 3, "hard link"),
+    ("git update-index --add --cacheinfo 100644,1111111111111111111111111111111111111111,ghost", "commit -m x", 4, "ghost"),
+    ("git update-ref refs/tags/t HEAD; git symbolic-ref HEAD refs/tags/t; echo x >> a; git add a", "commit -m x", 4, "no branch"),
+    ("printf '*.big filter=lfs\\n*.up filter=up\\n' > .gitattributes; git config filter.up.clean 'touch ../RAN; cat'; echo b > x.big; echo u > x.up", "add x.big", 4, "filter"),
+    ("printf '*.up filter=up\\n' > .gitattributes; git config filter.up.clean 'touch ../RAN; cat'; echo u > x.up", "add x.up", 4, "filter")]
+
+fn refusals(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Process } fails { bgit.cli.lab.Broken } {
+    let bad: Vec<str> = []
+    for i in 0..REFUSED.len() {
+        let (made, line, want, part) = REFUSED[i]
+        let _ = bgit.cli.lab.sh(l, "mkdir r$i; cd r$i; git init -q -b main w; cd w; mkdir d; echo 1 > a; echo 3 > d/c; git add .; git commit -qm a; $made", [])?
+        let before = bgit.cli.lab.sums(l, "r$i")?
+        let (code, out, wrong) = bgit.cli.lab.tool(l, "r$i/w", line.split(" "))?
+        if code != want || out != "" || !wrong.contains(part) || !wrong.starts_with("bgit: ") { bad.push("`$line` after `$made` ends with $code: $wrong") }
+        else if want == 2 && !wrong.contains("Try: bgit ") { bad.push("`$line` shows no command that works: $wrong") }
+        else if bgit.cli.lab.sums(l, "r$i")? != before { bad.push("`$line` after `$made` changed something") }
+    }
+    need(bad.len() == 0, "${bad.len()} of ${REFUSED.len()}: ${std.text.join(bad, " | ")}")?
+    // Without a person there is no commit, and none is made up. Git's own variables lead nowhere else.
+    let said = bgit.cli.lab.sh(l, r#"git init -q -b main p; cd p; echo 1 > a; git add a; unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
+c=0; "$BGIT" commit -m x 2>&1 || c=$?; echo $c; git config user.name N; c=0; "$BGIT" commit -m x 2>&1 || c=$?; echo $c; git config user.email n@example.com; GIT_DIR=../r0/w/.git; export GIT_DIR; c=0; "$BGIT" add a 2>&1 || c=$?; echo $c; unset GIT_DIR; test ! -e .git/refs/heads/main"#, [])?
+    need(said.contains("has no name") && said.contains("\n2\n") && said.contains("has no address") && said.contains("GIT_DIR is set") && said.trim().ends_with("\n4"), "without a person: $said")?
+    "${REFUSED.len() + 3} refusals: each with its exit code and its reason, and no byte of the repository changed"
+}
+
+// ---- 22: hooks and remotes ---------------------------------------------------------------------------------------------------------------------
+
+const HOOKS: str = r#"mkdir -p up hooks; git init -q --bare up/r; git init -q -b main w; cd w; echo 1 > a; git add a; git commit -qm a; git remote add origin ../up/r; git push -q origin main; git branch -q -u origin/main; git config push.default current
+for d in .git/hooks ../hooks; do for h in pre-commit prepare-commit-msg commit-msg post-commit post-rewrite reference-transaction pre-push post-index-change fsmonitor-watchman; do printf '#!/bin/sh\necho "%s" >> "%s/RAN"\nexit 1\n' "$h" "$(cd .. && pwd)" > "$d/$h"; chmod +x "$d/$h"; done; done
+git config core.fsmonitor "$PWD/.git/hooks/fsmonitor-watchman"; git config alias.commit '!touch ../RAN'; git config core.editor 'touch ../RAN; true'; git config diff.external 'touch ../RAN'; git config gpg.program 'touch ../RAN'"#
+
+fn hooks_and_remotes(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Process } fails { bgit.cli.lab.Broken } {
+    let _ = bgit.cli.lab.sh(l, HOOKS, [])?
+    let remote = bgit.cli.lab.sums(l, "up")?
+    for (setup, all) in [("true", true), ("git config core.hooksPath ../hooks", true), ("git config core.hooksPath ../none", false)] {
+        let text = bgit.cli.lab.sh(l, "cd w; $setup; echo x >> a; \"$$BGIT\" add -A >&2; \"$$BGIT\" commit -m x; echo x >> a; \"$$BGIT\" add a; \"$$BGIT\" commit -q -m y; \"$$BGIT\" commit --amend --no-verify -m z --json", [])?
+        let lines = text.trim().split("\n")
+        let skipped = text.contains("hooks SKIPPED: pre-commit, prepare-commit-msg, commit-msg, post-commit")
+        need(skipped == all && text.contains(if all { "bgit never runs repository hooks; run their checks yourself" } else { "hooks: none ran" }), "commit after `$setup` says: $text")?
+        need(lines[lines.len() - 1].contains("\"hooks_run\":false") && lines[lines.len() - 1].contains("\"pre-commit\"") == all, "the JSON says: ${lines[lines.len() - 1]}")?
+        // Also a quiet commit says which checks did not run.
+        need(!all || text.split("SKIPPED").len() == 3, "commit -q does not name the skipped hooks: $text")?
+    }
+    need(bgit.cli.lab.sh(l, "ls | tr '\\n' ' '", [])? == "hooks up w ", "a hook or a program of the configuration ran")?
+    // Nothing that looks like a push exists, and nothing reached the other repository.
+    for line in ["push", "push --force", "commit --push -m x", "commit --force -m x", "commit -f -m x", "commit --force-with-lease -m x", "add --push a", "fetch", "update-ref refs/heads/main HEAD~1"] {
+        let (code, out, wrong) = bgit.cli.lab.tool(l, "w", line.split(" "))?
+        need(code == 2 && out == "" && wrong.contains("Try: bgit "), "`$line` ends with $code: $out$wrong")?
+    }
+    need(bgit.cli.lab.sums(l, "up")? == remote, "the other repository changed")?
+    // The control: these hooks do run, and stop the commit, when Git makes it.
+    let _ = bgit.cli.lab.sh(l, "cd w; git config --unset core.hooksPath; git config --unset core.fsmonitor; echo x >> a; ! git commit -qam x 2>/dev/null; grep -q pre-commit ../RAN", [])?
+    "18 hooks, an fsmonitor, an editor and a signer: none ran in 9 commits, and each commit says which hooks were skipped; no word reaches a remote"
+}
+
+// ---- 23: what the index knows of a file ---------------------------------------------------------------------------------------------------------
+
+fn stat_data(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Process } fails { bgit.cli.lab.Broken } {
+    let _ = bgit.cli.lab.sh(l, r#"git init -q -b main w; cd w; mkdir -p d/e; for i in 1 2 3 4 5 6 7 8 9; do echo $i > f$i; echo $i > d/e/f$i; done; : > empty; ln -s f1 l; chmod +x f2; touch -t 200101010101.01 f3; "$BGIT" add -A
+git ls-files --debug > ../mine; git ls-files -s > ../ids; git diff-files --quiet; mv .git/index ../index; git add -A; git ls-files --debug > ../git; git ls-files -s | cmp - ../ids"#, [])?
+    let want = bgit.cli.lab.sh(l, "cat git", [])?
+    let got = bgit.cli.lab.sh(l, "cat mine", [])?
+    need(want == got, "git ls-files --debug: ${bgit.cli.lab.unlike(want, got)}")?
+    need(want.split("\n").len() > 100, "there is nothing to compare")?
+    "times, device, inode, owner and size of 20 files as git stages them: git takes them for clean without reading one"
+}
+
+// ---- 24: the command line --------------------------------------------------------------------------------------------------------------------------
+
+fn command_line(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Process } fails { bgit.cli.lab.Broken } {
+    let _ = bgit.cli.lab.sh(l, "git init -q -b main w; cd w; mkdir src; echo 1 > src/app.blood; echo r > README.md; git add .; git commit -qm 1; echo 2 >> README.md; git commit -qam 2; echo 3 >> README.md; git commit -qam 3; git branch topic; echo x >> src/app.blood", [])?
+    let commands: Vec<str> = ["status", "add", "commit", "log", "show", "diff", "diff-stat", "changed-files", "refs", "merge-base", "merge-tree", "call", "torture-check"]
+    let asked: u64 = 0
+    // Help works everywhere, also outside a repository and behind other words, and says how to go on.
+    for words in ["--help", "-h", "help"] {
+        let (code, out, wrong) = bgit.cli.lab.tool(l, ".", [words.clone()])?
+        need(code == 0 && wrong == "" && out.starts_with("Use this instead of git for ") && out.split("\n")[1].starts_with("Example: bgit "), "`$words` ends with $code and starts with ${out.split("\n")[0]}")?
+        for part in ["bsap create <repo> <dest> --branch <name>", "bsap list <repo>", "bsap remove <worktree>", "use bsap, not git worktree", "never starts git, a hook or a filter", "cannot push"] { need(out.contains(part), "the help does not say `$part`")? }
+        asked += 1
+    }
+    for c in commands {
+        for words in ["$c --help", "$c -h", "help $c", "--json $c x --help"] {
+            let (code, out, wrong) = bgit.cli.lab.tool(l, ".", words.split(" "))?
+            need(code == 0 && wrong == "" && out.starts_with("bgit $c") && out.contains("\nExample: bgit $c"), "`$words` ends with $code: $out$wrong")?
+            asked += 1
+        }
+        // A flag that the command does not have, and one that stands twice: exit code 2, the flag, and a command that works.
+        for (line, flag) in [("$c --bogus", "--bogus"), ("$c --json --json", "--json"), ("$c -C . -C .", "-C"), ("$c --json=1", "--json"), ("$c -C", "-C")] {
+            let (code, out, wrong) = bgit.cli.lab.tool(l, "w", line.split(" "))?
+            // With --json the error stands in the answer.
+            let said = "$out$wrong"
+            need(code == 2 && said.contains(flag) && said.contains("Try: bgit $c"), "`$line` ends with $code: $said")?
+            asked += 1
+        }
+    }
+    let (_, commit, _) = bgit.cli.lab.tool(l, ".", ["commit", "--help"])?
+    need(commit.contains("NO HOOK RUNS") && commit.contains("cannot push") && commit.contains("The author is the one that Git's configuration sets"), "commit --help says: $commit")?
+    // What is not there never ends with 0.
+    for (line, part) in [("status -- nosuch", "nosuch"), ("log nosuch", "nosuch"), ("log -- nosuch", "nosuch"), ("log main..nosuch", "nosuch"), ("show nosuch", "nosuch"), ("show HEAD:nosuch", "nosuch"), ("diff nosuch", "nosuch"), ("diff -- nosuch", "nosuch"), ("diff-stat HEAD -- nosuch", "nosuch"),
+        ("changed-files nosuch HEAD", "nosuch"), ("refs refs/nosuch", "nosuch"), ("merge-base main nosuch", "nosuch"), ("merge-base main", "merge-base"), ("merge-tree main", "merge-tree"), ("merge-tree nosuch main", "nosuch"), ("add nosuch", "nosuch"), ("add", "nothing is named"),
+        ("commit", "-m"), ("nosuch", "nosuch"), ("status extra", "extra"), ("log -n x", "x"), ("log -n", "-n"), ("status -uno -uall", "-uall"), ("diff --cached --staged", "--staged"), ("add -A --all", "--all"), ("commit --amend --amend -m x", "--amend"), ("-C nosuch status", "nosuch"),
+        ("torture-check --only 99", "checks"), ("help nosuch", "nosuch"), ("", "no command"), ("call log", "call")] {
+        let words: Vec<str> = if line.len() == 0 { [] } else { [x.clone() for x in line.split(" ")] }
+        let (code, out, wrong) = bgit.cli.lab.tool(l, "w", words)?
+        need(code == 2 && out == "" && wrong.contains(part) && wrong.contains("Try: bgit "), "`$line` ends with $code: $out$wrong")?
+        let more: Vec<str> = ["--json"]
+        more.append_move(move words)
+        let (again, json, quiet) = bgit.cli.lab.tool(l, "w", more)?
+        need(again == 2 && quiet == "" && json.starts_with("{\"error\":{\"code\":\""), "`--json $line` ends with $again: $json$quiet")?
+        // The command that the message shows works here.
+        let hint = wrong[(wrong.find("Try: bgit ") ?? 0) + 10..].trim().clone()
+        if !hint.starts_with("torture") && !hint.starts_with("commit") && !hint.starts_with("call") {
+            let (fine, _, why) = bgit.cli.lab.tool(l, "w", hint.split(" "))?
+            need(fine == 0, "`bgit $hint`, which `$line` recommends, ends with $fine: $why")?
+        }
+        asked += 2
+    }
+    // A file that is gone is still something to ask for.
+    let _ = bgit.cli.lab.sh(l, "cd w; git rm -q README.md; git commit -qm gone; \"$$BGIT\" log -- README.md | grep -c . | grep -q 4; \"$$BGIT\" diff HEAD~1 HEAD -- README.md | grep -q '^deleted'; \"$$BGIT\" status -- src", [])?
+    "$asked command lines: help for every command, and exit code 2 with the bad word and a command that works for every wrong one"
+}

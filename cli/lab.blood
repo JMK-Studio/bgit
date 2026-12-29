@@ -14,7 +14,8 @@ pub fn broken(what: str) -> Broken { Broken { what: what.clone() } }
 
 pub fn need(ok: bool, what: str) fails { Broken } { if !ok { fail broken(what) } }
 
-/// Run a shell script in the lab with `$1`, `$2`, ... and give what it prints. The user's Git settings have no say.
+/// Run a shell script in the lab with `$1`, `$2`, ... and give what it prints. `$BGIT` is this program. The user's Git
+/// settings have no say.
 pub fn sh(lab: Lab, script: str, args: Vec<str>) -> str needs { std.sys.Env, std.sys.Process } fails { Broken } {
     let (code, text, wrong) = shell(lab, script, args)?
     if code != 0 { fail broken("a fixture failed with $code: ${wrong.trim()}: ${head(script)}") }
@@ -23,13 +24,26 @@ pub fn sh(lab: Lab, script: str, args: Vec<str>) -> str needs { std.sys.Env, std
 
 /// Like `sh`, with the exit code; the third part is what went to stderr.
 pub fn shell(lab: Lab, script: str, args: Vec<str>) -> (u8, str, str) needs { std.sys.Env, std.sys.Process } fails { Broken } {
-    let c = std.sys.command("/bin/sh")
-    c.args = ["-ec", script.clone(), "sh"]
-    for a in args { c.args.push(a.clone()) }
-    c.cwd = lab.dir.clone()
+    let all: Vec<str> = ["-ec", script.clone(), "sh"]
+    for a in args { all.push(a.clone()) }
+    child(lab, "/bin/sh", lab.dir, move all)?
+}
+
+/// bgit as a program of its own, started in the folder `at`: its exit code, its answer, and what it says on stderr.
+pub fn tool(lab: Lab, at: str, words: Vec<str>) -> (u8, str, str) needs { std.sys.Env, std.sys.Process } fails { Broken } {
+    child(lab, own_path()?, "${lab.dir}/$at", [w.clone() for w in words])?
+}
+
+fn own_path() -> str needs { std.sys.Process } fails { Broken } { std.sys.Process.self_path() catch { std.sys.IoError { .. } => fail broken("bgit does not know where it stands") } }
+
+fn child(lab: Lab, program: str, cwd: str, move args: Vec<str>) -> (u8, str, str) needs { std.sys.Env, std.sys.Process } fails { Broken } {
+    let c = std.sys.command(program)
+    c.args = move args
+    c.cwd = cwd.clone()
     c.timeout_ns = WATCHDOG_NS
     let env: Vec<str> = ["GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_OPTIONAL_LOCKS=0", "GIT_AUTHOR_NAME=A U Thor", "GIT_AUTHOR_EMAIL=author@example.com",
         "GIT_COMMITTER_NAME=C O Mitter", "GIT_COMMITTER_EMAIL=committer@example.com", "TZ=UTC", "LC_ALL=C", "GIT_CEILING_DIRECTORIES=${lab.dir}"]
+    env.push("BGIT=${own_path()?}")
     env.push("HOME=${lab.dir}")
     env.push("XDG_CONFIG_HOME=${lab.dir}/none")
     env.push("PATH=${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}")
@@ -75,7 +89,7 @@ pub fn answers(lab: Lab, at: str, words: Vec<str>, what: str) -> str needs { std
 }
 
 /// The first line in which two texts differ.
-fn unlike(a: str, b: str) -> str {
+pub fn unlike(a: str, b: str) -> str {
     let x = a.split("\n")
     let y = b.split("\n")
     let i: u64 = 0
@@ -118,7 +132,13 @@ pub fn census(lab: Lab, rel: str) -> str needs { std.sys.Env, std.sys.Process } 
     sh(lab, "find \"$$1\" -type f -exec ls -ln {} + | awk '{print $$5, $$NF}' | sort", [rel.clone()])?
 }
 
-// ---- packs that Git would not write ---------------------------------------------------------------------------------------
+/// Every file below a folder with a sum of its content, and every link: what a command that is refused leaves alone. Only
+/// an empty folder for loose objects does not count.
+pub fn sums(lab: Lab, rel: str) -> str needs { std.sys.Env, std.sys.Process } fails { Broken } {
+    sh(lab, "find \"$$1\" -type f -exec cksum {} + | sort; find \"$$1\" ! -type f ! -path '*/objects/??' | sort", [rel.clone()])?
+}
+
+// ---- packs that Git would not write---------------------------------------------------------------------------------------
 
 /// One entry of a made pack: the id it goes by, its type bits, what stands between header and data, and the data.
 pub struct Raw { pub oid: bgit.util.Oid, pub kind: u8, pub size: u64, pub lead: Vec<u8>, pub data: Vec<u8> }

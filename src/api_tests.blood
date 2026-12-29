@@ -53,6 +53,46 @@ test "MemFs: unrelated histories are refused" {
     }
 }
 
+priv fn stage(mut r: Repo, paths: Vec<str>) -> str needs { std.sys.Fs, System } fails { GitError } {
+    let out: str = ""
+    for f in r.add(AddOptions { paths: [x.clone() for x in paths], all: paths.len() == 0 })?.files { out.push("${f.status}${f.path} ") }
+    out
+}
+
+test "MemFs: stage and commit" {
+    provide { std.sys.MemFs } {
+        made()?
+        let who = bgit.ident.Who { name: .Some("N"), email: .Some("n@x") }
+        let o = CommitOptions { message: .Some("one\n"), now: bgit.ident.Stamp { at: 1700000000, zone: 60 }, env_author: bgit.ident.Who { name: .Some("N"), email: .Some("n@x") }, committer: move who }
+        for (path, text) in [("/r/a-b", "1\n"), ("/r/a/c", "2\n"), ("/r/.env", "SECRET\n"), ("/r/.git/hooks/pre-commit", "x")] { std.sys.Fs.make_dir_all(bgit.util.dir(path).to_owned())?; std.sys.write_text(path, text)? }
+        provide { PlainSystem } {
+            let r = open("/r", Options {})?
+            defer close(move r)
+            // Nothing is staged yet, and a commit says so and writes nothing.
+            assert try { let _ = r.commit(o)?; false } catch { GitError { code, .. } => code == .Refused }
+            assert !std.sys.Fs.exists("/r/.git/refs/heads/main")? && !std.sys.Fs.exists("/r/.git/index.lock")?
+            assert try { let _ = stage(mut r, ["a", ".env"])?; false } catch { GitError { code, message } => code == .Refused && message.contains("Nothing was staged") }
+            assert !std.sys.Fs.exists("/r/.git/index")? && !std.sys.Fs.exists("/r/.git/index.lock")?
+            assert stage(mut r, [])? == "Aa-b Aa/c "
+            let one = r.commit(o)?
+            assert one.files.len() == 2 && one.parents.len() == 0 && (one.branch ?? "") == "main" && one.author == "N <n@x> 1700000000 +0100"
+            // `git ls-tree` order: `a-b` stands before the folder `a`.
+            assert r.head()?.oid == .Some(one.oid) && r.show_file("HEAD", "a/c")?.data.len() == 2 && r.changed_files(.Staged, [])?.len() == 0
+            assert std.sys.Fs.read_text("/r/.git/logs/HEAD")? == "${bgit.util.zero().hex()} ${one.oid.hex()} N <n@x> 1700000000 +0100\tcommit (initial): one\n"
+            std.sys.Fs.remove("/r/a/c")?
+            std.sys.write_text("/r/a-b", "changed\n")?
+            assert stage(mut r, ["a", "a-b"])? == "Ma-b Da/c "
+            let two = r.commit(o)?
+            assert two.parents == [one.oid] && two.files.len() == 2 && r.log(LogOptions {})?.commits.len() == 2
+            assert try { let _ = stage(mut r, ["nosuch"])?; false } catch { GitError { code, .. } => code == .BadArgs }
+            // Another process holds the lock.
+            std.sys.write_text("/r/.git/index.lock", "")?
+            assert try { let _ = r.commit(o)?; false } catch { GitError { code, .. } => code == .Busy }
+            assert std.sys.Fs.exists("/r/.git/index.lock")?
+        }
+    }
+}
+
 test "MemFs: conflict-marker-size" {
     provide { std.sys.MemFs } {
         made()?

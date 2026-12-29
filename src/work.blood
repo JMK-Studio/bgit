@@ -2,7 +2,7 @@ namespace bgit.work
 
 // The checkout against the index: which entries are gone or changed, and which files are not tracked. Files are read through
 // bsafe: the open descriptor is proven to be the file at that path below the top. Only a name with a backslash, which bsafe
-// does not open, goes through `bgit.disk.checkout_file`.
+// does not open, goes through `bgit.disk.checkout_read`.
 
 const FILE_MAX: u64 = 1073741824
 
@@ -78,23 +78,32 @@ pub fn Tree.barred(t: Tree, path: str) -> Option<str> {
 /// The content that Git would compare: of a file its bytes as Git stores them, of a link its target. `old` is what the
 /// index has for the path. With `shown` the caller gives the content away, so the fence and the rule against second hard
 /// links count.
-pub fn Tree.content(mut t: Tree, mut s: bgit.odb.Store, old: bgit.util.Oid, path: str, mode: u32, shown: bool, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { bgit.GitError } {
+pub fn Tree.content(mut t: Tree, mut s: bgit.odb.Store, old: bgit.util.Oid, path: str, mode: u32, shown: bool, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { bgit.GitError } { let _ = t.take(mut s, old, path, mode, shown, mut out)? }
+
+/// `content`, and what lstat says of the file that these bytes came from.
+pub fn Tree.take(mut t: Tree, mut s: bgit.odb.Store, old: bgit.util.Oid, path: str, mode: u32, shown: bool, mut out: std.bytes.Bytes) -> std.sys.Stat needs { std.sys.Fs } fails { bgit.GitError } {
     if shown { if t.barred(path) is .Some(why) { fail bgit.refused("behind the fence: $why") } }
     if mode == bgit.tree.LINK {
-        let to = try { std.sys.Fs.read_link("${t.top}/$path")? } catch { std.sys.IoError { path: _, kind: _ } => fail bgit.busy("a link changed while it was read") }
+        let (to, st) = try { let st = std.sys.Fs.lstat("${t.top}/$path")?; (std.sys.Fs.read_link("${t.top}/$path")?, st) } catch { std.sys.IoError { path: _, kind: _ } => fail bgit.busy("a link changed while it was read") }
         out.clear()
         out.push_str(to)
-        return
+        if bgit.disk.sig("${t.top}/$path") != Option.Some(bgit.disk.sign(st)) { fail bgit.busy("a link changed while it was read") }
+        return st
     }
     let loose = bsafe.fence.FencePolicy { allow_exact_paths: [path.clone()], reject_hardlinks: false }
     let policy: bsafe.fence.FencePolicy = if shown { if t.guard is .Some(g) { g.clone() } else { loose } } else { loose }
-    if path.contains("\\") {
+    let st = if path.contains("\\") {
         // A legal name that bsafe does not open. The fence has judged the name above; the rules for the file hold here too.
         let one = if shown { if t.guard is .Some(g) { g.reject_hardlinks } else { false } } else { false }
-        out = bgit.disk.checkout_file(t.top, path, FILE_MAX, if one { .One } else { .Any })?
+        let (b, now) = bgit.disk.checkout_read(t.top, path, FILE_MAX, if one { .One } else { .Any })?
+        out = move b
+        now
     } else {
         let file = bsafe.pinned.read_file_safe(policy, t.top, path, FILE_MAX) catch { e => fail unread(e) }
-        out = std.bytes.Bytes.from_vec(file.bytes.clone())
+        let at = file.stat
+        let bsafe.pinned.SafeFile { bytes, .. } = move file
+        out = std.bytes.Bytes.from_vec(move bytes)
+        at
     }
     let says = t.attrs.of(t.conf, path)?
     let before: Vec<u8> = []
@@ -105,6 +114,7 @@ pub fn Tree.content(mut t: Tree, mut s: bgit.odb.Store, old: bgit.util.Oid, path
         out.clear()
         out.push_str(p)
     }
+    st
 }
 
 /// ce_modified_check_fs: whether the content differs from the entry's.
@@ -157,8 +167,12 @@ fn walkable(top: str, mut w: Way, dir: str) -> bool needs { std.sys.Fs } fails {
     good
 }
 
-/// Every entry in `spec` whose file is gone, or whose lstat data differ (ie_match_stat), in the order of the index.
-pub fn Tree.scan(mut t: Tree, mut s: bgit.odb.Store, ix: bgit.index.Index, spec: bgit.spec.Spec) -> Vec<Dirty> needs { std.sys.Fs } fails { bgit.GitError } {
+/// `examine` for every entry in `spec`.
+pub fn Tree.scan(mut t: Tree, mut s: bgit.odb.Store, ix: bgit.index.Index, spec: bgit.spec.Spec) -> Vec<Dirty> needs { std.sys.Fs } fails { bgit.GitError } { t.examine(mut s, ix, ix.picked(spec.paths))? }
+
+/// Of the entries `rows`, given in the order of the index: every one whose file is gone, or whose lstat data differ
+/// (ie_match_stat).
+pub fn Tree.examine(mut t: Tree, mut s: bgit.odb.Store, ix: bgit.index.Index, rows: Vec<u64>) -> Vec<Dirty> needs { std.sys.Fs } fails { bgit.GitError } {
     let out: Vec<Dirty> = []
     let way = Way { dir: "", good: true }
     let zero = bgit.util.zero()
@@ -166,7 +180,7 @@ pub fn Tree.scan(mut t: Tree, mut s: bgit.odb.Store, ix: bgit.index.Index, spec:
     abs.push_str(t.top)
     abs.push_byte('/')
     let lead = abs.len()
-    for i in ix.picked(spec.paths) {
+    for i in rows {
         let path = ix.path(i)
         let r = ix.rows[i]
         if r.skip { continue }
@@ -213,7 +227,10 @@ fn empty(o: bgit.util.Oid) -> bool { o.a == 0xe69de29bb2d1d643 && o.b == 0x4b8b2
 /// The names of the index without regard to case, as the checkout of a file system that ignores case needs them.
 struct Folded { files: Set<str>, dirs: Set<str> }
 
-struct Hunt { rules: bgit.ignore.Rules, spec: bgit.spec.Spec, out: Vec<str>, folded: Option<Folded>, whole: bool }
+pub struct Hunt { rules: bgit.ignore.Rules, spec: bgit.spec.Spec, out: Vec<str>, folded: Option<Folded>, whole: bool, force: bool }
+
+/// Whether the ignore rules leave `path` out. With `force` none does.
+fn Hunt.skips(mut h: Hunt, path: str, dir: bool) -> bool fails { bgit.GitError } { !h.force && h.rules.ignores(path, dir)? }
 
 fn folded(ix: bgit.index.Index) -> Folded {
     let f = Folded { files: Set.new(), dirs: Set.new() }
@@ -291,13 +308,13 @@ fn hunt(mut t: Tree, mut h: Hunt, ix: bgit.index.Index, dir: str, lo: u64, hi: u
         }
         let path = bgit.util.join(dir, leaf)
         if !(e.kind is .Dir) {
-            if ix.within(path, lo, hi) || !h.spec.covers(path) || h.rules.ignores(path, false)? || has_file(mut h, ix, t.conf.icase, path) { continue }
+            if ix.within(path, lo, hi) || !h.spec.covers(path) || h.skips(path, false)? || has_file(mut h, ix, t.conf.icase, path) { continue }
             found = true
             if probe { break }
             h.out.push(path)
             continue
         }
-        if !h.spec.enters(path) || h.rules.ignores(path, true)? { continue }
+        if !h.spec.enters(path) || h.skips(path, true)? { continue }
         let span = ix.span(path, lo, hi)
         if span.0 < span.1 || has_dir(mut h, ix, t.conf.icase, path) {
             if hunt(mut t, mut h, ix, path, span.0, span.1, probe, depth + 1)? { found = true }
@@ -340,7 +357,7 @@ pub enum Depth {
 
 /// The untracked files in `spec` that no rule ignores, in the order of their names.
 pub fn Tree.untracked(mut t: Tree, ix: bgit.index.Index, spec: bgit.spec.Spec, depth: Depth) -> Vec<str> needs { std.sys.Fs } fails { bgit.GitError } {
-    let h = Hunt { rules: bgit.ignore.rules(t.common, t.settings, t.conf.icase)?, spec: bgit.spec.Spec { paths: spec.paths.clone() }, out: [], folded: .None, whole: depth == .Files }
+    let h = Hunt { rules: bgit.ignore.rules(t.common, t.settings, t.conf.icase)?, spec: bgit.spec.Spec { paths: spec.paths.clone() }, out: [], folded: .None, whole: depth == .Files, force: false }
     let _ = hunt(mut t, mut h, ix, "", 0, ix.rows.len(), false, 0)?
     h.out.sort_by { x, y => std.text.cmp(x, y) }
     std.mem.take(mut h.out)

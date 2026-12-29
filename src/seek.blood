@@ -1,0 +1,147 @@
+namespace bgit.work
+
+// One path at a time, for `bgit add`: what stands there, which untracked files lie below it, and how the index spells it.
+
+/// What stands at a path that a caller named.
+@derive(Copy, Eq)
+pub enum Found {
+    /// Nothing; on a disk that ignores case also a name that is spelled in another way.
+    Missing,
+    /// The ignore rules leave it out.
+    Ignored,
+    File,
+    Dir,
+    /// It is another repository, or lies in one.
+    Foreign,
+    /// It lies behind a symbolic link.
+    Behind,
+    /// A FIFO, a socket or a device.
+    Device,
+}
+
+/// A search for untracked files, with the rules of the checkout. `user` is the user's own ignore file, "" for the one in the
+/// settings folder. With `force` nothing is ignored.
+pub fn Tree.hunter(t: Tree, user: str, force: bool) -> Hunt needs { std.sys.Fs } fails { bgit.GitError } {
+    let own: str = if user.len() > 0 { user.clone() } else if t.settings.len() > 0 { "${t.settings}/git/ignore" } else { "" }
+    Hunt { rules: bgit.ignore.rules_from(t.common, own, t.conf.icase)?, spec: bgit.spec.Spec { paths: [] }, out: [], folded: .None, whole: true, force }
+}
+
+/// Whether `p` starts with `lead` when ASCII letters count without their case.
+fn leads_folded(p: [u8], lead: [u8]) -> bool {
+    if p.len() < lead.len() { return false }
+    for i in 0..lead.len() { if bgit.util.low(p[i]) != bgit.util.low(lead[i]) { return false } }
+    true
+}
+
+/// Whether the index has `path` in another spelling.
+fn twin(ix: bgit.index.Index, path: str) -> bool {
+    for i in 0..ix.rows.len() { let p = ix.path(i); if p.len() == path.len() && leads_folded(p, path) { return true } }
+    false
+}
+
+/// Whether the disk spells the last part of `path` like this. Only a file system that ignores case can answer to a name
+/// that is not there.
+fn spelled(t: Tree, ix: bgit.index.Index, path: str) -> bool needs { std.sys.Fs } fails { bgit.GitError } {
+    if !t.conf.icase || ix.find(path) is .Some(_) { return true }
+    let span = ix.span(path, 0, ix.rows.len())
+    if span.0 < span.1 { return true }
+    let dir = bgit.util.dir(path).to_owned()
+    let list = std.sys.Fs.list(if dir.len() == 0 { t.top.clone() } else { "${t.top}/$dir" }) catch { std.sys.IoError { path: _, kind: _ } => fail bgit.io("a folder of the checkout cannot be read") }
+    let leaf = bgit.util.base(path)
+    for e in list { if e.name == leaf || (t.conf.unicode && !std.bytes.is_ascii(e.name) && (bgit.nfc.compose(e.name) ?? "") == leaf) { return true } }
+    false
+}
+
+/// What stands at `path` ("" for the whole checkout). The untracked files at or below it, each as a path from the top, are
+/// appended to `out`; the path of another repository ends with a slash. No folder beside the way to `path` is read.
+pub fn Tree.seek(mut t: Tree, mut h: Hunt, ix: bgit.index.Index, path: str, mut out: Vec<str>) -> Found needs { std.sys.Fs } fails { bgit.GitError } {
+    let entered: u64 = 0
+    let got = sought(mut t, mut h, ix, path, mut entered)?
+    for _ in 0..entered { h.rules.leave() }
+    out.append_move(std.mem.take(mut h.out))
+    got
+}
+
+fn sought(mut t: Tree, mut h: Hunt, ix: bgit.index.Index, path: str, mut entered: u64) -> Found needs { std.sys.Fs } fails { bgit.GitError } {
+    if path.len() == 0 { let _ = hunt(mut t, mut h, ix, "", 0, ix.rows.len(), false, 0)?; return .Dir }
+    let b: [u8] = path
+    let from: u64 = 0
+    loop {
+        // One part of the way after the other; `at` is the end of the part.
+        let at = bgit.util.find(b, from, '/')
+        let here: str = path[..at].clone()
+        let st = match bgit.disk.see("${t.top}/$here") {
+            .Gone => return .Missing
+            .Lost => fail bgit.io("a file of the checkout cannot be read")
+            .Here(x) => x
+        }
+        let last = at >= b.len()
+        if !last && st.kind is .Symlink { return .Behind }
+        if !last && !(st.kind is .Dir) { return .Missing }
+        if st.kind is .Other { return .Device }
+        if !spelled(t, ix, here)? { return .Missing }
+        let folder: str = if from == 0 { "" } else { path[..from - 1].clone() }
+        if !h.force && h.rules.enter(t.top, folder)? { entered += 1 }
+        if linked(ix, here) { return if last { .File } else { .Foreign } }
+        if !(st.kind is .Dir) {
+            if ix.find(here) is .Some(_) || ix.disputed(here) { return .File }
+            if h.skips(here, false)? { return .Ignored }
+            // Tracked under another spelling: Git does not know this one.
+            if t.conf.icase && twin(ix, here) { return .Missing }
+            h.out.push(here)
+            return .File
+        }
+        if h.skips(here, true)? { return .Ignored }
+        if nested("${t.top}/$here")? { return .Foreign }
+        if last {
+            let span = ix.span(here, 0, ix.rows.len())
+            let _ = hunt(mut t, mut h, ix, here, span.0, span.1, false, 1)?
+            return .Dir
+        }
+        from = at + 1
+    }
+}
+
+/// `path` with the spelling that the index has for its folders, on a disk that ignores case (adjust_dirname_case).
+pub fn Tree.adopted(t: Tree, ix: bgit.index.Index, path: str) -> str {
+    if !t.conf.icase { return path.clone() }
+    let dir = bgit.util.dir(path).to_owned()
+    while dir.len() > 0 {
+        let span = ix.span(dir, 0, ix.rows.len())
+        if span.0 < span.1 { return path.clone() }
+        let lead = "$dir/"
+        for i in 0..ix.rows.len() {
+            let p = ix.path(i)
+            if leads_folded(p, lead) && p.is_char_boundary(lead.len()) { return "${p[..lead.len()]}${path[lead.len()..]}" }
+        }
+        dir = bgit.util.dir(dir).to_owned()
+    }
+    path.clone()
+}
+
+/// Whether an entry that lstat takes for clean has changed since it was staged. That can only be when its file was written in
+/// the second of the index file or later. Git compares seconds, so the next index file would hide the change
+/// (ce_smudge_racily_clean_entry). The index has to come from `open_raw`.
+pub fn Tree.racy(mut t: Tree, mut s: bgit.odb.Store, ix: bgit.index.Index, row: u64) -> bool needs { std.sys.Fs } fails { bgit.GitError } {
+    let r = ix.rows[row]
+    if ix.written == 0 || r.mtime.to_i64() < ix.written || r.skip || r.intent || r.ent.mode == bgit.tree.GITLINK || r.size == 0 { return false }
+    let .Some(st) = bgit.disk.look("${t.top}/${ix.path(row)}") else { return false }
+    if (!(st.kind is .File) && !(st.kind is .Symlink)) || r.mtime != secs(st.modified) || r.size != (st.len & 4294967295).to_u32() { return false }
+    let nanos = std.bytes.load_u32_be(ix.raw, ix.ats[row].to_u64() + 12).to_i64()
+    let whole = std.i64.div_floor(st.modified.ns, 1000000000) * 1000000000
+    // The same time to the nanosecond, and well before the index file: the clocks of file systems tick every ten milliseconds
+    // or faster.
+    if nanos != 0 && whole + nanos == st.modified.ns && st.modified.ns + 20000000 < ix.written_ns { return false }
+    let mode = mode_of(st, r.ent.mode, t.conf.modes)
+    mode != r.ent.mode || differs(mut t, mut s, ix, row, mode)?
+}
+
+/// The name of the filter that the attributes set for `path`, or "".
+pub fn Tree.filter(mut t: Tree, path: str) -> str needs { std.sys.Fs } fails { bgit.GitError } { t.attrs.of(t.conf, path)?.filter.clone() }
+
+/// The mode that Git gives the file `st`, when the index had the mode `was` (0 for a new file).
+pub fn Tree.mode(t: Tree, st: std.sys.Stat, was: u32) -> u32 { mode_of(st, was, t.conf.modes) }
+
+test "names without regard to case" {
+    assert leads_folded("Src/a", "sRC/") && !leads_folded("Src", "src/") && !leads_folded("sr", "src")
+}

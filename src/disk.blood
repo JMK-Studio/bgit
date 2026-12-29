@@ -39,8 +39,9 @@ fn drained(fd: std.os.Fd, len: u64) -> std.bytes.Bytes needs { std.sys.Fs } fail
 }
 
 /// Read a file of the Git folder, at most `cap` bytes. `.None` when it does not exist or is a folder. A link, a device or a
-/// file with a second name is refused.
+/// file with a second name is refused. `/dev/null` is the one exception: a user names it to have no settings, so it is empty.
 pub fn admin_file(path: str, cap: u64, names: Names) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { bgit.GitError } {
+    if path == "/dev/null" { return .Some(std.bytes.Bytes.new()) }
     for _ in 0u64..8 {
         let st = match see(path) {
             .Gone => return .None
@@ -100,7 +101,8 @@ pub fn plain_way(root: str, rel: str) -> bool needs { std.sys.Fs } {
 
 /// Read the regular file at `rel` below the checkout `top`, for the names that bsafe does not open: those with a backslash.
 /// No link is followed. After the read, the path has to lead to the open file still, and that file has to be unchanged.
-pub fn checkout_file(top: str, rel: str, cap: u64, names: Names) -> std.bytes.Bytes needs { std.sys.Fs } fails { bgit.GitError } {
+/// Gives its bytes and what lstat said of it while they were read.
+pub fn checkout_read(top: str, rel: str, cap: u64, names: Names) -> (std.bytes.Bytes, std.sys.Stat) needs { std.sys.Fs } fails { bgit.GitError } {
     let path = "$top/$rel"
     for _ in 0u64..3 {
         if !plain_way(top, rel) { fail bgit.refused("a file is not inside the checkout or no regular file") }
@@ -121,7 +123,7 @@ pub fn checkout_file(top: str, rel: str, cap: u64, names: Names) -> std.bytes.By
         let out = drained(fd, st.len) catch { std.sys.IoError { path: _, kind: _ } => fail bgit.io("a changed file cannot be read") }
         let after = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { path: _, kind: _ } => fail bgit.io("a changed file cannot be read") }
         if out.len() != st.len || sign(after) != sign(st) || after.nlink != st.nlink || !plain_way(top, rel) { continue }
-        if look(path) is .Some(now) { if now.file_id() == st.file_id() { return out } }
+        if look(path) is .Some(now) { if now.file_id() == st.file_id() { return (move out, st) } }
     }
     fail bgit.busy("a file changed while it was read")
 }
@@ -133,7 +135,8 @@ test "MemFs: files of the Git folder" {
         std.sys.Fs.symlink("/g/HEAD", "/g/link")?
         std.sys.Fs.symlink("/out", "/g/refs/away")?
         assert (admin_file("/g/HEAD", 99, .One)? ?? std.bytes.Bytes.new()).len() == 18
-        assert admin_file("/g/none", 9, .One)? is .None && admin_file("/g/refs", 9, .One)? is .None && admin_file("/g/HEAD/x", 9, .One)? is .None
+        assert if admin_file("/dev/null", 9, .One)? is .Some(b) { b.len() == 0 } else { false }
+        assert admin_file("/g/none", 9, .One)? is .None &&admin_file("/g/refs", 9, .One)? is .None && admin_file("/g/HEAD/x", 9, .One)? is .None
         assert try { admin_file("/g/link", 99, .Any)?; false } catch { bgit.GitError { code, .. } => code == .Refused }
         assert try { admin_file("/g/HEAD", 4, .One)?; false } catch { bgit.GitError { code, .. } => code == .TooLarge }
         assert plain_way("/g", "refs/heads/a") && plain_way("/g", "refs/none/a") && !plain_way("/g", "refs/away/a") && plain_way("/g", "a")

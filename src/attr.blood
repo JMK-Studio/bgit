@@ -124,6 +124,9 @@ pub fn attrs(top: str, common: str, settings: str, fold: bool) -> Attrs needs { 
     Attrs { top: top.clone(), fold, fuel: 1000000000, info: outside("$common/info/attributes")?, user, staged: Map.new(), known: Map.new(), lists: [] }
 }
 
+/// Take the user file from `path` in the place of the usual one.
+pub fn Attrs.adopt(mut a: Attrs, path: str) needs { std.sys.Fs } fails { bgit.GitError } { a.user = outside(bgit.disk.followed(path))? }
+
 fn folder(mut a: Attrs, dir: str) -> Option<u64> needs { std.sys.Fs } fails { bgit.GitError } {
     if a.known.lookup_str(dir) is .Some(at) { return at }
     let rel = bgit.util.join(dir, ".gitattributes")

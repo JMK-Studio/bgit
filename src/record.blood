@@ -1,0 +1,186 @@
+namespace bgit.record
+
+// What a commit is made of: the trees of the index, the message, and the commit object itself.
+
+const CODES: [(u32, str); 5] = [(bgit.tree.FILE, "100644 "), (bgit.tree.EXEC, "100755 "), (bgit.tree.LINK, "120000 "), (bgit.tree.GITLINK, "160000 "), (bgit.tree.DIR, "40000 ")]
+
+/// One entry of a tree object.
+pub fn item(mut out: std.bytes.Bytes, e: bgit.tree.Ent, name: [u8]) {
+    for (mode, code) in CODES { if mode == e.mode { out.push_str(code) } }
+    out.push_bytes(name)
+    out.push_byte(0)
+    e.oid.push_raw(mut out)
+}
+
+/// Write the tree of the entries `lo..hi`, which lie below the folder `dir`, and give its id; none when nothing is in it.
+/// `base` is the tree that the folder had before. Only the folders in `news` differ from it, so for every other one its id
+/// is taken from there and nothing is read, hashed or written.
+///
+/// The index is sorted by whole paths, and that is the order of a tree: `foo-bar`, `foo/bar`, `foo0`.
+pub fn tree(mut s: bgit.odb.Store, mut w: bgit.write.Objects, ix: bgit.index.Index, base: Option<bgit.util.Oid>, news: Set<str>, dir: str, lo: u64, hi: u64, depth: u64) -> Option<bgit.util.Oid> needs { std.sys.Fs } fails { bgit.GitError } {
+    if depth > 400 { fail bgit.unsupported("the folders are nested too deeply") }
+    let old: Vec<u8> = []
+    if base is .Some(o) { bgit.tree.read(mut s, o, mut old)? }
+    let out = std.bytes.Bytes.with_capacity(old.len() + 64)
+    let skip = if dir.len() == 0 { 0 } else { dir.len() + 1 }
+    let i: u64 = 0
+    let j = lo
+    while j < hi {
+        let full = ix.path(j)
+        let end = bgit.util.find(full, skip, '/')
+        if end == full.len() {
+            // `git add -N`: the path is known, but nothing is staged.
+            if !ix.rows[j].intent { let b: [u8] = full; item(mut out, ix.rows[j].ent, b[skip..]) }
+            j += 1
+            continue
+        }
+        let path: str = full[..end].clone()
+        let name: [u8] = path
+        let span = ix.span(path, j, hi)
+        if span.1 <= j { fail bgit.corrupt("the index is out of order") }
+        let was: Option<bgit.util.Oid> = .None
+        while i < old.len() {
+            let it = bgit.tree.item(old, i)?
+            let turn = bgit.tree.order(old.view_of()[it.from..it.to], it.ent.mode, name[skip..], bgit.tree.DIR)
+            if turn is .Greater { break }
+            i = it.next
+            if turn is .Equal { was = .Some(it.ent.oid); break }
+        }
+        let now = if was is .Some(_) && !news.contains(path) { was } else { tree(mut s, mut w, ix, was, news, path, j, span.1, depth + 1)? }
+        if now is .Some(o) { item(mut out, bgit.tree.Ent { mode: bgit.tree.DIR, oid: o }, name[skip..]) }
+        j = span.1
+    }
+    if out.len() == 0 { return .None }
+    .Some(w.put("tree", out)?)
+}
+
+/// The message as `git commit -m` keeps it (commit.cleanup=whitespace): no blanks at line ends, no empty lines at both ends,
+/// one at most in between, and a line end behind the last line.
+pub fn message(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let gap = false
+    for line in text.split("\n") {
+        let b: [u8] = line
+        let to = b.len()
+        while to > 0 && bgit.util.is_space(b[to - 1]) { to -= 1 }
+        if to == 0 { gap = out.len() > 0; continue }
+        if gap { out.push_byte('\n'); gap = false }
+        out.push_bytes(b[..to])
+        out.push_byte('\n')
+    }
+    bgit.util.text(out)
+}
+
+/// The first line of a message with single blanks, as it stands in a reflog.
+pub fn subject(message: str) -> str {
+    let b: [u8] = message
+    let out = std.bytes.Bytes.new()
+    let gap = false
+    for c in b[..bgit.util.find(b, 0, 10)] {
+        if bgit.util.is_space(c) { gap = out.len() > 0; continue }
+        if gap { out.push_byte(32); gap = false }
+        out.push_byte(c)
+    }
+    bgit.util.text(out)
+}
+
+/// What an amended commit hands on to its successor.
+pub struct Old { pub author: str, pub message: str, pub extra: std.bytes.Bytes }
+
+/// The author's line, the message and the other headers of a commit. Its signature goes: it does not fit the new content.
+pub fn old(b: [u8]) -> Old fails { bgit.GitError } {
+    let out = Old { author: "", message: "", extra: std.bytes.Bytes.new() }
+    let i: u64 = 0
+    let keep = false
+    while i < b.len() && b[i] != '\n' {
+        let end = bgit.util.find(b, i, '\n')
+        if end >= b.len() { fail bgit.corrupt("a commit ends inside its head") }
+        if b[i] != ' ' {
+            keep = true
+            for k in ["tree ", "parent ", "author ", "committer ", "gpgsig ", "gpgsig-sha256 ", "encoding "] { if bgit.util.at(b, i, k) { keep = false } }
+            if bgit.util.at(b, i, "author ") { out.author = bgit.util.name(b[i + 7..end])? }
+            if bgit.util.at(b, i, "encoding ") { fail bgit.unsupported("the commit to amend is not in UTF-8") }
+        }
+        if keep { out.extra.push_bytes(b[i..end + 1]) }
+        i = end + 1
+    }
+    if i < b.len() { out.message = bgit.util.name(b[i + 1..])? }
+    out
+}
+
+/// The line of a person with another moment: everything behind the address is replaced.
+pub fn redated(line: str, at: bgit.ident.Stamp) -> str fails { bgit.GitError } {
+    let who = line[..(line.find("> ") ?? fail bgit.corrupt("a commit has a broken author")) + 1].clone()
+    let made = bgit.ident.line("author", bgit.ident.Who { name: .Some("x"), email: .Some("x"), at: .Some(at) }, [], bgit.ident.User {}, at)?
+    "$who${made[(made.find("> ") ?? 0) + 1..]}"
+}
+
+/// The person of a line with the moment of another one.
+pub fn renamed(line: str, person: str) -> str fails { bgit.GitError } {
+    let at = line.find("> ") ?? fail bgit.corrupt("a commit has a broken author")
+    "${person[..(person.find("> ") ?? 0) + 1]}${line[at + 1..]}"
+}
+
+pub fn commit(tree: bgit.util.Oid, parents: Vec<bgit.util.Oid>, author: str, committer: str, extra: [u8], message: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(message.len() + 400)
+    b.push_str("tree ")
+    tree.push_hex(mut b)
+    for p in parents { b.push_str("\nparent "); p.push_hex(mut b) }
+    b.push_str("\nauthor $author\ncommitter $committer\n")
+    b.push_bytes(extra)
+    b.push_byte('\n')
+    b.push_str(message)
+    b
+}
+
+test "messages" {
+    assert message("a") == "a\n" && message("\n\n a \t\n\n\n\nb\r\n\n") == " a\n\nb\n" && message(" \n\t\n") == "" && message("a\nb") == "a\nb\n"
+    assert subject("one  two\tthree \n\nx\n") == "one two three" && subject("") == ""
+}
+
+test "what an amended commit keeps" {
+    let a: str = "0123456789abcdef0123456789abcdef01234567"
+    let c = old("tree $a\nparent $a\nauthor A <a@b> 5 +0100\ncommitter C <c@d> 6 +0000\nmergetag object $a\n type x\ngpgsig ---\n more\n\nm\n\nbody\n")?
+    assert c.author == "A <a@b> 5 +0100" && c.message == "m\n\nbody\n" && bgit.util.text(c.extra) == "mergetag object $a\n type x\n"
+    assert redated(c.author, bgit.ident.Stamp { at: 9, zone: 0 - 60 })? == "A <a@b> 9 -0100" && renamed(c.author, "N <n@n> 1 +0000")? == "N <n@n> 5 +0100"
+    assert try { let _ = old("tree $a\nauthor A <a@b> 5 +0100\nencoding latin1\n\nm")?; false } catch { bgit.GitError { code, .. } => code == .Unsupported }
+    let o = bgit.util.oid_hex(a, 0) ?? bgit.util.zero()
+    let b = commit(o, [o], "A <a@b> 5 +0100", "C <c@d> 6 +0000", b"", "m\n")
+    assert bgit.graph.decode(b)?.parents.len() == 1 && bgit.commit.shown(b).author.name == "A" && bgit.commit.shown(b).subject == "m"
+}
+
+test "MemFs: trees of an index" {
+    provide { std.sys.MemFs, bgit.PlainSystem } {
+        std.sys.Fs.make_dir_all("/r/.git/objects/pack")?
+        let s = bgit.odb.store("/r", "/r/.git")
+        defer bgit.odb.close(move s)
+        let _ = s.scan()?
+        let w = bgit.write.objects("/r/.git")?
+        let ix = bgit.index.index()
+        bgit.stage.empty(mut ix)?
+        assert tree(mut s, mut w, ix, .None, Set.new(), "", 0, 0, 0)? is .None
+        let edits: Vec<(str, bgit.stage.Edit)> = []
+        for path in ["foo-bar", "foo/bar", "foo/deep/x", "foo0", "z/y"] {
+            let e = bgit.stage.spot(ix, path)
+            bgit.stage.entry(path, bgit.tree.Ent { mode: bgit.tree.FILE, oid: bgit.odb.EMPTY_BLOB }, std.sys.Stat { kind: .File, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 1 }, (0, 0), mut e.body)
+            e.more = 1
+            edits.push((path.clone(), move e))
+        }
+        let b = bgit.stage.spliced(ix, edits)?
+        bgit.index.parse(b, mut ix)?
+        let .Some(top) = tree(mut s, mut w, ix, .None, Set.new(), "", 0, 5, 0)? else { assert false; return }
+        assert w.made == 4
+        let l = bgit.write.lock("/r/.git/index", "index")?
+        w.settle(l)?
+        l.drop()
+        // Git's own order of this tree, and nothing to do when nothing is new.
+        let raw: Vec<u8> = []
+        bgit.tree.read(mut s, top, mut raw)?
+        let got: Vec<str> = []
+        let i: u64 = 0
+        while i < raw.len() { let it = bgit.tree.item(raw, i)?; got.push(bgit.util.text(raw.view_of()[it.from..it.to])); i = it.next }
+        assert got == ["foo-bar", "foo", "foo0", "z"]
+        assert tree(mut s, mut w, ix, .Some(top), Set.new(), "", 0, 5, 0)? == Option.Some(top) && w.made == 4
+        assert (bgit.tree.lookup(mut s, top, "foo/deep/x")? ?? bgit.tree.Ent { mode: 0, oid: top }).oid == bgit.odb.EMPTY_BLOB
+    }
+}

@@ -1,0 +1,350 @@
+namespace bgit.ident
+
+// Who writes a commit and when. The name and the address come from the caller (options, GIT_AUTHOR_NAME and its like), then
+// from Git's configuration in Git's order. bgit never makes one up from the account or the host: a commit without a known
+// author is refused.
+
+/// The user's own Git configuration, which only `add` and `commit` read. The library opens no environment, so the caller says
+/// where it is.
+pub struct User {
+    /// The home folder, for `~/` in paths.
+    pub home: str = ""
+    /// Git's configuration files outside the repository, the weakest first: the system's, then the user's. A missing one is skipped.
+    pub files: Vec<str> = []
+    /// Settings that count more than every file (GIT_CONFIG_COUNT).
+    pub extra: Vec<bgit.config.Entry> = []
+    /// The address when nothing else gives one (EMAIL).
+    pub email: str = ""
+}
+
+/// A moment as a commit has it: seconds since 1970, and the zone in minutes east of UTC.
+@derive(Copy, Eq)
+pub struct Stamp { pub at: u64, pub zone: i64 }
+
+/// What a caller says of an author or a committer. What it leaves out comes from the configuration.
+pub struct Who { pub name: Option<str> = .None, pub email: Option<str> = .None, pub at: Option<Stamp> = .None }
+
+// ---- configuration ------------------------------------------------------------------------------------------------------------
+
+struct Walk { home: str, place: bgit.repo.Place, urls: Vec<str>, fuel: u64, out: Vec<bgit.config.Entry> }
+
+/// Every setting that counts in the repository, the weakest first: the user's files with the files they include, the
+/// repository's own (`conf`), then the caller's.
+pub fn settings(u: User, place: bgit.repo.Place, conf: bgit.config.Conf) -> Vec<bgit.config.Entry> needs { std.sys.Fs } fails { bgit.GitError } {
+    for e in conf.entries { if e.key == "include.path" || e.key.starts_with("includeif.") { fail bgit.unsupported("the repository's own Git config includes another file; bgit does not follow it") } }
+    let w = Walk { home: if u.home.len() > 0 { bgit.disk.followed(u.home) } else { "" }, urls: [e.value.clone() for e in conf.entries if e.key.starts_with("remote.") && e.key.ends_with(".url")], fuel: 100000000, out: [],
+                   place: bgit.repo.Place { top: place.top.clone(), gitdir: place.gitdir.clone(), common: place.common.clone(), root: place.root.clone() } }
+    for f in u.files { file(mut w, f, 0)? }
+    for e in conf.entries { w.out.push(e.clone()) }
+    for e in u.extra { w.out.push(e.clone()) }
+    std.mem.take(mut w.out)
+}
+
+fn file(mut w: Walk, path: str, depth: u64) needs { std.sys.Fs } fails { bgit.GitError } {
+    if depth > 10 { fail bgit.corrupt("the user's Git config includes too many files, or itself") }
+    let .Some(raw) = bgit.disk.admin_file(bgit.disk.followed(path), 1 << 22, .Any)? else { return }
+    let list: Vec<bgit.config.Entry> = []
+    bgit.config.parse(raw, mut list)?
+    for e in move list {
+        let to: str = if e.key == "include.path" || (e.key.starts_with("includeif.") && e.key.ends_with(".path") && holds(mut w, e.key, path)?) { e.value.clone() } else { "" }
+        w.out.push(move e)
+        if to.len() > 0 { file(mut w, beside(w, path, to)?, depth + 1)? }
+    }
+}
+
+/// The path of an included file: from the home folder, absolute, or beside the file that names it.
+fn beside(w: Walk, from: str, to: str) -> str fails { bgit.GitError } {
+    if to.starts_with("/") { return to.clone() }
+    if to.starts_with("~/") { return "${w.home}${to[1..]}" }
+    if to.starts_with("~") { fail bgit.unsupported("the user's Git config names a file in another user's home") }
+    "${bgit.util.dir(from)}/$to"
+}
+
+/// Text that a pattern has to match as it is.
+fn escaped(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let b: [u8] = text
+    for c in b { if bgit.wild.special(c) || c == '\\' { out.push_byte('\\') }; out.push_byte(c) }
+    bgit.util.text(out)
+}
+
+/// Whether the condition of an `includeIf` is true here. Git skips the conditions that it does not know, and so does this.
+fn holds(mut w: Walk, key: str, from: str) -> bool needs { std.sys.Fs } fails { bgit.GitError } {
+    // `includeif.` at the start and `.path` at the end.
+    if key.len() < 16 { return false }
+    let cond: str = key[10..key.len() - 5].clone()
+    let fold = cond.starts_with("gitdir/i:")
+    if fold || cond.starts_with("gitdir:") {
+        let p: str = cond[(if fold { 9 } else { 7 })..].clone()
+        if p.starts_with("~/") { p = "${escaped(w.home)}${p[1..]}" }
+        else if p.starts_with("./") { p = "${escaped(bgit.util.dir(bgit.disk.followed(from)).to_owned())}${p[1..]}" }
+        else if !p.starts_with("/") { p = "**/$p" }
+        if p.ends_with("/") { p.push("**") }
+        return bgit.wild.matches(p, w.place.gitdir, bgit.wild.Mode { path: true, fold }, mut w.fuel)?
+    }
+    if cond.starts_with("onbranch:") {
+        let .Some(head) = bgit.disk.admin_file("${w.place.gitdir}/HEAD", 4096, .One)? else { return false }
+        let lead: str = "ref: refs/heads/"
+        if !bgit.util.at(head, 0, lead) { return false }
+        let p: str = cond[9..].clone()
+        if p.ends_with("/") { p.push("**") }
+        return bgit.wild.matches(p, bgit.util.trim(head.view_of()[lead.len()..]), bgit.wild.Mode { path: true, fold: false }, mut w.fuel)?
+    }
+    let remote: str = "hasconfig:remote.*.url:"
+    if cond.starts_with(remote) { for u in w.urls { if bgit.wild.matches(cond[remote.len()..], u, bgit.wild.Mode { path: true, fold: false }, mut w.fuel)? { return true } } }
+    false
+}
+
+/// The value of `key` that counts: the last one.
+pub fn last(list: Vec<bgit.config.Entry>, key: str) -> Option<str> {
+    let i = list.len()
+    while i > 0 { i -= 1; if list[i].key == key { return .Some(list[i].value.clone()) } }
+    .None
+}
+
+/// Whether the boolean `key` is on.
+pub fn on(list: Vec<bgit.config.Entry>, key: str) -> bool fails { bgit.GitError } {
+    let i = list.len()
+    while i > 0 { i -= 1; if list[i].key == key { return bgit.config.truth(list[i])? } }
+    false
+}
+
+/// A path among the settings, with the home folder in the place of `~`.
+pub fn path_of(u: User, value: str) -> str { if value.starts_with("~/") { "${u.home}${value[1..]}" } else { value.clone() } }
+
+// ---- people -----------------------------------------------------------------------------------------------------------------------
+
+fn crud(c: u8) -> bool { c <= 32 || c == ',' || c == ':' || c == ';' || c == '<' || c == '>' || c == '"' || c == '\\' || c == '\'' }
+
+/// strbuf_addstr_without_crud: no odd signs around a name, and none inside that would break the line of the commit. The dot
+/// of `A. N. Other Jr.` stays, as in today's Git; an old Git (2.43) takes it away.
+fn clean(text: str) -> str {
+    let b: [u8] = text
+    let lo: u64 = 0
+    let hi = b.len()
+    while lo < hi && crud(b[lo]) { lo += 1 }
+    while hi > lo && crud(b[hi - 1]) { hi -= 1 }
+    let out = std.bytes.Bytes.new()
+    for c in b[lo..hi] { if c != '\n' && c != '<' && c != '>' && c != 0 { out.push_byte(c) } }
+    bgit.util.text(out)
+}
+
+/// `Name <address>` as `--author` takes it.
+pub fn parse(text: str) -> Who fails { bgit.GitError } {
+    let bad = bgit.bad_args("--author has to be \"Name <address>\", not \"$text\"")
+    let open = text.find("<") ?? fail bad
+    if !text.ends_with(">") || text[open + 1..text.len() - 1].contains("<") || text[open + 1..text.len() - 1].contains(">") { fail bad }
+    let name = text[..open].trim()
+    if clean(name).len() == 0 { fail bad }
+    Who { name: .Some(name.clone()), email: .Some(text[open + 1..text.len() - 1].clone()), at: .None }
+}
+
+fn two(mut out: std.bytes.Bytes, n: u64) { if n < 10 { out.push_byte('0') }; out.push_u64(n) }
+
+/// `Name <address> seconds zone`, for `role` ("author" or "committer"). `list` comes from `settings`.
+pub fn line(role: str, w: Who, list: Vec<bgit.config.Entry>, u: User, now: Stamp) -> str fails { bgit.GitError } {
+    let name = if w.name is .Some(n) { n.clone() } else { last(list, "$role.name") ?? last(list, "user.name") ?? "" }
+    let email = if w.email is .Some(e) { Option.Some(e.clone()) } else { last(list, "$role.email") }
+    if email is .None { email = last(list, "user.email") }
+    if email is .None && u.email.len() > 0 { email = .Some(u.email.clone()) }
+    let said = clean(name)
+    let upper = std.text.ascii_upper_str(role)
+    if said.len() == 0 { fail bgit.bad_args("the $role has no name. bgit does not make one up: set user.name in Git's config, or GIT_${upper}_NAME") }
+    let .Some(address) = email else { fail bgit.bad_args("the $role has no address. bgit does not make one up: set user.email in Git's config, or GIT_${upper}_EMAIL") }
+    let t = w.at ?? now
+    let out = std.bytes.Bytes.new()
+    out.push_str("$said <${clean(address)}> ${t.at} ")
+    let far = (if t.zone < 0 { 0 - t.zone } else { t.zone }).to_u64()
+    out.push_byte(if t.zone < 0 { '-' } else { '+' })
+    two(mut out, far / 60)
+    two(mut out, far % 60)
+    bgit.util.text(out)
+}
+
+// ---- dates -------------------------------------------------------------------------------------------------------------------------
+
+/// A date as it was written. Without a zone, `at` is the reading of the local clock, except when `exact`: then it is the
+/// seconds since 1970 themselves.
+@derive(Copy, Eq)
+pub struct Moment { pub at: i64, pub zone: Option<i64>, pub exact: bool }
+
+struct Reader { b: Vec<u8>, i: u64 }
+
+fn Reader.peek(r: Reader) -> u8 { if r.i < r.b.len() { r.b[r.i] } else { 0 } }
+
+fn Reader.eat(mut r: Reader, c: u8) -> bool { if r.i < r.b.len() && r.b[r.i] == c { r.i += 1; true } else { false } }
+
+/// A number of `least` to `most` digits.
+fn Reader.digits(mut r: Reader, least: u64, most: u64) -> Option<i64> {
+    let from = r.i
+    while r.i < r.b.len() && r.i - from < most && bgit.util.is_digit(r.b[r.i]) { r.i += 1 }
+    if r.i - from < least { return .None }
+    if bgit.util.decimal(r.b.view_of()[from..r.i]) is .Some(n) { .Some(n.to_i64()) } else { .None }
+}
+
+fn Reader.word(mut r: Reader) -> str {
+    let from = r.i
+    while r.i < r.b.len() && bgit.util.low(r.b[r.i]) >= 'a' && bgit.util.low(r.b[r.i]) <= 'z' { r.i += 1 }
+    std.text.ascii_lower_str(bgit.util.text(r.b.view_of()[from..r.i]))
+}
+
+/// `Z`, `+01:30`, `+0130` or `+01`, in minutes; none when it is no zone.
+fn Reader.zone(mut r: Reader) -> Option<i64> {
+    if r.eat('Z') { return .Some(0) }
+    let minus = r.peek() == '-'
+    if !r.eat('+') && !r.eat('-') { return .None }
+    let .Some(h) = r.digits(2, 2) else { return .None }
+    let _ = r.eat(':')
+    let m = if bgit.util.is_digit(r.peek()) { r.digits(2, 2) ?? 99 } else { 0 }
+    if h > 14 || m > 59 { return .None }
+    .Some(if minus { 0 - (h * 60 + m) } else { h * 60 + m })
+}
+
+/// Days from 1970-01-01 to a day of the civil calendar (Howard Hinnant's algorithm).
+fn days(y: i64, m: i64, d: i64) -> i64 {
+    let year = if m <= 2 { y - 1 } else { y }
+    let era = year / 400
+    let yoe = year - era * 400
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+
+fn month_days(y: i64, m: i64) -> i64 { if m == 2 { if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 { 29 } else { 28 } } else if m == 4 || m == 6 || m == 9 || m == 11 { 30 } else { 31 } }
+
+const MONTHS: [str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+
+fn month(word: str) -> Option<i64> { for i in 0u64..12 { if word.len() >= 3 && word.starts_with(MONTHS[i]) { return .Some(i.to_i64() + 1) } }; .None }
+
+/// `hh:mm[:ss[.fraction]]`, in seconds.
+fn Reader.clock(mut r: Reader) -> Option<i64> {
+    let .Some(h) = r.digits(2, 2) else { return .None }
+    if !r.eat(':') { return .None }
+    let .Some(m) = r.digits(2, 2) else { return .None }
+    let s: i64 = 0
+    if r.eat(':') { let .Some(x) = r.digits(2, 2) else { return .None }; s = x; if r.eat('.') { let .Some(_) = r.digits(1, 12) else { return .None } } }
+    if h > 23 || m > 59 || s > 60 { return .None }
+    .Some(h * 3600 + m * 60 + s)
+}
+
+fn read(mut r: Reader) -> Option<Moment> {
+    let day: Option<(i64, i64, i64)> = .None
+    let time: Option<i64> = .None
+
+    if bgit.util.is_digit(r.peek()) && r.b.len() > 9 && r.b[4] == '-' {
+        // ISO 8601
+        let .Some(y) = r.digits(4, 4) else { return .None }
+        if !r.eat('-') { return .None }
+        let .Some(m) = r.digits(2, 2) else { return .None }
+        if !r.eat('-') { return .None }
+        let .Some(d) = r.digits(2, 2) else { return .None }
+        day = .Some((y, m, d))
+        if !r.eat('T') && !r.eat(' ') { return .None }
+        time = r.clock()
+    } else {
+        // `Tue, 14 Nov 2023 22:13:20` as in mail, `Tue Nov 14 22:13:20 2023` as in `git log`.
+        if !bgit.util.is_digit(r.peek()) {
+            let w = r.word()
+            if !" mon tue wed thu fri sat sun ".contains(" $w ") { return .None }
+            let _ = r.eat(',')
+            if !r.eat(' ') { return .None }
+        }
+        if bgit.util.is_digit(r.peek()) {
+            let .Some(d) = r.digits(1, 2) else { return .None }
+            if !r.eat(' ') { return .None }
+            let .Some(m) = month(r.word()) else { return .None }
+            if !r.eat(' ') { return .None }
+            let .Some(y) = r.digits(4, 4) else { return .None }
+            day = .Some((y, m, d))
+            if !r.eat(' ') { return .None }
+            time = r.clock()
+        } else {
+            let .Some(m) = month(r.word()) else { return .None }
+            if !r.eat(' ') { return .None }
+            let .Some(d) = r.digits(1, 2) else { return .None }
+            if !r.eat(' ') { return .None }
+            time = r.clock()
+            if !r.eat(' ') { return .None }
+            let .Some(y) = r.digits(4, 4) else { return .None }
+            day = .Some((y, m, d))
+        }
+    }
+    let .Some((y, m, d)) = day else { return .None }
+    let .Some(s) = time else { return .None }
+    if y < 1970 || m < 1 || m > 12 || d < 1 || d > month_days(y, m) { return .None }
+    let _ = r.eat(' ')
+    let zone: Option<i64> = .None
+    if r.i < r.b.len() { zone = r.zone(); if zone is .None || r.i < r.b.len() { return .None } }
+    .Some(Moment { at: days(y, m, d) * 86400 + s, zone, exact: false })
+}
+
+/// The dates that bgit takes: seconds and zone as in a commit (`1700000000 +0130`, `@0 +0000`), ISO 8601, the date of a mail
+/// and of `git log`. Words like `yesterday` are an error, because a wrong guess would stand in the history.
+pub fn date(text: str) -> Moment fails { bgit.GitError } {
+    let bad = bgit.bad_args("\"$text\" is no date that bgit takes. Try \"2026-01-31T12:00:00+01:00\" or \"1700000000 +0100\"")
+    let r = Reader { b: std.bytes.of_str(text.trim()), i: 0 }
+    let at = r.eat('@')
+    let n: u64 = r.i
+    while n < r.b.len() && bgit.util.is_digit(r.b[n]) { n += 1 }
+    if at || (n >= 9 && (n == r.b.len() || r.b[n] == ' ')) {
+        let .Some(secs) = r.digits(1, 12) else { fail bad }
+        if r.i == r.b.len() { return Moment { at: secs, zone: .None, exact: true } }
+        if !r.eat(' ') { fail bad }
+        let .Some(zone) = r.zone() else { fail bad }
+        if r.i < r.b.len() { fail bad }
+        return Moment { at: secs, zone: .Some(zone), exact: true }
+    }
+    let .Some(m) = read(mut r) else { fail bad }
+    m
+}
+
+/// The stamp of a date. `east` gives the seconds east of UTC that the local clock has at a moment.
+pub fn stamp(m: Moment, east: i64) -> Stamp fails { bgit.GitError } {
+    let zone = m.zone ?? east / 60
+    let at = if m.exact { m.at } else { m.at - zone * 60 }
+    if at < 0 { fail bgit.bad_args("a date before 1970 cannot stand in a commit") }
+    Stamp { at: at.to_u64(), zone }
+}
+
+test "dates" {
+    let good: Vec<(str, u64, i64)> = [("1700000000 +0130", 1700000000, 90), ("@0 +0000", 0, 0), ("2023-11-14T22:13:20Z", 1700000000, 0), ("2023-11-14T23:43:20+01:30", 1700000000, 90), ("2023-11-14 17:13:20 -0500", 1700000000, 0 - 300),
+        ("Tue, 14 Nov 2023 22:13:20 +0000", 1700000000, 0), ("14 Nov 2023 22:13:20 +0000", 1700000000, 0), ("Tue Nov 14 22:13:20 2023 +0000", 1700000000, 0), ("2000-02-29T00:00:00.123Z", 951782400, 0), ("2099-12-31T23:59:59Z", 4102444799, 0), ("1700000000", 1700000000, 60), ("2023-11-14T23:13:20", 1700000000, 60)]
+    for (text, at, zone) in good { assert stamp(date(text)?, 3600)? == Stamp { at, zone } }
+    for bad in ["", "yesterday", "now", "2023-11-14", "2023-02-29T00:00:00Z", "2023-13-01T00:00:00Z", "2023-11-14T25:00:00Z", "12345", "1700000000 x", "1700000000 +0130 x", "Foo, 14 Nov 2023 22:13:20 +0000", "2023-11-14T22:13:20Zx", "1700000000 +2500", "@", "@x"] {
+        assert try { let _ = date(bad)?; false } catch { bgit.GitError { code, .. } => code == .BadArgs }
+    }
+}
+
+test "names" {
+    let now = Stamp { at: 5, zone: 0 - 90 }
+    let list: Vec<bgit.config.Entry> = []
+    bgit.config.parse("[user]\nname = First\nemail = a@b\nname = \" Åsa B. <x>\"\n[committer]\nname = Con\n", mut list)?
+    assert line("author", Who {}, list, User {}, now)? == "Åsa B. x <a@b> 5 -0130"
+    assert line("committer", Who { at: .Some(Stamp { at: 7, zone: 60 }) }, list, User {}, now)? == "Con <a@b> 7 +0100"
+    assert line("author", parse("Ann O <ann@x>")?, list, User {}, now)? == "Ann O <ann@x> 5 -0130"
+    assert line("author", Who { name: .Some("N") }, [], User { email: "e@f" }, now)? == "N <e@f> 5 -0130"
+    let none: Vec<bgit.config.Entry> = []
+    for (w, l) in [(Who {}, false), (Who { name: .Some("N") }, false), (Who { name: .Some(" ,;") }, true)] {
+        assert try { let _ = line("author", w, if l { list } else { none }, User {}, now)?; false } catch { bgit.GitError { code, message } => code == .BadArgs && message.contains("does not make one up") }
+    }
+    for bad in ["Ann", "<a@b>", "Ann <a@b", "Ann <a@b> x", "Ann <a<b>"] { assert try { let _ = parse(bad)?; false } catch { bgit.GitError { code, .. } => code == .BadArgs } }
+}
+
+test "MemFs: included files and conditions" {
+    provide { std.sys.MemFs } {
+        for d in ["/h/work", "/h/play/r/.git", "/h/conf"] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.write_text("/h/play/r/.git/HEAD", "ref: refs/heads/topic/x\n")?
+        let place = bgit.repo.Place { top: "/h/play/r", gitdir: "/h/play/r/.git", common: "/h/play/r/.git", root: "/h/play/r" }
+        let u = User { home: "/h", files: ["/none", "/h/.gitconfig"] }
+        for (cond, want) in [("[include]", true), ("[includeIf \"gitdir:~/play/\"]", true), ("[includeIf \"gitdir:~/work/\"]", false), ("[includeIf \"gitdir:play/\"]", true), ("[includeIf \"gitdir:PLAY/\"]", false), ("[includeIf \"gitdir/i:PLAY/\"]", true),
+            ("[includeIf \"gitdir:./play/**\"]", true), ("[includeIf \"onbranch:topic/\"]", true), ("[includeIf \"onbranch:main\"]", false), ("[includeIf \"hasconfig:remote.*.url:https://x/**\"]", true), ("[includeIf \"hasconfig:remote.*.url:https://y/**\"]", false), ("[includeIf \"future:x\"]", false)] {
+            std.sys.write_text("/h/.gitconfig", "[user]\nname = Plain\n$cond\npath = conf/more\n")?
+            std.sys.write_text("/h/conf/more", "[user]\nname = Other\n")?
+            let conf = bgit.config.plain()
+            bgit.config.parse("[remote \"o\"]\nurl = https://x/y\n", mut conf.entries)?
+            assert (last(settings(u, place, conf)?, "user.name") ?? "") == (if want { "Other" } else { "Plain" })
+        }
+        std.sys.write_text("/h/conf/more", "[include]\npath = more\n")?
+        std.sys.write_text("/h/.gitconfig", "[include]\npath = ~/conf/more\n")?
+        assert try { let _ = settings(u, place, bgit.config.plain())?; false } catch { bgit.GitError { code, .. } => code == .Corrupt }
+    }
+}

@@ -1,0 +1,241 @@
+namespace bgit.stage
+
+// The next version of the index file. Nearly every entry stays as it is, so the new file is the old one copied in long runs,
+// with a few entries cut out, put in or marked in between. The rows of the index have been parsed and checked before; what is
+// copied is what was checked.
+
+/// One path that a caller of `add` named. A name that exists is taken as it is, also with `[` or `*` in it.
+pub struct Want {
+    pub text: str
+    /// With a wildcard: the folder in front of the first one. A star crosses slashes, as in Git.
+    pub glob: bool
+    pub folder: str
+    pub seen: bool
+}
+
+/// The paths of a caller, relative to the top. "." and "" name the whole checkout: an empty text.
+pub fn wants(given: Vec<str>) -> Vec<Want> fails { bgit.GitError } {
+    let out: Vec<Want> = []
+    for p in given {
+        if p.starts_with(":") { fail bgit.unsupported("bgit does not know the pathspec magic of \"$p\"; for a file of this name write \"./$p\"") }
+        let n = bgit.util.norm(p)
+        if p.len() == 0 || p.starts_with("/") || n == ".." || n.starts_with("../") || p.contains("\0") { fail bgit.bad_args("\"$p\" does not lie in the checkout") }
+        if n == "." { n = "" }
+        let b: [u8] = n
+        let i: u64 = 0
+        while i < b.len() && !bgit.wild.special(b[i]) { i += 1 }
+        let plain: str = std.text.from_utf8_lossy(b[..i])
+        out.push(Want { glob: i < b.len(), folder: bgit.util.dir(plain).to_owned(), text: n, seen: false })
+    }
+    out
+}
+
+pub fn Want.matches(w: Want, path: str, mut fuel: u64) -> bool fails { bgit.GitError } {
+    if !w.glob { return w.text.len() == 0 || bgit.util.inside(path, w.text) }
+    bgit.wild.matches(w.text, path, bgit.wild.Mode { path: false, fold: false }, mut fuel)?
+}
+
+/// A change of the index file: the bytes `at..end` of the old one give way to `body`.
+pub struct Edit {
+    pub at: u32
+    pub end: u32
+    pub body: std.bytes.Bytes
+    /// How many entries go and how many come.
+    pub less: u64
+    pub more: u64
+    /// Whether the content or the presence of the path differs, so that the trees of its folders are not the cached ones.
+    pub news: bool
+}
+
+/// What stands at a path in the index: a row, a path in dispute, or nothing and the place where it would stand.
+pub fn spot(ix: bgit.index.Index, path: str) -> Edit {
+    if ix.find(path) is .Some(i) { return Edit { at: ix.ats[i], end: ix.ends(ix.raw, i), body: std.bytes.Bytes.new(), less: 1, more: 0, news: true } }
+    let at = ix.tail.to_u32()
+    let next = ix.before(path)
+    if next < ix.rows.len() { at = ix.ats[next] }
+    for c in ix.conflicts {
+        if c.path == path {
+            let n: u64 = 0
+            for e in c.stages { if e.mode != 0 { n += 1 } }
+            return Edit { at: c.at, end: c.end, body: std.bytes.Bytes.new(), less: n, more: 0, news: true }
+        }
+        if std.text.cmp(c.path, path) is .Greater { if c.at < at { at = c.at }; break }
+    }
+    Edit { at, end: at, body: std.bytes.Bytes.new(), less: 0, more: 0, news: true }
+}
+
+fn low32(v: u64) -> u32 { (v & 4294967295).to_u32() }
+
+fn time(t: std.time.Timestamp, mut b: std.bytes.Bytes) {
+    let s = std.i64.div_floor(t.ns, 1000000000)
+    b.push_u32_be((s & 4294967295).to_u32())
+    b.push_u32_be((t.ns - s * 1000000000).to_u32())
+}
+
+/// An entry of version 2: what lstat said, the mode, the id and the name.
+pub fn entry(path: str, ent: bgit.tree.Ent, st: std.sys.Stat, owner: (u32, u32), mut b: std.bytes.Bytes) {
+    let from = b.len()
+    time(st.changed, mut b)
+    time(st.modified, mut b)
+    b.push_u32_be(low32(st.dev))
+    b.push_u32_be(low32(st.inode))
+    b.push_u32_be(ent.mode)
+    b.push_u32_be(owner.0)
+    b.push_u32_be(owner.1)
+    b.push_u32_be(low32(st.len))
+    ent.oid.push_raw(mut b)
+    b.push_u16_be((if path.len() < 4095 { path.len() } else { 4095 }).to_u16())
+    b.push_str(path)
+    bgit.index.pad(mut b, b.len() - from)
+}
+
+/// An empty index, for a checkout that has none yet.
+pub fn empty(mut ix: bgit.index.Index) fails { bgit.GitError } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("DIRC")
+    b.push_u32_be(2)
+    b.push_u32_be(0)
+    for _ in 0u64..20 { b.push_byte(0) }
+    bgit.index.parse(b, mut ix)?
+    ix.raw = std.bytes.Bytes.into_vec(move b)
+}
+
+/// The folders above `path`, "" included.
+pub fn above(path: str, mut to: Set<str>) {
+    let dir = bgit.util.dir(path).to_owned()
+    // Once a folder is known, so are the ones above it.
+    while to.insert(dir.clone()) && dir.len() > 0 { dir = bgit.util.dir(dir).to_owned() }
+}
+
+/// The cache tree `b` with the folders of `stale` marked as unknown; none when it is malformed.
+fn trimmed(b: [u8], stale: Set<str>) -> Option<std.bytes.Bytes> {
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    // The open folders: the path of each, and how many of its own are still to come.
+    let open: Vec<(str, u64)> = []
+    let first = true
+    let at: u64 = 0
+    loop {
+        while open.len() > 0 && open[open.len() - 1].1 == 0 { open.truncate(open.len() - 1) }
+        if !first && open.len() == 0 { return if at == b.len() { .Some(out) } else { .None } }
+        if open.len() > 4096 { return .None }
+        let name_end = bgit.util.find(b, at, 0)
+        let space = bgit.util.find(b, name_end, ' ')
+        let end = bgit.util.find(b, name_end, '\n')
+        if end >= b.len() || space >= end { return .None }
+        let .Some(more) = bgit.util.decimal(b[space + 1..end]) else { return .None }
+        let known = !bgit.util.same(b[name_end + 1..space], b"-1")
+        if known && b.len() - end - 1 < 20 { return .None }
+        let name = bgit.util.text(b[at..name_end])
+        let path = if first { name } else { bgit.util.join(open[open.len() - 1].0, name) }
+        let next = end + 1 + (if known { 20 } else { 0 })
+        if known && stale.contains(path) {
+            out.push_bytes(b[at..name_end + 1])
+            out.push_str("-1")
+            out.push_bytes(b[space..end + 1])
+        } else { out.push_bytes(b[at..next]) }
+        at = next
+        if !first { let top = open.len() - 1; open[top] = (open[top].0.clone(), open[top].1 - 1) }
+        first = false
+        open.push((path, more))
+    }
+}
+
+/// The new index file: the old one with `edits`, whose paths have to be in order.
+pub fn spliced(ix: bgit.index.Index, edits: Vec<(str, Edit)>) -> std.bytes.Bytes fails { bgit.GitError } {
+    let raw: [u8] = ix.raw
+    let grown: u64 = 0
+    let count = bgit.util.be32(raw, 8)?
+    let stale: Set<str> = Set.new()
+    for (path, e) in edits { grown += e.body.len(); count = count + e.more - e.less; if e.news { above(path, mut stale) } }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + grown + 64)
+    out.push_bytes(raw[..8])
+    out.push_u32_be(count.to_u32())
+    let at: u64 = 12
+    for (_, e) in edits {
+        if e.at.to_u64() < at || e.end < e.at { fail bgit.corrupt("the entries of the index overlap") }
+        out.push_bytes(raw[at..e.at.to_u64()])
+        out.push_bytes(e.body)
+        at = e.end.to_u64()
+    }
+    out.push_bytes(raw[at..ix.tail])
+    // Of the extensions, only the cache tree and what `git rerere` keeps stay right. The others hold places of entries or a
+    // cache that Git makes again.
+    at = ix.tail
+    while raw.len() - at >= 28 {
+        let end = at + 8 + bgit.util.be32(raw, at + 4)?
+        if bgit.util.at(raw, at, "TREE") {
+            if trimmed(raw[at + 8..end], stale) is .Some(t) { out.push_str("TREE"); out.push_u32_be(t.len().to_u32()); out.push_bytes(t) }
+        } else if bgit.util.at(raw, at, "REUC") { out.push_bytes(raw[at..end]) }
+        at = end
+    }
+    let sum = std.crypto.sha1(out)
+    out.push_bytes(sum)
+    out
+}
+
+/// The entry of `row` with the size 0, which tells Git to compare the content.
+pub fn smudged(ix: bgit.index.Index, row: u64) -> Edit {
+    let (at, end) = (ix.ats[row], ix.ends(ix.raw, row))
+    let b = std.bytes.Bytes.new()
+    let raw = ix.raw.view_of()[at.to_u64()..end.to_u64()]
+    b.push_bytes(raw[..36])
+    b.push_u32_be(0)
+    b.push_bytes(raw[40..])
+    Edit { at, end, body: b, less: 1, more: 1, news: false }
+}
+
+/// Settings under which bgit would write something else than Git.
+pub fn writable(conf: bgit.config.Conf) fails { bgit.GitError } {
+    for e in conf.entries {
+        if e.key == "core.sharedrepository" && e.value != "umask" && e.value != "0" && std.text.ascii_lower_str(e.value) != "false" { fail bgit.unsupported("the repository is shared between users (core.sharedRepository); bgit does not set such permissions") }
+        if e.key == "core.sparsecheckout" && bgit.config.truth(e)? { fail bgit.unsupported("the checkout is sparse; bgit does not write to one") }
+        if e.key == "core.safecrlf" && std.text.ascii_lower_str(e.value) != "false" && std.text.ascii_lower_str(e.value) != "warn" { fail bgit.unsupported("core.safecrlf is on; bgit does not check for it") }
+    }
+}
+
+priv fn put(ix: bgit.index.Index, path: str, id: u32) -> (str, Edit) {
+    let e = spot(ix, path)
+    entry(path, bgit.tree.Ent { mode: bgit.tree.FILE, oid: bgit.util.Oid { a: 0, b: 0, c: id } }, std.sys.Stat { kind: .File, len: 7, modified: std.time.Timestamp { ns: 1500000002 }, inode: 9 }, (501, 20), mut e.body)
+    e.more = 1
+    (path.clone(), e)
+}
+
+priv fn names(ix: bgit.index.Index) -> Vec<str> { [ix.path(i).to_owned() for i in 0..ix.rows.len()] }
+
+test "an index grows, changes and shrinks" {
+    let ix = bgit.index.index()
+    empty(mut ix)?
+    let one = spliced(ix, [put(ix, "a", 1), put(ix, "foo-bar", 2), put(ix, "foo/bar", 3), put(ix, "foo0", 4)])?
+    assert bgit.util.sealed(one)
+    bgit.index.parse(one, mut ix)?
+    ix.raw = one.view_of().to_vec()
+    assert names(ix) == ["a", "foo-bar", "foo/bar", "foo0"] && ix.rows[0].mtime == 1 && ix.rows[0].size == 7 && ix.rows[0].inode == 9
+    let cut = spot(ix, "foo-bar")
+    let two = spliced(ix, [put(ix, "0", 5), put(ix, "a", 6), ("foo-bar", cut), put(ix, "foo/baz", 7), put(ix, "z", 8)])?
+    assert bgit.util.sealed(two)
+    bgit.index.parse(two, mut ix)?
+    ix.raw = two.view_of().to_vec()
+    assert names(ix) == ["0", "a", "foo/bar", "foo/baz", "foo0", "z"] && ix.rows[1].ent.oid.c == 6 && ix.rows[2].ent.oid.c == 3
+    let three = spliced(ix, [("a", smudged(ix, 1))])?
+    bgit.index.parse(three, mut ix)?
+    assert ix.rows[1].size == 0 && ix.rows[1].ent.oid.c == 6 && ix.rows.len() == 6
+}
+
+test "the cache tree forgets the folders of a change" {
+    let id: str = "\u{7}\u{7}\u{7}\u{7}\u{7}\u{7}\u{7}\u{7}\u{7}\u{7}\u{7}\u{7}\u{7}\u{7}\u{7}\u{7}\u{7}\u{7}\u{7}\u{7}"
+    let stale: Set<str> = Set.new()
+    above("d/x/f", mut stale)
+    assert stale.len() == 3 && stale.contains("") && stale.contains("d") && stale.contains("d/x")
+    let .Some(t) = trimmed("\u{0}4 2\n${id}d\u{0}2 1\n${id}x\u{0}1 0\n${id}e\u{0}1 0\n$id", stale) else { assert false; return }
+    assert bgit.util.text(t) == "\u{0}-1 2\nd\u{0}-1 1\nx\u{0}-1 0\ne\u{0}1 0\n$id"
+    for bad in ["", "\u{0}4 1\n$id", "\u{0}4 0\n", "\u{0}4 0\n${id}y"] { assert trimmed(bad, stale) is .None }
+}
+
+test "what a caller names" {
+    let w = wants(["./a//b/", ".", "src/*.c", "app/[id]/x"])?
+    assert w[0].text == "a/b" && !w[0].glob && w[1].text == "" && w[2].glob && w[2].folder == "src" && w[3].folder == "app"
+    let fuel: u64 = 100000
+    assert w[0].matches("a/b/c", mut fuel)? && !w[0].matches("a/bc", mut fuel)? && w[1].matches("x", mut fuel)? && w[2].matches("src/a/b.c", mut fuel)? && !w[2].matches("src/a.h", mut fuel)?
+    for bad in ["", "/a", "..", "a/../../b"] { assert try { let _ = wants([bad.clone()])?; false } catch { bgit.GitError { code, .. } => code == .BadArgs } }
+    assert try { let _ = wants([":(top)a"])?; false } catch { bgit.GitError { code, .. } => code == .Unsupported }
+}

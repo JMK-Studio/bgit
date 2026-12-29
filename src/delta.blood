@@ -104,12 +104,53 @@ fn sorted(mut v: Vec<Change>) {
     for i in 1..v.len() { if !(std.text.cmp(v[i - 1].path, v[i].path) is .Less) { v.sort_by { x, y => std.text.cmp(x.path, y.path) }; return } }
 }
 
+fn cached_id(ix: bgit.index.Index, folder: u32) -> Option<bgit.util.Oid> { if folder == bgit.index.NONE { .None } else { ix.folders[folder.to_u64()].tree } }
+
+/// One number for the folder at `depth` whose first entry is `lo`.
+fn place(lo: u64, depth: u64) -> u64 { lo * 512 + depth }
+
+/// The id of the tree that the entries `lo..hi` make, `skip` bytes into their paths; none when it would be empty. Nothing is
+/// read: each `add` makes the summary of its folders unknown, and to hash the entries again takes far less than to read the
+/// trees that they are compared with. The ids of the folders in it go to `sums`.
+fn sum(ix: bgit.index.Index, folder: u32, lo: u64, hi: u64, skip: u64, depth: u64, mut sums: Map<u64, bgit.util.Oid>) -> Option<bgit.util.Oid> fails { bgit.GitError } {
+    if depth > 400 { fail bgit.unsupported("the folders are nested too deeply") }
+    let out = std.bytes.Bytes.new()
+    let j = lo
+    while j < hi {
+        let full: [u8] = ix.path(j)
+        let end = bgit.util.find(full, skip, '/')
+        if end == full.len() {
+            if !ix.rows[j].intent { bgit.record.item(mut out, ix.rows[j].ent, full[skip..]) }
+            j += 1
+            continue
+        }
+        let span = ix.span(ix.path(j)[..end], j, hi)
+        if span.1 <= j { fail bgit.unsupported("the index is out of order") }
+        let sub = ix.child(folder, full[skip..end])
+        let id = cached_id(ix, sub)
+        if id is .None { id = sum(ix, sub, j, span.1, end + 1, depth + 1, mut sums)? }
+        if id is .Some(o) { bgit.record.item(mut out, bgit.tree.Ent { mode: bgit.tree.DIR, oid: o }, full[skip..end]) }
+        j = span.1
+    }
+    if out.len() == 0 { return .None }
+    let id = bgit.util.object_id("tree", out)
+    sums.insert(place(lo, depth), id)
+    .Some(id)
+}
+
 /// The entries `lo..hi` of the index, all below `dir`, against a tree (none: against nothing).
-fn staged(mut s: bgit.odb.Store, tree: Option<bgit.util.Oid>, ix: bgit.index.Index, folder: u32, dir: str, lo: u64, hi: u64, spec: bgit.spec.Spec, depth: u64, mut out: Vec<Change>) needs { std.sys.Fs } fails { bgit.GitError } {
+fn staged(mut s: bgit.odb.Store, tree: Option<bgit.util.Oid>, ix: bgit.index.Index, folder: u32, dir: str, lo: u64, hi: u64, spec: bgit.spec.Spec, depth: u64, mut sums: Map<u64, bgit.util.Oid>, mut out: Vec<Change>) needs { std.sys.Fs } fails { bgit.GitError } {
     if depth > 400 { fail bgit.unsupported("the folders are nested too deeply") }
     if !spec.enters(dir) { return }
     // Git asks for this summary only below the top folder. A right index gives the same either way.
-    if folder != bgit.index.NONE && depth > 0 { if ix.folders[folder.to_u64()].tree is .Some(o) { if tree is .Some(t) { if t == o { return } } } }
+    if depth > 0 {
+        if tree is .Some(t) {
+            let id = cached_id(ix, folder)
+            if id is .None { id = sums.lookup(place(lo, depth)) }
+            if id is .None { id = sum(ix, folder, lo, hi, dir.len() + 1, depth, mut sums)? }
+            if id == .Some(t) { return }
+        }
+    }
     let b: Vec<u8> = []
     if tree is .Some(t) { bgit.tree.read(mut s, t, mut b)? }
     let skip = if dir.len() == 0 { 0 } else { dir.len() + 1 }
@@ -145,7 +186,7 @@ fn staged(mut s: bgit.odb.Store, tree: Option<bgit.util.Oid>, ix: bgit.index.Ind
             if span.1 <= j { fail bgit.unsupported("the index is out of order") }
             let mine: [u8] = path
             let sub = ix.child(folder, mine[skip..])
-            staged(mut s, if old.mode == 0 { .None } else { .Some(old.oid) }, ix, sub, path, j, span.1, spec, depth + 1, mut out)?
+            staged(mut s, if old.mode == 0 { .None } else { .Some(old.oid) }, ix, sub, path, j, span.1, spec, depth + 1, mut sums, mut out)?
             j = span.1
         } else {
             let new = if ix.rows[j].intent { NONE } else { ix.rows[j].ent }
@@ -158,7 +199,8 @@ fn staged(mut s: bgit.odb.Store, tree: Option<bgit.util.Oid>, ix: bgit.index.Ind
 /// `git diff-index --cached tree`; without a tree everything in the index is new.
 pub fn cached(mut s: bgit.odb.Store, tree: Option<bgit.util.Oid>, ix: bgit.index.Index, spec: bgit.spec.Spec) -> Vec<Change> needs { std.sys.Fs } fails { bgit.GitError } {
     let out: Vec<Change> = []
-    staged(mut s, tree, ix, if ix.folders.len() > 0 { 0 } else { bgit.index.NONE }, "", 0, ix.rows.len(), spec, 0, mut out)?
+    let sums: Map<u64, bgit.util.Oid> = Map.new()
+    staged(mut s, tree, ix, if ix.folders.len() > 0 { 0 } else { bgit.index.NONE }, "", 0, ix.rows.len(), spec, 0, mut sums, mut out)?
     sorted(mut out)
     out
 }

@@ -1,0 +1,327 @@
+namespace bgit.cli
+
+// What stands on the command line, and the help. Each command has its own flags: a flag that it does not know, one that is
+// given twice, and a missing value are errors that name the flag. A flag that is quietly ignored would be a wrong answer.
+
+pub const VERSION: str = "2.5.0"
+
+const USAGE: str = "Use this instead of git for status, add, commit, log, show, diff, refs, merge-base and merge-tree.
+Example: bgit add src/app.blood && bgit commit -m \"Fix the parser\" --json
+
+bgit 2.5.0 reads and writes the repository itself. It never starts git, a hook or a filter, and it cannot push.
+
+Usage: bgit [-C <dir>] [--json] [--no-fence] <command> [arguments] [-- <path>...]
+
+  status         what is staged, changed and untracked
+  add            stage files: bgit add <path>... | -A | -u
+  commit         commit what is staged: bgit commit -m <message>
+  log            commits, the newest first: bgit log -n 20 main..topic
+  show           a commit with its patch, or one file: bgit show HEAD:src/app.blood
+  diff           the patch; diff-stat counts lines, changed-files names files
+  refs           branches and tags with their ids
+  merge-base     the common ancestor of two commits
+  merge-tree     merge two commits in memory; nothing is written
+  call           what a .bext extension answers, for tests
+  torture-check  hostile checks against stock git
+
+  bgit <command> --help   flags, JSON fields and an example of one command
+
+  -C <dir>     work on the repository around <dir>
+  --json       one JSON object on standard output, also for an error: {\"error\":{\"code\",\"message\"}}
+  --no-fence   also read or stage files that look like secrets (.env, keys, credentials)
+
+Worktrees: use bsap, not git worktree. bsap create <repo> <dest> --branch <name>; bsap list <repo>;
+bsap remove <worktree>. bgit works inside the worktrees that bsap or git made.
+Not here: push, fetch, checkout, branch, merge, rebase. Use git for those.
+
+Exit codes: 0 done; 1 no (conflicts, no merge base, a failed check); 2 a bad flag, or a path, revision or
+repository that does not exist; 3 refused (the fence, nothing staged, paths in dispute, ignored files);
+4 no answer (index.lock is held, a broken repository, a setting that bgit does not follow)
+"
+
+const COMMON: str = "Also: -C <dir>, --json, --no-fence, --help. A flag may stand once.\n"
+
+/// The commands with their own flags, an example that works, and their help. A flag with `=` takes a value.
+struct Command { name: str, flags: str, example: str, help: str }
+
+const COMMANDS: [Command; 13] = [
+    Command { name: "status", flags: "-uno -unormal -uall --untracked-files", example: "bgit status --json", help: "bgit status [-uno|-unormal|-uall] [-- <path>...]
+
+The branch, its upstream, and what is staged, changed and untracked; the text is that of
+git status --porcelain --branch --no-renames. Paths are relative to the top of the repository.
+
+  -uno       leave untracked files out
+  -unormal   name a new folder once (the default)
+  -uall      name every file in it (long: --untracked-files=no|normal|all)
+
+JSON: branch, head, upstream{name,gone,ahead,behind}, clean, entries[{status,path}], count
+Example: bgit status --json
+" },
+    Command { name: "add", flags: "--all --update --force --dry-run --verbose", example: "bgit add src/app.blood", help: "bgit add <path>... | -A | -u
+
+Stage files: write their content into the repository and put them into the index. A path is relative to
+the folder that bgit works in (-C) and may be a file, a folder or a quoted pattern ('src/*.c'). A deleted
+file is staged as deleted. When anything fails, nothing is staged.
+
+  -A, --all       every new, changed and deleted file of the repository
+  -u, --update    only files that are tracked already
+  -f, --force     also files that .gitignore leaves out
+  -n, --dry-run   say what would be staged and write nothing
+  -v, --verbose   name each file
+
+Secrets: a file that looks like one (.env, keys, credentials) or has a second hard link is refused when you
+name it (exit 3). When a folder, a pattern, -A or -u meets it, it is left out and listed as withheld.
+--no-fence stages it. No filter runs: a file that needs one (Git LFS) is refused, too.
+
+JSON: staged[{status,path}] (A new, M changed, T type, D deleted), count, withheld[{path,why}], dry_run,
+elapsed_us
+Exit codes: 0 done, also when nothing changed; 2 a path that names nothing; 3 a fenced or ignored file;
+4 index.lock is held, or a setting that bgit does not follow
+Example: bgit add -A --json
+" },
+    Command { name: "commit", flags: "--message= --amend --allow-empty --author= --date= --no-verify --no-gpg-sign --no-edit --quiet", example: "bgit commit -m \"Fix the parser\"", help: "bgit commit -m <message> [--amend] [--allow-empty] [--author <who>] [--date <when>]
+
+Commit what is staged. Stage first: bgit add <path>.... bgit commit takes no paths and has no -a.
+
+NO HOOK RUNS: pre-commit, commit-msg, post-commit and all others are skipped, always. The answer names the
+ones that were skipped; run their checks yourself. bgit cannot push, so it cannot force-push either.
+
+  -m, --message <text>   the message; each further -m is a paragraph (the one flag that may repeat)
+  --amend                replace the last commit; without -m its message stays, its author stays too
+  --allow-empty          commit although nothing is staged
+  --author \"Name <mail>\" another author than the configured one
+  --date <when>          the author date: 2026-01-31T12:00:00+01:00 or \"1700000000 +0100\"
+  --no-verify, --no-edit change nothing; they are here because git has them
+  --no-gpg-sign          commit without a signature where commit.gpgSign asks for one
+  -q, --quiet            print only which hooks were skipped, if any
+
+The author is the one that Git's configuration sets for this repository (GIT_AUTHOR_NAME and _EMAIL count
+more, --author most). bgit never makes one up: without a name and an address it stops with exit code 2.
+
+JSON: commit, tree, branch, parent, files_staged, author, subject, hooks_run (always false),
+hooks_skipped[], elapsed_us
+Exit codes: 0 done; 2 a bad flag, no message, no author; 3 nothing staged, paths in dispute, an unfinished
+merge; 4 index.lock is held, or a setting that bgit does not follow
+Example: bgit commit -m \"Fix the parser\" -m \"It dropped the last token.\" --json
+" },
+    Command { name: "log", flags: "-n=", example: "bgit log -n 20", help: "bgit log [-n <count>] [<rev>|<base>..<tip>] [-- <path>...]
+
+Commits, the newest first: id, date, author and subject with tabs between them.
+
+  -n <count>   at most so many commits (50)
+
+JSON: tip, base, commits[{sha,parents[],author,email,date,subject}], count, truncated
+Example: bgit log -n 20 main..topic -- src
+" },
+    Command { name: "show", flags: "", example: "bgit show HEAD", help: "bgit show [<rev>] | bgit show <rev>:<path>
+
+A commit with its patch against its first parent, or one file as it was in a commit.
+
+JSON of a commit: sha, tree, parents[], author, email, date, committer, committer_date, subject, message, diff
+JSON of a file: path, oid, executable, symlink, size, encoding (utf-8 or base64), content
+Example: bgit show HEAD~2:README.md
+" },
+    Command { name: "diff", flags: "--cached", example: "bgit diff --cached", help: "bgit diff [--cached] [<rev>|<a> <b>|<a>..<b>|<a>...<b>] [-- <path>...]
+
+The patch between the index and the checkout, or between what you name. diff-stat counts the lines of the
+same comparison and changed-files names its files.
+
+  --cached, --staged   HEAD against the index: what bgit commit would commit
+
+JSON: encoding, content (the patch), withheld[{path,why}]
+Example: bgit diff main...topic -- src
+" },
+    Command { name: "diff-stat", flags: "--cached", example: "bgit diff-stat HEAD", help: "bgit diff-stat [--cached] [<rev>|<a> <b>|<a>..<b>|<a>...<b>] [-- <path>...]
+
+Added and deleted lines of each file, a tab between them.
+
+  --cached, --staged   HEAD against the index
+
+JSON: files[{status,path,added,deleted | binary | withheld}], count, insertions, deletions
+Example: bgit diff-stat main...topic
+" },
+    Command { name: "changed-files", flags: "--cached", example: "bgit changed-files HEAD~1 HEAD", help: "bgit changed-files [--cached] [<rev>|<a> <b>|<a>..<b>|<a>...<b>] [-- <path>...]
+
+A, M, D or T and the path of each file that differs.
+
+  --cached, --staged   HEAD against the index
+
+JSON: files[{status,path}], count
+Example: bgit changed-files main...topic --json
+" },
+    Command { name: "refs", flags: "", example: "bgit refs refs/heads", help: "bgit refs [<folder>]
+
+Every ref below the folder (refs) with its id.
+
+JSON: head{ref,sha}, refs[{name,sha,peeled}], count
+Example: bgit refs refs/heads --json
+" },
+    Command { name: "merge-base", flags: "--all", example: "bgit merge-base main topic", help: "bgit merge-base [--all] <a> <b>
+
+The best common ancestor of two commits. Exit code 1: they have none.
+
+  --all   every best one, not only the first
+
+JSON: merge_base, all[]
+Example: bgit merge-base main topic
+" },
+    Command { name: "merge-tree", flags: "--allow-unrelated-histories", example: "bgit merge-tree main topic", help: "bgit merge-tree [--allow-unrelated-histories] [<base>] <ours> <theirs>
+
+Merge two commits in memory: the id of the tree, then a kind and a path for each conflict. Nothing is
+written. Exit code 1: there are conflicts.
+
+  --allow-unrelated-histories   also without a common ancestor
+
+JSON: clean, tree, merge_bases[], conflicts[{kind,path,base,ours,theirs,hunks,moved_to[]}], merged[],
+renames_detected
+Example: bgit merge-tree main topic --json
+" },
+    Command { name: "call", flags: "", example: "bgit call log '[\".\",\"HEAD\",5]'", help: "bgit call <function> <json>
+
+What a .bext extension answers, for tests. The first item of the JSON list is the path of the repository.
+Example: bgit call log '[\".\",\"HEAD\",5]'
+" },
+    Command { name: "torture-check", flags: "--all --only= --seed= --rounds=", example: "bgit torture-check --all", help: "bgit torture-check [--all] [--only <n>] [--seed <n>] [--rounds <n>]
+
+Hostile checks against stock git, which makes the fixtures and gives the right answers. They work in one
+temporary folder and remove it.
+
+  --all          every check (the default)
+  --only <n>     one check
+  --seed <n>     other random histories
+  --rounds <n>   more of them
+
+JSON: passed, total, checks[{n,name,ok,note,ms}]. Exit code 1: a check failed.
+Example: bgit torture-check --only 11 --seed 7 --rounds 20
+" },
+]
+
+fn command(name: str) -> Option<Command> { for c in COMMANDS { if c.name == name { return .Some(c.clone()) } }; .None }
+
+/// A command line that works, for the message of a failure.
+pub fn example(cmd: str) -> str { if command(cmd) is .Some(c) { c.example.clone() } else { "bgit status" } }
+
+/// The help of one command, or of all when there is no such command.
+pub fn help(cmd: str) -> str { if command(cmd) is .Some(c) { "${c.help}$COMMON" } else { USAGE } }
+
+pub struct Args { dir: str, json: bool, fence: bool, cached: bool, all: bool, unrelated: bool, untracked: bgit.Untracked, limit: u64, only: u64, seed: u64, rounds: u64, words: Vec<str>, paths: Vec<str>,
+    update: bool, force: bool, dry: bool, verbose: bool, quiet: bool, amend: bool, allow_empty: bool, unsigned: bool, messages: Vec<str>, author: Option<str>, date: Option<str> }
+
+/// The long name of a flag that the command takes, and the value that stands in the same word.
+fn known(cmd: str, w: str) -> (str, Option<str>) {
+    if cmd == "add" { match w { "-A" => return ("--all", .None), "-u" => return ("--update", .None), "-f" => return ("--force", .None), "-n" => return ("--dry-run", .None), "-v" => return ("--verbose", .None), _ => {} } }
+    if cmd == "commit" {
+        match w { "-m" => return ("--message", .None), "-n" => return ("--no-verify", .None), "-q" => return ("--quiet", .None), _ => {} }
+        if w.starts_with("-m") { return ("--message", .Some(w[2..].clone())) }
+    }
+    if w == "--staged" { return ("--cached", .None) }
+    if w == "-h" { return ("--help", .None) }
+    if w.starts_with("--") { let at = w.find("=") ?? return (w.clone(), .None); return (w[..at].clone(), .Some(w[at + 1..].clone())) }
+    (w.clone(), .None)
+}
+
+/// Which command the line names: the first word that is no flag and no value of one.
+pub fn named(list: Vec<str>) -> str {
+    let i: u64 = 0
+    while i < list.len() {
+        let w = list[i].clone()
+        i += 1
+        if w == "--" { return "" }
+        if w == "-C" || w == "--only" || w == "--seed" || w == "--rounds" { i += 1; continue }
+        if w == "-n" && i < list.len() && !(bgit.util.decimal(list[i]) is .None) { i += 1; continue }
+        if !w.starts_with("-") || w == "-" { return w }
+    }
+    ""
+}
+
+fn number(value: str, flag: str) -> u64 fails { bgit.GitError } { bgit.util.decimal(value) ?? fail bgit.bad_args("$flag needs a number, not \"$value\"") }
+
+pub fn parse(list: Vec<str>) -> Args fails { bgit.GitError } {
+    let a = Args { dir: ".", json: false, fence: true, cached: false, all: false, unrelated: false, untracked: .Folders, limit: 50, only: 0, seed: 1, rounds: 4, words: [], paths: [],
+        update: false, force: false, dry: false, verbose: false, quiet: false, amend: false, allow_empty: false, unsigned: false, messages: [], author: .None, date: .None }
+    let cmd = named(list)
+    let c = command(cmd)
+    let own: str = if c is .Some(x) { " ${x.flags} " } else { " " }
+    let seen: Set<str> = Set.new()
+    let i: u64 = 0
+    while i < list.len() {
+        let w = list[i].clone()
+        i += 1
+        if w == "--" { while i < list.len() { a.paths.push(list[i].clone()); i += 1 }; break }
+        if !w.starts_with("-") || w == "-" { a.words.push(w); continue }
+        let (flag, inside) = known(cmd, w)
+        if flag == "--help" { if inside is .None { a.words = if cmd == "" || cmd == "help" { ["help"] } else { ["help", cmd.clone()] }; return a } }
+        if flag == "--version" || flag == "-V" { if inside is .None { a.words = ["version"]; return a } }
+        let takes = flag == "-C" || own.contains(" $flag= ")
+        let plain = flag == "--json" || flag == "--no-fence" || own.contains(" $flag ")
+        if !takes && !plain { fail bgit.bad_args(if c is .None { "there is no flag $w" } else { "$cmd has no flag $w" }) }
+        let one: str = if flag.starts_with("-u") { "--untracked-files" } else { flag.clone() }
+        if !seen.insert(one) && flag != "--message" { fail bgit.bad_args("the flag $w stands there twice") }
+        let value: str = ""
+        if takes {
+            if inside is .Some(v) { value = v.clone() }
+            else { if i >= list.len() { fail bgit.bad_args("$w needs a value") }; value = list[i].clone(); i += 1 }
+        } else if !(inside is .None) && flag != "--untracked-files" { fail bgit.bad_args("$flag takes no value") }
+        match flag {
+            "-C" => { if value.len() == 0 { fail bgit.bad_args("-C needs a folder") }; a.dir = value }
+            "--json" => { a.json = true }
+            "--no-fence" => { a.fence = false }
+            "--cached" => { a.cached = true }
+            "--all" => { a.all = true }
+            "--allow-unrelated-histories" => { a.unrelated = true }
+            "-uno" => { a.untracked = .None }
+            "-uall" => { a.untracked = .Files }
+            "-unormal" => { a.untracked = .Folders }
+            "--untracked-files" => { a.untracked = match inside ?? "" { "no" => .None, "all" => .Files, "normal" => .Folders, _ => fail bgit.bad_args("--untracked-files is no, normal or all") } }
+            "-n" => { a.limit = number(value, w)? }
+            "--only" => { a.only = number(value, w)? }
+            "--seed" => { a.seed = number(value, w)? }
+            "--rounds" => { a.rounds = number(value, w)? }
+            "--update" => { a.update = true }
+            "--force" => { a.force = true }
+            "--dry-run" => { a.dry = true }
+            "--verbose" => { a.verbose = true }
+            "--quiet" => { a.quiet = true }
+            "--amend" => { a.amend = true }
+            "--allow-empty" => { a.allow_empty = true }
+            "--no-gpg-sign" => { a.unsigned = true }
+            "--message" => a.messages.push(value)
+            "--author" => { a.author = .Some(value) }
+            "--date" => { a.date = .Some(value) }
+            // --no-verify and --no-edit say what bgit does anyway.
+            _ => {}
+        }
+    }
+    if c is .None && cmd != "" && cmd != "help" { fail bgit.bad_args("there is no command $cmd") }
+    let paths = " status add log diff diff-stat changed-files ".contains(" $cmd ")
+    if a.paths.len() > 0 && !paths { fail bgit.bad_args("$cmd takes no paths behind --") }
+    a
+}
+
+priv fn refusal(list: Vec<str>) -> str { try { let _ = parse(list)?; "" } catch { bgit.GitError { code, message } => if code == .BadArgs { message } else { "another code" } } }
+
+test "each command has its own flags" {
+    let a = parse(["-C", "x", "--json", "log", "-n", "5", "main", "--", "p"])?
+    assert a.dir == "x" && a.json && a.limit == 5 && a.words == ["log", "main"] && a.paths == ["p"]
+    let b = parse(["commit", "-m", "one", "-mtwo", "--message=three", "-n", "--author", "A <a@b>", "--date=5"])?
+    assert b.messages == ["one", "two", "three"] && (b.author ?? "") == "A <a@b>" && (b.date ?? "") == "5"
+    let c = parse(["add", "-A", "-n", "x y"])?
+    assert c.all && c.dry && c.words == ["add", "x y"]
+    assert parse(["status", "--untracked-files=all"])?.untracked == .Files && parse(["diff", "--staged"])?.cached && parse(["-n", "5", "log"])?.limit == 5
+    for (line, flag) in [("status --cached", "--cached"), ("log --amend", "--amend"), ("commit -a -m x", "-a"), ("commit -am x", "-am"), ("add --bogus", "--bogus"), ("--bogus", "--bogus"), ("diff --cached --staged", "--staged"),
+        ("status --json --json", "--json"), ("status -uno -uall", "-uall"), ("add -A --all", "--all"), ("commit --amend --amend", "--amend"), ("log -n", "-n"), ("log -n x", "-n"), ("commit -m", "-m"), ("add --force=1 x", "--force"), ("-C a -C b status", "-C"),
+        ("nonsense", "nonsense"), ("commit --force -m x", "--force"), ("commit --push -m x", "--push"), ("show HEAD -- x", "--")] {
+        let said = refusal([x.clone() for x in line.split(" ")])
+        assert said.contains(flag) && said != "another code"
+    }
+}
+
+test "help for every command" {
+    assert USAGE.starts_with("Use this instead of git for ") && USAGE.contains("Example: bgit ") && USAGE.contains("bsap create <repo> <dest>") && USAGE.contains("cannot push")
+    for c in COMMANDS {
+        assert parse([c.name.clone(), "--help"])?.words == ["help", c.name.clone()]
+        assert help(c.name).starts_with("bgit ${c.name}") && help(c.name).contains("Example: bgit ${c.name}") && USAGE.contains(c.name)
+        for f in c.flags.split(" ") { if f.len() > 0 && f != "--untracked-files" { assert help(c.name).contains(f.replace("=", "")) } }
+    }
+    assert help("commit").contains("NO HOOK RUNS") && help("").starts_with("Use this instead")
+}

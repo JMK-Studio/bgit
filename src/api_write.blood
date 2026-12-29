@@ -1,0 +1,451 @@
+namespace bgit
+
+// The two questions that write: `add` puts files of the checkout into the index, `commit` makes a commit of the index. Both
+// work in this process alone. They start no git, no hook and no filter, and they know no remote: there is nothing here that
+// could push. Each holds `index.lock` from its first look at the index to its end, and a failure leaves the index, the refs
+// and the logs as they were.
+
+/// What a program can do better than the library, which has only `std.sys.Fs`: `bgit.cli` asks the system who owns a file, and
+/// has threads. `PlainSystem` is right too, only slower.
+pub service System default PlainSystem {
+    /// The user and the group of a file, for the index. A wrong answer is harmless: Git then compares the content of the
+    /// file once more.
+    fn owner(path: str) -> (u32, u32);
+    /// Return when the content of all these files is on its way to the disk, as `synced` does it for one. On Linux this is
+    /// far faster from many threads at once: the file system then writes its journal once for all.
+    fn sync(paths: Vec<str>) fails { GitError };
+}
+
+/// Needs no more than the library has: every file belongs to user and group 0, and one sync follows the other.
+pub layer PlainSystem: System needs { std.sys.Fs } {
+    fn owner(_path: str) -> (u32, u32) { (0, 0) }
+    fn sync(paths: Vec<str>) fails { GitError } { for p in paths { synced(p)? } }
+}
+
+/// Send the content of a file to the disk, before anything that is written after it (`SyncMode.Ordered`).
+pub fn synced(path: str) needs { std.sys.Fs } fails { GitError } {
+    try {
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.sync(fd, .Ordered)?
+    } catch { std.sys.IoError { path: _, kind } => fail io("a new file cannot be written to the disk: ${kind.message()}") }
+}
+
+// ---- add --------------------------------------------------------------------------------------------------------------------------
+
+pub struct AddOptions {
+    /// Files, folders and patterns, relative to the top of the checkout.
+    pub paths: Vec<str> = []
+    /// Everything: new, changed and deleted files. With `paths` it changes nothing, because those mean the same.
+    pub all: bool = false
+    /// Only files that the index has.
+    pub update: bool = false
+    /// Also files that the ignore rules leave out. The fence is another matter: it is in `Options`.
+    pub force: bool = false
+    /// Say what would happen and write nothing.
+    pub dry_run: bool = false
+    /// The user's configuration, for core.excludesFile, core.attributesFile and core.autocrlf.
+    pub user: bgit.ident.User = bgit.ident.User {}
+}
+
+/// `status`: A (new), M (changed), T (another type), D (gone).
+pub struct Staged { pub path: str, pub status: str }
+
+pub struct Added {
+    /// What the index now has otherwise, in the order of the paths.
+    pub files: Vec<Staged>
+    /// Files that a folder, a pattern or `all` met and that were left out, with the reason. One that the caller named itself
+    /// is an error instead.
+    pub withheld: Vec<Withheld>
+}
+
+/// What `add` has decided so far.
+struct Plan { edits: Map<str, bgit.stage.Edit>, files: Vec<Staged>, withheld: Vec<Withheld>, named: Set<str>, dry: bool, fuel: u64 }
+
+/// Leave a file out, or fail when the caller named it.
+fn Plan.hold(mut p: Plan, path: str, code: Code, why: str) fails { GitError } {
+    if p.named.contains(path) { fail GitError { code, message: "$path: $why. Nothing was staged" } }
+    p.withheld.push(Withheld { path: path.clone(), why: why.clone() })
+}
+
+fn Plan.drop(mut p: Plan, ix: bgit.index.Index, path: str) {
+    if p.edits.contains(path) { return }
+    p.edits.insert(path.clone(), bgit.stage.spot(ix, path))
+    p.files.push(Staged { path: path.clone(), status: "D" })
+}
+
+/// `git add`: read the files, write what is new of them as loose objects, and replace the index. A file that is gone leaves
+/// the index. Nothing is staged when anything fails.
+pub fn Repo.add(mut r: Repo, o: AddOptions) -> Added needs { std.sys.Fs, System } fails { GitError } {
+    checkout(r)?
+    let wants = bgit.stage.wants(o.paths)?
+    if wants.len() == 0 && !o.all && !o.update { fail bad_args("nothing is named to stage") }
+    r.conf = bgit.config.load(r.place.gitdir, r.place.common)?
+    bgit.stage.writable(r.conf)?
+    let w = bgit.write.objects(r.place.common)?
+    if o.dry_run { return planned(mut r, o, mut wants, mut w)?.0 }
+    let lock = bgit.write.lock("${r.place.gitdir}/index", "index")?
+    try {
+        let (out, next) = planned(mut r, o, mut wants, mut w)?
+        if next is .Some(b) { lock.fill(b)?; w.settle(lock)?; lock.land()? } else { lock.drop() }
+        out
+    } catch { GitError { code, message } => { w.abandon(); lock.drop(); fail GitError { code, message } } }
+}
+
+/// The checkout as `add` sees it, and the user's ignore file ("" for the usual one).
+fn world(mut r: Repo, u: bgit.ident.User) -> (bgit.work.Tree, str) needs { std.sys.Fs } fails { GitError } {
+    let list = bgit.ident.settings(u, r.place, bgit.config.plain())?
+    let t = view_of(mut r)?
+    if !r.conf.has("core.autocrlf") {
+        if bgit.ident.last(list, "core.autocrlf") is .Some(v) { t.conf.eol = if std.text.ascii_lower_str(v) == "input" || bgit.ident.on(list, "core.autocrlf")? { .Auto } else { .Keep } }
+    }
+    if bgit.ident.last(list, "core.attributesfile") is .Some(v) { t.attrs.adopt(bgit.ident.path_of(u, v))? }
+    (move t, if bgit.ident.last(list, "core.excludesfile") is .Some(v) { bgit.ident.path_of(u, v) } else { "" })
+}
+
+/// Decide what changes, write the objects, and give the next index file; none when it would be the same.
+fn planned(mut r: Repo, o: AddOptions, mut wants: Vec<bgit.stage.Want>, mut w: bgit.write.Objects) -> (Added, Option<std.bytes.Bytes>) needs { std.sys.Fs, System } fails { GitError } {
+    let (t, ignores) = world(mut r, o.user)?
+    r.index.open_raw(r.place.gitdir)?
+    if r.index.raw.len() == 0 { bgit.stage.empty(mut r.index)? }
+    let p = Plan { edits: Map.new(), files: [], withheld: [], named: Set.new(), dry: o.dry_run, fuel: 1000000000 }
+    for i in 0..wants.len() {
+        // A name with a wildcard in it that exists is that file: `app/[id]/page.tsx`.
+        if wants[i].glob && (!(bgit.disk.look("${r.place.top}/${wants[i].text}") is .None) || r.index.find(wants[i].text) is .Some(_)) { wants[i].glob = false }
+        if !wants[i].glob && wants[i].text.len() > 0 { p.named.insert(wants[i].text.clone()) }
+    }
+    let looked = tracked(mut r, mut t, mut w, mut p, mut wants)?
+    if !o.update { untracked(mut r, mut t, mut w, mut p, mut wants, ignores, o.force)? }
+    for x in wants { if !x.seen { fail bad_args("\"${x.text}\" ${if o.update { "names no tracked file" } else { "names no file here, tracked or not" }}. Nothing was staged") } }
+    let out = Added { files: std.mem.take(mut p.files), withheld: std.mem.take(mut p.withheld) }
+    out.files.sort_by { x, y => std.text.cmp(x.path, y.path) }
+    out.withheld.sort_by { x, y => std.text.cmp(x.path, y.path) }
+    if o.dry_run || p.edits.len() == 0 { return (out, .None) }
+    // The next index file is younger than this one. An entry that only the old time made doubtful has to be marked.
+    for i in 0..r.index.rows.len() {
+        if r.index.rows[i].mtime.to_i64() < r.index.written || looked[i] { continue }
+        let path = r.index.path(i).to_owned()
+        if !p.edits.contains(path) && t.racy(mut r.store, r.index, i)? { p.edits.insert(path, bgit.stage.smudged(r.index, i)) }
+    }
+    let edits = std.mem.take(mut p.edits).into_entries()
+    edits.sort_by { x, y => std.text.cmp(x.0, y.0) }
+    (out, .Some(bgit.stage.spliced(r.index, edits)?))
+}
+
+/// The files that the index has. Says which rows were compared with the disk.
+fn tracked(mut r: Repo, mut t: bgit.work.Tree, mut w: bgit.write.Objects, mut p: Plan, mut wants: Vec<bgit.stage.Want>) -> Vec<bool> needs { std.sys.Fs, System } fails { GitError } {
+    let n = r.index.rows.len()
+    let looked: Vec<bool> = Vec.filled<bool>(n, wants.len() == 0)
+    for k in 0..wants.len() {
+        if wants[k].glob {
+            for i in 0..n { if wants[k].matches(r.index.path(i), mut p.fuel)? { looked[i] = true; wants[k].seen = true } }
+        } else {
+            if r.index.find(wants[k].text) is .Some(i) { looked[i] = true; wants[k].seen = true }
+            let (from, to) = r.index.span(wants[k].text, 0, n)
+            for i in from..to { looked[i] = true; wants[k].seen = true }
+        }
+    }
+    let rows: Vec<u64> = [i for i in 0..n if looked[i]]
+    for d in t.examine(mut r.store, r.index, rows)? {
+        let path = r.index.path(d.row).to_owned()
+        let was = r.index.rows[d.row]
+        if d.gone {
+            if p.named.contains(path) && behind(r.place.top, path) { fail refused("$path: it lies behind a symbolic link. Nothing was staged") }
+            p.drop(r.index, path)
+        } else if was.ent.mode == bgit.tree.GITLINK && d.mode == bgit.tree.GITLINK {
+            // Of a submodule the index has the commit; what is changed inside it is its own affair.
+            if d.commit != was.ent.oid { link(r, mut p, path, d.commit)? }
+        } else { take(mut r, mut t, mut w, mut p, path, path, was.ent, was.intent)? }
+    }
+    // A path in dispute is settled by what the checkout has now.
+    for i in 0..r.index.conflicts.len() {
+        let path = r.index.conflicts[i].path.clone()
+        let hit = wants.len() == 0
+        for k in 0..wants.len() { if wants[k].matches(path, mut p.fuel)? { hit = true; wants[k].seen = true } }
+        if !hit { continue }
+        let ours = r.index.conflicts[i].stages[1].mode
+        if ours == bgit.tree.GITLINK || r.index.conflicts[i].stages[2].mode == bgit.tree.GITLINK { p.hold(path, .Unsupported, "a submodule in an unfinished merge")?; continue }
+        let there = if bgit.disk.look("${r.place.top}/$path") is .Some(st) { !(st.kind is .Dir) } else { false }
+        if !there || behind(r.place.top, path) { p.drop(r.index, path) } else { take(mut r, mut t, mut w, mut p, path, path, bgit.tree.Ent { mode: ours, oid: bgit.util.zero() }, false)? }
+    }
+    looked
+}
+
+/// Whether a symbolic link stands on the way to `path`.
+fn behind(top: str, path: str) -> bool needs { std.sys.Fs } {
+    let b: [u8] = path
+    let at = bgit.util.find(b, 0, '/')
+    while at < b.len() {
+        if bgit.disk.look("$top/${path[..at]}") is .Some(st) { if st.kind is .Symlink { return true } }
+        at = bgit.util.find(b, at + 1, '/')
+    }
+    false
+}
+
+/// The files that the index does not have.
+fn untracked(mut r: Repo, mut t: bgit.work.Tree, mut w: bgit.write.Objects, mut p: Plan, mut wants: Vec<bgit.stage.Want>, ignores: str, force: bool) needs { std.sys.Fs, System } fails { GitError } {
+    let new: Vec<str> = []
+    let h = t.hunter(ignores, force)?
+    if wants.len() == 0 { let _ = t.seek(mut h, r.index, "", mut new)? }
+    for k in 0..wants.len() {
+        let text = wants[k].text.clone()
+        if wants[k].glob {
+            let all: Vec<str> = []
+            let _ = t.seek(mut h, r.index, wants[k].folder, mut all)?
+            for x in move all { if wants[k].matches(x, mut p.fuel)? { wants[k].seen = true; new.push(x) } }
+            continue
+        }
+        // A tracked file that is still a file has nothing untracked below it.
+        if r.index.find(text) is .Some(_) { if !bgit.disk.is_dir("${r.place.top}/$text") { continue } }
+        match t.seek(mut h, r.index, text, mut new)? {
+            .File | .Dir => { wants[k].seen = true }
+            .Missing => {}
+            .Ignored => if !wants[k].seen { fail refused("$text: the ignore rules leave it out (--force stages it all the same). Nothing was staged") }
+            .Foreign => if !wants[k].seen { fail unsupported("$text: it is another Git repository or lies in one. Nothing was staged") }
+            .Behind => fail refused("$text: it lies behind a symbolic link. Nothing was staged")
+            .Device => fail refused("$text: it is no regular file. Nothing was staged")
+        }
+    }
+    new.sort()
+    new.dedup()
+    for disk in new {
+        if disk.ends_with("/") { p.hold(disk[..disk.len() - 1].clone(), .Unsupported, "another Git repository; bgit adds no submodules")?; continue }
+        let path = t.adopted(r.index, disk)
+        if path != disk && p.named.contains(disk) { p.named.insert(path.clone()) }
+        take(mut r, mut t, mut w, mut p, path, disk, bgit.tree.Ent { mode: 0, oid: bgit.util.zero() }, false)?
+    }
+}
+
+/// Take the file `disk` into the index as `path`. `was` is what the index has now, mode 0 for nothing.
+fn take(mut r: Repo, mut t: bgit.work.Tree, mut w: bgit.write.Objects, mut p: Plan, path: str, disk: str, was: bgit.tree.Ent, intent: bool) needs { std.sys.Fs, System } fails { GitError } {
+    if p.edits.contains(path) { return }
+    let row = r.index.find(path)
+    let why = t.barred(disk)
+    let filter = t.filter(disk)?
+    if !(why is .None) || filter.len() > 0 {
+        // A file that was only touched is no news, and to compare it shows nothing.
+        if row is .Some(i) { if !intent && !news(mut r, mut t, i)? { return } }
+        if why is .Some(x) { p.hold(path, .Refused, "behind the fence: $x (--no-fence stages it all the same)")?; return }
+        p.hold(path, .Unsupported, "the filter \"$filter\" would have to change it, and bgit runs no filters")?
+        return
+    }
+    let full = "${r.place.top}/$disk"
+    let .Some(now) = bgit.disk.look(full) else { fail busy("$path went away while it was read. Nothing was staged") }
+    if !(now.kind is .File) && !(now.kind is .Symlink) { p.hold(path, .Refused, "no regular file")?; return }
+    let buf = std.mem.take(mut t.buf)
+    let kept: Option<str> = .None
+    let st = try { t.take(mut r.store, was.oid, disk, t.mode(now, was.mode), true, mut buf)? } catch { GitError { code, message } => {
+        if code != .Refused { fail GitError { code, message: "$path: $message. Nothing was staged" } }
+        kept = .Some(message)
+        now
+    } }
+    if kept is .Some(x) { t.buf = move buf; p.hold(path, .Refused, "$x (--no-fence stages it all the same)")?; return }
+    let ent = bgit.tree.Ent { mode: t.mode(st, was.mode), oid: w.hold("blob", buf) }
+    t.buf = move buf
+    let differs = intent || ent != was
+    if differs {
+        if !p.dry && (ent.oid != was.oid || intent) { w.save(ent.oid)? }
+        let letter: str = if intent || was.mode == 0 && row is .None && !r.index.disputed(path) { "A" } else if was.mode != 0 && was.mode & 61440 != ent.mode & 61440 { "T" } else { "M" }
+        p.files.push(Staged { path: path.clone(), status: letter })
+        // A file in the place of a folder, or the other way round.
+        let dir = bgit.util.dir(path).to_owned()
+        while dir.len() > 0 { if r.index.find(dir) is .Some(_) { p.drop(r.index, dir) }; dir = bgit.util.dir(dir).to_owned() }
+        let (from, to) = r.index.span(path, 0, r.index.rows.len())
+        for i in from..to { let below = r.index.path(i).to_owned(); p.drop(r.index, below) }
+    }
+    let e = bgit.stage.spot(r.index, path)
+    bgit.stage.entry(path, ent, st, System.owner(full), mut e.body)
+    e.more = 1
+    e.news = differs
+    p.edits.insert(path.clone(), move e)
+}
+
+/// Whether the file of a row really differs from it.
+fn news(mut r: Repo, mut t: bgit.work.Tree, row: u64) -> bool needs { std.sys.Fs } fails { GitError } {
+    for d in t.examine(mut r.store, r.index, [row])? { if t.changed(mut r.store, r.index, d)? { return true } }
+    false
+}
+
+/// The submodule at `path` is at another commit.
+fn link(r: Repo, mut p: Plan, path: str, commit: bgit.util.Oid) needs { std.sys.Fs, System } fails { GitError } {
+    let full = "${r.place.top}/$path"
+    let .Some(st) = bgit.disk.look(full) else { fail busy("$path went away while it was read. Nothing was staged") }
+    let e = bgit.stage.spot(r.index, path)
+    bgit.stage.entry(path, bgit.tree.Ent { mode: bgit.tree.GITLINK, oid: commit }, st, System.owner(full), mut e.body)
+    e.more = 1
+    p.edits.insert(path.clone(), move e)
+    p.files.push(Staged { path: path.clone(), status: "M" })
+}
+
+// ---- commit ------------------------------------------------------------------------------------------------------------------------
+
+pub struct CommitOptions {
+    /// None only with `amend`: the old message stays.
+    pub message: Option<str>
+    /// The moment of the commit. The library has no clock.
+    pub now: bgit.ident.Stamp
+    /// Replace the commit that HEAD names. Its author stays, unless `author` says otherwise.
+    pub amend: bool = false
+    /// Also when the index has nothing new.
+    pub allow_empty: bool = false
+    /// What an option says of the author; it counts more than anything else, also over the author of an amended commit.
+    pub author: bgit.ident.Who = bgit.ident.Who {}
+    /// What the environment says (GIT_AUTHOR_NAME and its like).
+    pub env_author: bgit.ident.Who = bgit.ident.Who {}
+    pub committer: bgit.ident.Who = bgit.ident.Who {}
+    pub user: bgit.ident.User = bgit.ident.User {}
+    /// Go on without a signature where commit.gpgSign asks for one. bgit cannot sign.
+    pub unsigned: bool = false
+}
+
+pub struct Filed { pub path: str, pub status: str, pub old: u32, pub new: u32 }
+
+pub struct Committed {
+    pub oid: bgit.util.Oid
+    pub tree: bgit.util.Oid
+    /// The short name of the branch; none when HEAD is detached.
+    pub branch: Option<str>
+    pub parents: Vec<bgit.util.Oid>
+    pub subject: str
+    /// The author's line as it stands in the commit: `Name <address> seconds zone`.
+    pub author: str
+    /// What differs from the first parent.
+    pub files: Vec<Filed>
+    /// The hooks of the repository that `git commit` would have run. bgit never runs one.
+    pub hooks: Vec<str>
+}
+
+/// `git commit`: a commit of the index, with HEAD's commit as its parent, and the branch moved to it. No hook runs.
+/// `Refused` when nothing is staged, in an unfinished merge, and while paths are in dispute.
+pub fn Repo.commit(mut r: Repo, o: CommitOptions) -> Committed needs { std.sys.Fs, System } fails { GitError } {
+    checkout(r)?
+    r.conf = bgit.config.load(r.place.gitdir, r.place.common)?
+    bgit.stage.writable(r.conf)?
+    let lock = bgit.write.lock("${r.place.gitdir}/index", "index")?
+    let out = try { recorded(mut r, o)? } catch { GitError { code, message } => { lock.drop(); fail GitError { code, message } } }
+    lock.drop()
+    out
+}
+
+/// The hooks that stand ready where Git looks for them.
+fn hooks(r: Repo, o: CommitOptions, list: Vec<bgit.config.Entry>) -> Vec<str> needs { std.sys.Fs } {
+    let dir = "${r.place.common}/hooks"
+    if bgit.ident.last(list, "core.hookspath") is .Some(v) { let to = bgit.ident.path_of(o.user, v); dir = if to.starts_with("/") { to } else { "${r.place.top}/$to" } }
+    let out: Vec<str> = []
+    for name in ["pre-commit", "prepare-commit-msg", "commit-msg", "post-commit", "post-rewrite", "reference-transaction"] {
+        if name == "post-rewrite" && !o.amend { continue }
+        if bgit.disk.look("$dir/$name") is .Some(st) { if st.kind is .Symlink || (st.kind is .File && st.mode & 73 != 0) { out.push(name.clone()) } }
+    }
+    out
+}
+
+fn wording(o: CommitOptions, list: Vec<bgit.config.Entry>, old: str) -> str fails { GitError } {
+    let how = bgit.ident.last(list, "commit.cleanup") ?? "default"
+    if how != "default" && how != "whitespace" && how != "scissors" && how != "verbatim" { fail unsupported("commit.cleanup is $how; bgit follows whitespace and verbatim") }
+    let charset = std.text.ascii_lower_str(bgit.ident.last(list, "i18n.commitencoding") ?? "utf-8")
+    if charset != "utf-8" && charset != "utf8" { fail unsupported("i18n.commitEncoding is $charset; bgit writes UTF-8") }
+    let given: str = if o.message is .Some(m) { m.clone() } else { old.clone() }
+    if given.contains("\0") { fail bad_args("the message holds a NUL byte") }
+    let text = if how == "verbatim" { given } else { bgit.record.message(given) }
+    if text.trim().len() == 0 { fail bad_args("the commit message is empty") }
+    text
+}
+
+fn recorded(mut r: Repo, o: CommitOptions) -> Committed needs { std.sys.Fs, System } fails { GitError } {
+    for f in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"] { if !(bgit.disk.look("${r.place.gitdir}/$f") is .None) { fail refused("a merge, cherry-pick or revert is not finished ($f exists); finish it with git") } }
+    r.index.open(r.place.gitdir)?
+    if r.index.conflicts.len() > 0 { fail refused("${r.index.conflicts.len()} paths are in dispute, first ${r.index.conflicts[0].path}: settle them and stage them with bgit add") }
+    // The commit builds on the objects as they are, not on what refs/replace shows in their place.
+    r.store.swaps = Map.new()
+    let _ = r.store.scan()?
+    let head = r.refs.head()?
+    let branch: Option<str> = .None
+    if head.branch is .Some(full) { if !full.starts_with("refs/heads/") { fail unsupported("HEAD names $full, which is no branch") }; branch = .Some(full[11..].clone()) }
+    let list = bgit.ident.settings(o.user, r.place, r.conf)?
+    if !o.unsigned && bgit.ident.on(list, "commit.gpgsign")? { fail unsupported("commit.gpgSign asks for a signature, and bgit cannot sign; --no-gpg-sign commits without one") }
+    // The parents, and what an amended commit hands on.
+    let parents: Vec<bgit.util.Oid> = []
+    let old: Option<bgit.record.Old> = .None
+    let raw: Vec<u8> = []
+    if head.oid is .Some(h) {
+        parents = [h]
+        if o.amend {
+            r.store.near(h, bgit.odb.COMMIT, mut raw)?
+            parents = bgit.graph.decode(raw)?.parents.clone()
+            old = .Some(bgit.record.old(raw)?)
+        }
+    } else if o.amend { fail bad_args("there is no commit to amend yet") }
+    if o.message is .None && !o.amend { fail bad_args("a commit needs a message") }
+    let message = wording(o, list, if old is .Some(x) { x.message } else { "" })?
+    let committer = bgit.ident.line("committer", o.committer, list, o.user, o.now)?
+    let author = signed(o, list, old)?
+    let base: Option<bgit.util.Oid> = .None
+    if parents.len() > 0 { r.store.near(parents[0], bgit.odb.COMMIT, mut raw)?; base = .Some(bgit.graph.decode(raw)?.tree) }
+    let list2 = bgit.delta.cached(mut r.store, base, r.index, bgit.spec.Spec { paths: [] })?
+    if list2.len() == 0 && !o.allow_empty && !(o.amend && parents.len() > 1) {
+        fail refused(if o.amend { "without its changes the amended commit would be empty (--allow-empty makes it all the same)" } else { "nothing is staged: the index is the same as HEAD (stage files with bgit add; --allow-empty commits all the same)" })
+    }
+    let news: Set<str> = Set.new()
+    for c in list2 {
+        bgit.stage.above(c.path, mut news)
+        if c.new.mode != 0 && c.new.mode != bgit.tree.GITLINK && c.new.oid != c.old.oid && !r.store.has(c.new.oid)? { fail corrupt("the index names an object that the repository does not have: ${c.path}") }
+    }
+    let extra: str = if old is .Some(x) { bgit.util.text(x.extra) } else { "" }
+    let kind: str = if o.amend { " (amend)" } else if parents.len() == 0 { " (initial)" } else { "" }
+    let subject = bgit.record.subject(message)
+    let w = bgit.write.objects(r.place.common)?
+    let (oid, tree) = try {
+        let tree = if list2.len() == 0 && !(base is .None) { base ?? bgit.odb.EMPTY_TREE } else { bgit.record.tree(mut r.store, mut w, r.index, base, news, "", 0, r.index.rows.len(), 0)? ?? w.put("tree", b"")? }
+        let oid = w.put("commit", bgit.record.commit(tree, parents, author, committer, extra, message))?
+        moved(mut r, mut w, head, oid, "$committer\tcommit$kind: $subject\n", list)?
+        (oid, tree)
+    } catch { GitError { code, message } => { w.abandon(); fail GitError { code, message } } }
+    for f in ["SQUASH_MSG", "MERGE_MSG", "MERGE_MODE"] { if !(bgit.disk.look("${r.place.gitdir}/$f") is .None) { bgit.write.discard("${r.place.gitdir}/$f") } }
+    Committed { oid, tree, branch, parents, subject, author, files: [Filed { path: c.path.clone(), status: c.letter(), old: c.old.mode, new: c.new.mode } for c in list2], hooks: hooks(r, o, list) }
+}
+
+fn either<T: std.Clone>(a: Option<T>, b: Option<T>) -> Option<T> { if a is .Some(x) { .Some(x.clone()) } else { b.clone() } }
+
+/// The line of the author: the options, then the author of the commit that is amended, then the environment and the settings.
+fn signed(o: CommitOptions, list: Vec<bgit.config.Entry>, old: Option<bgit.record.Old>) -> str fails { GitError } {
+    if old is .Some(x) {
+        let out = x.author.clone()
+        if !(o.author.name is .None) { out = bgit.record.renamed(out, bgit.ident.line("author", o.author, list, o.user, o.now)?)? }
+        if o.author.at is .Some(at) { out = bgit.record.redated(out, at)? }
+        return out
+    }
+    let who = bgit.ident.Who { name: either(o.author.name, o.env_author.name), email: either(o.author.email, o.env_author.email), at: either(o.author.at, o.env_author.at) }
+    bgit.ident.line("author", who, list, o.user, o.now)?
+}
+
+/// Move the branch, or a detached HEAD, from the commit it had to `oid`, and note it in the logs. Another process that has
+/// moved it meanwhile wins: then nothing changes. There is no way to force it. The objects of the commit get their names
+/// only when everything that could refuse has been asked.
+fn moved(mut r: Repo, mut w: bgit.write.Objects, head: bgit.refs.Head, oid: bgit.util.Oid, note: str, list: Vec<bgit.config.Entry>) needs { std.sys.Fs, System } fails { GitError } {
+    let name: str = head.branch ?? "HEAD"
+    let base = if head.branch is .Some(_) { r.place.common.clone() } else { r.place.gitdir.clone() }
+    if head.oid is .None {
+        // A new branch: no other one may stand in its way (`a` and `a/b`).
+        let up = bgit.util.dir(name).to_owned()
+        while up.len() > 10 { if r.refs.get(up)? is .Some(_) { fail refused("the branch $up is in the way of $name") }; up = bgit.util.dir(up).to_owned() }
+        if r.refs.all(name)?.len() > 0 { fail refused("there are branches below $name") }
+    }
+    let lock = bgit.write.ref_lock(base, name)?
+    try {
+        let now = r.refs.head()?
+        if now.oid != head.oid || now.branch != head.branch { fail busy("another process has moved $name meanwhile. Nothing was changed; try again") }
+        // An amended commit can come out the same. Git moves nothing then, and only the log of a HEAD that names a branch
+        // gets a line.
+        let still = now.oid == .Some(oid)
+        let named = head.branch is .Some(_)
+        let make = if bgit.ident.last(list, "core.logallrefupdates") is .Some(v) { std.text.ascii_lower_str(v) == "always" || bgit.ident.on(list, "core.logallrefupdates")? } else { true }
+        let branch = named && !still && bgit.write.logged(base, name, make)?
+        let own = (named || !still) && bgit.write.logged(r.place.gitdir, "HEAD", make)?
+        lock.fill("${oid.hex()}\n")?
+        w.settle(lock)?
+        let line ="${(head.oid ?? bgit.util.zero()).hex()} ${oid.hex()} $note"
+        if branch { bgit.write.log(base, name, line)? }
+        if own { bgit.write.log(r.place.gitdir, "HEAD", line)? }
+        if still { lock.drop() } else { lock.land()? }
+    } catch { GitError { code, message } => { lock.drop(); fail GitError { code, message } } }
+}

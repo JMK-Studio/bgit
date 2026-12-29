@@ -133,7 +133,7 @@ pub fn parse(b: [u8], mut into: Vec<Entry>) fails { bgit.GitError } {
 }
 
 /// A Git boolean.
-fn truth(e: Entry) -> bool fails { bgit.GitError } {
+pub fn truth(e: Entry) -> bool fails { bgit.GitError } {
     if e.bare { return true }
     let low = std.text.ascii_lower_str(e.value)
     if low == "true" || low == "yes" || low == "on" { return true }

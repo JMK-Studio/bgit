@@ -90,9 +90,12 @@ fn load(mut r: Rules, path: str, folder: str, tracked: bool) -> bool needs { std
 }
 
 /// The rules at the top of a checkout: the user's file, info/exclude, and nothing of the tree yet.
-pub fn rules(common: str, settings: str, fold: bool) -> Rules needs { std.sys.Fs } fails { bgit.GitError } {
+pub fn rules(common: str, settings: str, fold: bool) -> Rules needs { std.sys.Fs } fails { bgit.GitError } { rules_from(common, if settings.len() > 0 { "$settings/git/ignore" } else { "" }, fold)? }
+
+/// `rules` with the path of the user file itself, "" for none.
+pub fn rules_from(common: str, user: str, fold: bool) -> Rules needs { std.sys.Fs } fails { bgit.GitError } {
     let r = Rules { lists: [], fold, fuel: 4000000000 }
-    if settings.len() > 0 { let _ = load(mut r, bgit.disk.followed("$settings/git/ignore"), "", false)? }
+    if user.len() > 0 { let _ = load(mut r, bgit.disk.followed(user), "", false)? }
     let _ = load(mut r, "$common/info/exclude", "", false)?
     r
 }

@@ -266,3 +266,74 @@ test "text formats" {
     let v = std.json.Value.parse(bgit.util.text(w.b))?
     assert v.is_object()
 }
+
+// ---- add and commit -------------------------------------------------------------------------------------------------------------
+
+/// Nothing, as `git add`, but always the files that were left out. With `each` also what `git add -v` says.
+pub fn added_text(d: bgit.Added, each: bool, mut out: std.bytes.Bytes) {
+    if each { for f in d.files { out.push_str(if f.status == "D" { "remove '" } else { "add '" }); out.push_str(f.path); out.push_str("'\n") } }
+    withheld_text(d.withheld, mut out)
+}
+
+pub fn added_json(d: bgit.Added, dry: bool, us: u64, mut w: bgit.json.Writer) {
+    w.open('{')
+    w.key("staged")
+    w.open('[')
+    for f in d.files { w.open('{'); w.kv("status", f.status); w.kv("path", f.path); w.close('}') }
+    w.close(']')
+    w.kn("count", d.files.len())
+    withheld_json(d.withheld, mut w)
+    w.kb("dry_run", dry)
+    w.kn("elapsed_us", us)
+    w.close('}')
+}
+
+fn octal(mode: u32) -> str { if mode == bgit.tree.FILE { "100644" } else if mode == bgit.tree.EXEC { "100755" } else if mode == bgit.tree.LINK { "120000" } else { "160000" } }
+
+/// What `git commit` says, without the counts of lines, and that no hook has run. `quiet`: only which hooks were skipped.
+pub fn committed_text(c: bgit.Committed, quiet: bool, mut out: std.bytes.Bytes) {
+    if !quiet {
+        out.push_str("[${c.branch ?? "detached HEAD"}${if c.parents.len() == 0 { " (root-commit)" } else { "" }} ${c.oid.hex()[..7]}] ${c.subject}\n")
+        out.push_str(" Author: ${c.author[..(c.author.find("> ") ?? 0) + 1]}\n")
+        out.push_str(" ${c.files.len()} file${if c.files.len() == 1 { "" } else { "s" }} changed\n")
+        for f in c.files {
+            if f.old != 0 && f.new != 0 { continue }
+            out.push_str(if f.new != 0 { " create mode ${octal(f.new)} " } else { " delete mode ${octal(f.old)} " })
+            line_path(mut out, f.path)
+        }
+    }
+    if c.hooks.len() > 0 { out.push_str(" hooks SKIPPED: ${std.text.join(c.hooks, ", ")} (bgit never runs repository hooks; run their checks yourself)\n") }
+    else if !quiet { out.push_str(" hooks: none ran (bgit never runs repository hooks; this repository has none for a commit)\n") }
+}
+
+pub fn committed_json(c: bgit.Committed, us: u64, mut w: bgit.json.Writer) {
+    w.open('{')
+    w.kv("commit", c.oid.hex())
+    w.kv("tree", c.tree.hex())
+    opt(mut w, "branch", c.branch)
+    w.oid("parent", if c.parents.len() > 0 { .Some(c.parents[0]) } else { .None })
+    w.kn("files_staged", c.files.len())
+    w.kv("author", c.author[..(c.author.find("> ") ?? 0) + 1])
+    w.kv("subject", c.subject)
+    w.kb("hooks_run", false)
+    w.key("hooks_skipped")
+    w.open('[')
+    for h in c.hooks { w.str(h) }
+    w.close(']')
+    w.kn("elapsed_us", us)
+    w.close('}')
+}
+
+test "a commit says that no hook ran" {
+    let c = bgit.Committed { oid: bgit.odb.EMPTY_TREE, tree: bgit.odb.EMPTY_TREE, branch: .Some("main"), parents: [], subject: "s", author: "A <a@b> 5 +0000", files: [bgit.Filed { path: "x y", status: "A", old: 0, new: bgit.tree.EXEC }], hooks: ["pre-commit"] }
+    let out = std.bytes.Bytes.new()
+    committed_text(c, false, mut out)
+    assert bgit.util.text(out) == "[main (root-commit) 4b825dc] s\n Author: A <a@b>\n 1 file changed\n create mode 100755 x y\n hooks SKIPPED: pre-commit (bgit never runs repository hooks; run their checks yourself)\n"
+    out.clear()
+    committed_text(c, true, mut out)
+    assert bgit.util.text(out).starts_with(" hooks SKIPPED: pre-commit")
+    let w = bgit.json.writer()
+    committed_json(c, 7, mut w)
+    let v = std.json.Value.parse(bgit.util.text(w.b))?
+    assert v.get("commit")?.as_str() == Option.Some(c.oid.hex()) && bgit.util.text(w.b).contains("\"parent\":null,\"files_staged\":1,\"author\":\"A <a@b>\",\"subject\":\"s\",\"hooks_run\":false,\"hooks_skipped\":[\"pre-commit\"],\"elapsed_us\":7}")
+}

@@ -1,7 +1,8 @@
 namespace bgit
 
 // The library: open a repository, ask, close it. A `Repo` that stays open answers the next question from what it has read,
-// and looks first whether a file has changed. Nothing is written and no program is started: the package has `caps: [.Fs]`.
+// and looks first whether a file has changed. No program is started: the package has `caps: [.Fs]`. What stands in this file
+// writes nothing; the two questions that write, `add` and `commit`, are in `api_write.blood`.
 
 pub struct Options {
     /// The folder with the user's `git/ignore` and `git/attributes`: `XDG_CONFIG_HOME` or ~/.config. "" leaves them out.
@@ -508,4 +509,26 @@ pub fn submodule(path: str, settings: str, news: bool) -> (bgit.util.Oid, bool) 
     let s = r.status(StatusOptions { untracked: if news { .Folders } else { .None } })?
     let .Some(head) = s.head else { return (bgit.util.zero(), false) }
     (head, !s.is_clean())
+}
+
+/// Whether `path` names nothing at all: no file or folder of the checkout, none in the index, and none in HEAD or one of
+/// the commits `revs`. For a caller that takes a wrong name for a mistake; the questions above answer it with nothing.
+pub fn Repo.absent(mut r: Repo, path: str, revs: Vec<str>) -> bool needs { std.sys.Fs } fails { GitError } {
+    begin(mut r)?
+    let spec = bgit.spec.from_paths([path.clone()])?
+    if spec.paths.len() == 0 { return false }
+    let at = spec.paths[0].clone()
+    if r.place.top.len() > 0 {
+        if !(bgit.disk.see("${r.place.top}/$at") is .Gone) { return false }
+        r.index.open(r.place.gitdir)?
+        let span = r.index.span(at, 0, r.index.rows.len())
+        if !(r.index.find(at) is .None) || span.0 < span.1 || r.index.disputed(at) { return false }
+    }
+    if r.refs.head()?.oid is .Some(h) { let tree = r.graph.tree(mut r.store, h)?; if !(bgit.tree.lookup(mut r.store, tree, at)? is .None) { return false } }
+    for rev in revs {
+        let o = commit(mut r, rev)?
+        let tree = r.graph.tree(mut r.store, o)?
+        if !(bgit.tree.lookup(mut r.store, tree, at)? is .None) { return false }
+    }
+    true
 }
