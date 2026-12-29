@@ -80,19 +80,22 @@ Exit codes: 0 done, also when nothing changed; 2 a path that names nothing; 3 a 
 4 index.lock is held, or a setting that bgit does not follow
 Example: bgit add -A --json
 " },
-    Command { name: "commit", flags: "--message= --amend --allow-empty --author= --date= --no-verify --no-gpg-sign --no-edit --quiet", example: "bgit commit -m \"Fix the parser\"", help: "bgit commit -m <message> [--amend] [--allow-empty] [--author <who>] [--date <when>]
+    Command { name: "commit", flags: "--message= --file= --amend --allow-empty --author= --date= --no-verify --no-gpg-sign --no-edit --quiet", example: "bgit commit -m \"Fix the parser\"", help: "bgit commit -m <message> | -F <file> [--amend] [--allow-empty] [--author <who>] [--date <when>]
 
 Commit what is staged. Stage first: bgit add <path>.... bgit commit takes no paths and has no -a.
 
 A merge: after git merge stopped (conflicts, --no-commit), stage the resolution with bgit add and commit. The
-commit gets the parents that MERGE_HEAD names and ends the merge. Without -m it takes the message of git merge
-(MERGE_MSG) without its comment lines; --no-edit keeps those, as git commit --no-edit does.
+commit gets the parents that MERGE_HEAD names and ends the merge. Without -m or -F it takes the message of git
+merge (MERGE_MSG) without its comment lines; --no-edit keeps those, as git commit --no-edit does.
 
 NO HOOK RUNS: pre-commit, commit-msg, post-commit and all others are skipped, always. The answer names the
 ones that were skipped; run their checks yourself. bgit cannot push, so it cannot force-push either.
 
   -m, --message <text>   the message; each further -m is a paragraph (the one flag that may repeat)
-  --amend                replace the last commit; without -m its message stays, its author stays too
+  -F, --file <file>      take the message from a file, relative to -C, or from standard input with -F -
+                         one -F at most, and not together with -m; a file that looks like a secret or has a
+                         second hard link is refused (exit 3) unless --no-fence is given
+  --amend                replace the last commit; without -m or -F its message stays, its author stays too
   --allow-empty          commit although nothing is staged
   --author \"Name <mail>\" another author than the configured one
   --date <when>          the author date: 2026-01-31T12:00:00+01:00 or \"1700000000 +0100\"
@@ -106,9 +109,10 @@ more, --author most). bgit never makes one up: without a name and an address it 
 
 JSON: commit, tree, branch, parent (the first), parents[], files_staged, author, subject,
 hooks_run (always false), hooks_skipped[], elapsed_us
-Exit codes: 0 done; 2 a bad flag, no message, no author; 3 nothing staged, paths in dispute, --amend in a
-merge, an unfinished cherry-pick or revert; 4 index.lock, HEAD.lock or a branch lock is held, MERGE_HEAD or a
-staged blob is invalid, or a setting is unsupported
+Exit codes: 0 done; 2 a bad flag, no message, a file of -F that cannot be read, no author; 3 nothing staged,
+paths in dispute, --amend in a merge, an unfinished cherry-pick or revert, a fenced file of -F; 4 index.lock,
+HEAD.lock or a branch lock is held, MERGE_HEAD or a staged blob is invalid, a message that is not UTF-8, or a
+setting is unsupported
 Example: bgit commit -m \"Fix the parser\" -m \"It dropped the last token.\" --json
 " },
     Command { name: "log", flags: "-n=", example: "bgit log -n 20", help: "bgit log [-n <count>] [<rev>|<base>..<tip>] [-- <path>...]
@@ -205,6 +209,14 @@ Example: bgit torture-check --only 11 --seed 7 --rounds 20
 
 fn command(name: str) -> Option<Command> { for c in COMMANDS { if c.name == name { return .Some(c.clone()) } }; .None }
 
+/// What telemetry calls this command line: always a word of this file, never one of the user's. A word that is no command has no name.
+pub fn label(list: Vec<str>) -> str {
+    let cmd = named(list)
+    if command(cmd) is .Some(c) { return c.name.clone() }
+    if cmd != "" && cmd != "help" { return "" }
+    if cmd == "" && (list.contains("--version") || list.contains("-V")) { "version" } else { "help" }
+}
+
 /// A command line that works, for the message of a failure.
 pub fn example(cmd: str) -> str { if command(cmd) is .Some(c) { c.example.clone() } else { "bgit status" } }
 
@@ -212,14 +224,15 @@ pub fn example(cmd: str) -> str { if command(cmd) is .Some(c) { c.example.clone(
 pub fn help(cmd: str) -> str { if command(cmd) is .Some(c) { "${c.help}$COMMON" } else { USAGE } }
 
 pub struct Args { dir: str, json: bool, fence: bool, cached: bool, all: bool, unrelated: bool, untracked: bgit.Untracked, limit: u64, only: u64, seed: u64, rounds: u64, words: Vec<str>, paths: Vec<str>,
-    update: bool, force: bool, dry: bool, verbose: bool, quiet: bool, amend: bool, no_edit: bool, allow_empty: bool, unsigned: bool, messages: Vec<str>, author: Option<str>, date: Option<str> }
+    update: bool, force: bool, dry: bool, verbose: bool, quiet: bool, amend: bool, no_edit: bool, allow_empty: bool, unsigned: bool, messages: Vec<str>, file: Option<str>, author: Option<str>, date: Option<str> }
 
 /// The long name of a flag that the command takes, and the value that stands in the same word.
 fn known(cmd: str, w: str) -> (str, Option<str>) {
     if cmd == "add" { match w { "-A" => return ("--all", .None), "-u" => return ("--update", .None), "-f" => return ("--force", .None), "-n" => return ("--dry-run", .None), "-v" => return ("--verbose", .None), _ => {} } }
     if cmd == "commit" {
-        match w { "-m" => return ("--message", .None), "-n" => return ("--no-verify", .None), "-q" => return ("--quiet", .None), _ => {} }
+        match w { "-m" => return ("--message", .None), "-F" => return ("--file", .None), "-n" => return ("--no-verify", .None), "-q" => return ("--quiet", .None), _ => {} }
         if w.starts_with("-m") { return ("--message", .Some(w[2..].clone())) }
+        if w.starts_with("-F") { return ("--file", .Some(w[2..].clone())) }
     }
     if w == "--staged" { return ("--cached", .None) }
     if w == "-h" { return ("--help", .None) }
@@ -246,7 +259,7 @@ fn number(value: str, flag: str) -> u64 fails { bgit.GitError } { bgit.util.deci
 
 pub fn parse(list: Vec<str>) -> Args fails { bgit.GitError } {
     let a = Args { dir: ".", json: false, fence: true, cached: false, all: false, unrelated: false, untracked: .Folders, limit: 50, only: 0, seed: 1, rounds: 4, words: [], paths: [],
-        update: false, force: false, dry: false, verbose: false, quiet: false, amend: false, no_edit: false, allow_empty: false, unsigned: false, messages: [], author: .None, date: .None }
+        update: false, force: false, dry: false, verbose: false, quiet: false, amend: false, no_edit: false, allow_empty: false, unsigned: false, messages: [], file: .None, author: .None, date: .None }
     let cmd = named(list)
     let c = command(cmd)
     let own: str = if c is .Some(x) { " ${x.flags} " } else { " " }
@@ -299,6 +312,7 @@ pub fn parse(list: Vec<str>) -> Args fails { bgit.GitError } {
             "--allow-empty" => { a.allow_empty = true }
             "--no-gpg-sign" => { a.unsigned = true }
             "--message" => a.messages.push(value)
+            "--file" => { a.file = .Some(value) }
             "--author" => { a.author = .Some(value) }
             "--date" => { a.date = .Some(value) }
             // --no-verify says what bgit does anyway.
@@ -309,6 +323,7 @@ pub fn parse(list: Vec<str>) -> Args fails { bgit.GitError } {
     if seen.contains("--help") && seen.contains("--version") { fail bgit.bad_args("--help and --version exclude each other") }
     if seen.contains("--help") { a.words = if cmd == "" || cmd == "help" { ["help"] } else { ["help", cmd.clone()] }; return a }
     if seen.contains("--version") { a.words = ["version"]; return a }
+    if a.messages.len() > 0 && !(a.file is .None) { fail bgit.bad_args("-m and -F exclude each other: give the message once") }
     let paths = " status add log diff diff-stat changed-files ".contains(" $cmd ")
     if a.paths.len() > 0 && !paths { fail bgit.bad_args("$cmd takes no paths behind -- (\"${a.paths[0]}\")") }
     a
@@ -321,11 +336,13 @@ test "each command has its own flags" {
     assert a.dir == "x" && a.json && a.limit == 5 && a.words == ["log", "main"] && a.paths == ["p"]
     let b = parse(["commit", "-m", "one", "-mtwo", "--message=three", "-n", "--author", "A <a@b>", "--date=5"])?
     assert b.messages == ["one", "two", "three"] && (b.author ?? "") == "A <a@b>" && (b.date ?? "") == "5"
+    for line in ["commit|-F|x y", "commit|-Fx y", "commit|--file|x y", "commit|--file=x y"] { assert (parse([x.clone() for x in line.split("|")])?.file ?? "") == "x y" }
+    assert (parse(["commit", "-F", "-"])?.file ?? "") == "-" && parse(["commit", "-m", "x"])?.file is .None
     let c = parse(["add", "-A", "-n", "x y"])?
     assert c.all && c.dry && c.words == ["add", "x y"]
     assert parse(["status", "--untracked-files=all"])?.untracked == .Files && parse(["diff", "--staged"])?.cached && parse(["-n", "5", "log"])?.limit == 5
     for (line, flag) in [("status --cached", "--cached"), ("log --amend", "--amend"), ("commit -a -m x", "-a"), ("commit -am x", "-am"), ("add --bogus", "--bogus"), ("--bogus", "--bogus"), ("diff --cached --staged", "--staged"),
-        ("status --json --json", "--json"), ("status -uno -uall", "-uall"), ("add -A --all", "--all"), ("commit --amend --amend", "--amend"), ("log -n", "-n"), ("log -n x", "-n"), ("commit -m", "-m"), ("add --force=1 x", "--force"), ("-C a -C b status", "-C"),
+        ("status --json --json", "--json"), ("status -uno -uall", "-uall"), ("add -A --all", "--all"), ("commit --amend --amend", "--amend"), ("log -n", "-n"), ("log -n x", "-n"), ("commit -m", "-m"), ("commit -F", "-F"), ("commit -F a -F b", "-F"), ("commit -F a --file=b", "--file"), ("commit -m x -F a", "-m and -F"), ("add -F a", "-F"), ("add --force=1 x", "--force"), ("-C a -C b status", "-C"),
         ("nonsense", "nonsense"), ("commit --force -m x", "--force"), ("commit --push -m x", "--push"), ("show HEAD -- x", "--")] {
         let said = refusal([x.clone() for x in line.split(" ")])
         assert said.contains(flag) && said != "another code"
@@ -340,6 +357,14 @@ test "help for every command" {
         for f in c.flags.split(" ") { if f.len() > 0 && f != "--untracked-files" { assert help(c.name).contains(f.replace("=", "")) } }
     }
     assert help("commit").contains("NO HOOK RUNS") && help("").starts_with("Use this instead")
+}
+
+test "telemetry names are words of bgit" {
+    for c in COMMANDS { assert label([c.name.clone()]) == c.name && label(["-C", "/private/x", c.name.clone(), "--help"]) == c.name }
+    for (line, name) in [("--help", "help"), ("help commit", "help"), ("--version", "version"), ("-V", "version"), ("commit -m private", "commit"), ("commit -F private", "commit"), ("private", ""), ("--private", "help"), ("-C private", "help")] {
+        assert label([x.clone() for x in line.split(" ")]) == name
+    }
+    assert label([]) == "help"
 }
 
 test "help and version still validate flags" {

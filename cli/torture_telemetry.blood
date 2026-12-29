@@ -1,0 +1,33 @@
+namespace bgit.cli.torture
+
+// The check of the telemetry. Each command line runs twice as a program of its own, with telemetry off and on: the answer, the
+// words on standard error and the exit code have to be the same, and the log gets one line that names no word of the user.
+
+// ---- 26: telemetry ---------------------------------------------------------------------------------------------------------------
+
+/// `$1` is the log, the rest is what bgit is told. Prints the exit code.
+const TWICE: str = r#"log="$PWD/$1"; shift; cd w; export BLOODTOOLS_TELEMETRY_FILE="$log"
+c=0; "$BGIT" "$@" > ../off.out 2> ../off.err < /dev/null || c=$?; BLOODTOOLS_TELEMETRY=1 BLOODTOOLS_NO_TELEMETRY=1 "$BGIT" "$@" > /dev/null 2>&1 < /dev/null || :; test ! -e "$log"
+d=0; BLOODTOOLS_TELEMETRY=1 "$BGIT" "$@" > ../on.out 2> ../on.err < /dev/null || d=$?; test $c = $d; cmp ../off.out ../on.out; cmp ../off.err ../on.err; echo $c"#
+
+fn recording(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { bgit.cli.lab.Broken } {
+    let _ = bgit.cli.lab.sh(l, "git init -q -b main w; cd w; echo 1 > a; git add a; git commit -qm 1; git checkout -q --orphan private; git commit -qm 2; echo 2 > a; echo private > private; mkdir d", [])?
+    let lines: [(str, str, u8); 14] = [("status", "status", 0), ("status --json", "status", 0), ("log --json", "log", 0), ("show HEAD:a", "show", 0), ("merge-base main private", "merge-base", 1), ("commit -q --allow-empty -m private", "commit", 0),
+        ("commit -q --allow-empty -F private", "commit", 0), ("commit -F private/x --json", "commit", 2), ("commit --help", "commit", 0), ("--help", "help", 0), ("--version", "version", 0), ("", "help", 2), ("private", "", 2), ("-C private status", "status", 2)]
+    for i in 0..lines.len() {
+        let (line, cmd, want) = lines[i]
+        let words: Vec<str> = ["log$i"]
+        if line.len() > 0 { for w in line.split(" ") { words.push(w.clone()) } }
+        let code = bgit.cli.lab.sh(l, TWICE, words)?.trim().clone()
+        need(code == "$want", "`$line` ends with $code")?
+        let text = bgit.util.text(bgit.cli.lab.read(l, "log$i")?)
+        let e = std.json.decode<btelemetry.TelemetryEvent>(text) catch { std.json.Bad { .. } => fail bgit.cli.lab.broken("`$line` leaves no line of JSON: $text") }
+        need(text.ends_with("}\n") && text.split("\n").len() == 2 && !text.contains("private"), "`$line` leaves: $text")?
+        let size = bgit.cli.lab.read(l, "on.out")?.len()
+        need(e.tool == "bgit" && e.cmd == cmd && e.project == "w" && e.exit == want && e.out_bytes == size && e.est_tokens == (size + 3) / 4 && e.ts > 0 && e.us > 0 && e.rss_kb > 0, "`$line` gave $size bytes and leaves: $text")?
+    }
+    // The usual place, and a log that cannot be written: a folder, a link. Neither is a matter for the answer.
+    let _ = bgit.cli.lab.sh(l, r#"cd w; export BLOODTOOLS_TELEMETRY=1; mkdir ../home; HOME="$PWD/../home" "$BGIT" status > ../out; test "$(wc -l < ../home/.cache/bloodtools/telemetry.jsonl | tr -d ' ')" = 1
+echo keep > ../kept; ln -s kept ../way; for f in d ../way /dev/null/x; do BLOODTOOLS_TELEMETRY_FILE=$f "$BGIT" status 2> ../err | cmp - ../out; test ! -s ../err; done; test "$(cat ../kept)" = keep; test -z "$(ls d)""#, [])?
+    "${lines.len()} command lines, with and without: the same answers and exit codes, one line each without a word of the user, none when it is off, and no complaint about a log that cannot be written"
+}

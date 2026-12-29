@@ -11,10 +11,10 @@ Two packages in one workspace:
 
 - `src/` is the library `bgit`. It has `caps: [.Fs]`, starts nothing and provides nothing outside `test` blocks. Only `Repo.add`
   and `Repo.commit` write, and only through `bgit.write`.
-- `cli/` is the program `bgit.cli`. `cli/main.blood` has the only `provide`: the host, `std.os.Libc` for the owner of a file, and
-  threads for the syncs (`HostSystem`, a layer of `bgit.System`).
-  `cli/torture.blood`, `cli/torture_write.blood`, `cli/torture_merge.blood` and `cli/lab.blood` are the only files that start other
-  programs.
+- `cli/` is the program `bgit.cli`. `cli/main.blood` has the only `provide`: the host, `std.os.Libc` for the owner of a file and the
+  telemetry log, threads for the syncs (`HostSystem`, a layer of `bgit.System`), and `btelemetry.TelemetrySys`.
+  `cli/torture.blood`, `cli/torture_write.blood`, `cli/torture_merge.blood`, `cli/torture_telemetry.blood` and `cli/lab.blood` are
+  the only files that start other programs.
 
 The public API and every difference from Git stand in [README.md](README.md). Change them together with the code.
 
@@ -35,7 +35,7 @@ The public API and every difference from Git stand in [README.md](README.md). Ch
 | `merge3`, `merge_tree` | merging lines and trees in memory |
 | `write`, `stage`, `record`, `ident` | locks, loose objects and logs; the next index file; trees and commits; who and when |
 | `unfinished` | the merge that `git merge` left open: `MERGE_HEAD`, `MERGE_MODE`, `MERGE_MSG`, and their end |
-| `cli/args`, `cli/main` | flags and help; the commands |
+| `cli/args`, `cli/message`, `cli/main` | flags, help and the names for telemetry; the message of `-m` and `-F`; the commands |
 
 ## Rules for changes
 
@@ -58,9 +58,13 @@ The public API and every difference from Git stand in [README.md](README.md). Ch
   `COMMANDS` (`cli/args.blood`) with its help. Never ignore a flag.
 - **`commit` finishes a merge natively (since 2.5.1).** The parents are HEAD, then `MERGE_HEAD` in its order, less the ones that another
   parent reaches (`reduce_heads`; `MERGE_MODE=no-ff` keeps all). The merge state lies in the worktree's own Git folder
-  (`place.gitdir`), never in `place.common`. Clear it only after the branch has moved, `MERGE_HEAD` first. Without `-m`,
+  (`place.gitdir`), never in `place.common`. Clear it only after the branch has moved, `MERGE_HEAD` first. Without `-m` or `-F`,
   `MERGE_MSG` loses its comment lines; with `--no-edit` it keeps them, as in Git. Refuse paths in dispute, `--amend`, an autostash, and
   any line of `MERGE_HEAD` that does not lead to a commit. A cherry-pick or revert is still finished with Git.
+- **Telemetry stays in `main`.** Only `bgit.cli` depends on `btelemetry`, never the library. `main` starts one span and finishes it on
+  its one way out. `label` (`cli/args.blood`) gives a word of `COMMANDS`, `help`, `version` or nothing: never pass on a word of the
+  user. It changes no answer and no exit code, and `--help` does not speak of it. The torture children run with
+  `BLOODTOOLS_TELEMETRY=0`; check 26 turns it on.
 - An error message never holds file content.
 - No test has a tight time limit. A watchdog against a hang waits 5,000 ms or more.
 - Fixtures never delete: each case gets a folder of its own, and the run removes its one temporary folder at the end, whether the
@@ -81,4 +85,4 @@ blood build --release -o ./bgit
 bsynth scan --repo . --json
 ```
 
-The gate is 0 lint findings, 25/25 checks and 0 hazards. Use a new seed each time you change an answer.
+The gate is 0 lint findings, 26/26 checks and 0 hazards. Use a new seed each time you change an answer.

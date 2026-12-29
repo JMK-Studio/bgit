@@ -22,7 +22,7 @@ Every command takes `-C <dir>`, `--json`, `--no-fence` and `--help`. Paths stand
 |---|---|
 | `status [-uno\|-unormal\|-uall]` | `git status --porcelain --branch --no-renames` |
 | `add <path>... \| -A \| -u` `[-f] [-n] [-v]` | `git add` |
-| `commit -m <message> [--amend] [--no-edit] [--allow-empty] [--author <who>] [--date <when>] [-q]` | `git commit --no-verify`, also to finish a merge; no other hook runs either |
+| `commit -m <message> \| -F <file> [--amend] [--no-edit] [--allow-empty] [--author <who>] [--date <when>] [-q]` | `git commit --no-verify`, also to finish a merge; no other hook runs either |
 | `log [-n <count>] [<rev>\|<base>..<tip>]` | `git log`: id, date, author and subject with tabs between them |
 | `show <rev>`, `show <rev>:<path>` | `git show`; a merge is compared with its first parent |
 | `diff [--cached] [<rev>\|<a> <b>\|<a>..<b>\|<a>...<b>]` | `git diff --no-renames --full-index` |
@@ -31,7 +31,7 @@ Every command takes `-C <dir>`, `--json`, `--no-fence` and `--help`. Paths stand
 | `refs [<folder>]` | `git show-ref` |
 | `merge-base [--all] <a> <b>` | `git merge-base` |
 | `merge-tree [--allow-unrelated-histories] [<base>] <ours> <theirs>` | `git merge-tree --write-tree -X no-renames`: the tree, then a kind and a path for each conflict |
-| `torture-check [--all] [--only <n>] [--seed <n>] [--rounds <n>]` | the 25 checks below |
+| `torture-check [--all] [--only <n>] [--seed <n>] [--rounds <n>]` | the 26 checks below |
 | `call <function> <json>` | what a `.bext` extension answers |
 
 `bgit <command> --help` has the flags, the JSON fields and an example of each command. Help and version requests still
@@ -42,7 +42,7 @@ not exist; 3 refused (the fence, nothing staged, paths in dispute, ignored files
 repository, a setting that bgit does not follow).
 
 A flag that a command does not have, a flag that stands twice and a path that names nothing are errors with exit code 2. The
-message names the word and shows a command that works. Only `-m` may repeat: each one is a paragraph, as in Git.
+message names the word and shows a command that works. Only `-m` may repeat: each one is a paragraph, as in Git. `-F` stands once.
 
 To make, list or remove worktrees, use `bsap`: `bsap create <repo> <dest> --branch <name>`,
 `bsap list <repo>`, `bsap remove <worktree>`. bgit works inside the worktrees that `bsap` or `git worktree` made. Push, fetch,
@@ -66,6 +66,11 @@ fails, nothing is staged and no object stays behind.
 - **The author is the one that Git's configuration sets for the repository.** The order is Git's: `--author`, `GIT_AUTHOR_NAME`
   and `GIT_AUTHOR_EMAIL`, `author.*`, `user.*`, `EMAIL`; `include` and `includeIf` in the user's files count. Without a name and an
   address there is no commit (exit code 2); bgit makes none up.
+- **The message comes from `-m` or from a file: `-F <file>`, `--file <file>`, or `-F -` for standard input.** The path is relative
+  to `-C`, links are followed, and `commit.cleanup` counts as with Git. `-F` stands once and not together with `-m`. Those two, a
+  file that cannot be read and an empty message end with exit code 2. The text goes into the repository, so the fence counts as it
+  does for `add`: a file that looks like a secret, a link to one and a second hard link are refused (exit code 3) without
+  `--no-fence`. A message that is not UTF-8 is `unsupported` (exit code 4).
 - **There is no push**, so there is no force-push.
 - An empty commit needs `--allow-empty`. Paths in dispute and an unfinished cherry-pick or revert always stop a commit (exit code 3).
   Use `bgit add` to stage a resolution. It uses binary search to find the affected stages even in a large merge.
@@ -91,7 +96,7 @@ bgit commit -m "Merge topic"
 - As in Git, a parent that another parent reaches is left out, unless `MERGE_MODE` says `no-ff` (`git merge --no-ff`). A merged signed
   tag goes into the commit as `mergetag`.
 - A merge is never an empty commit: it needs no `--allow-empty` when its tree is HEAD's.
-- Without `-m`, the message is the one that `git merge` left in `MERGE_MSG`. Its comment lines (`# Conflicts:`) go, as they do when
+- Without `-m` or `-F`, the message is the one that `git merge` left in `MERGE_MSG`. Its comment lines (`# Conflicts:`) go, as they do when
   `git commit` closes its editor. **With `--no-edit` they stay, because `git commit --no-edit` keeps them.** `core.commentChar`,
   `core.commentString` and `commit.cleanup` count.
 - Paths in dispute and `--amend` stop it (exit code 3), and the merge stays as it was.
@@ -104,6 +109,21 @@ This keeps HEAD on that branch through the final rename. The locks use `O_CREAT|
 immediately (exit code 4). bgit leaves that lock in place. Every new file is written under another name. Then all of them are sent to the disk together
 (`F_BARRIERFSYNC` on macOS, `fdatasync` on Linux), and only then renamed: objects first, the index or the branch last. A crash
 leaves the old state or the new one.
+
+## Local telemetry
+
+Each call of the program appends one line to a local log with [`btelemetry`](https://github.com/vilmerfrost/btelemetry): the time, `bgit`,
+the name of the command, the name of the project folder, microseconds, the peak of memory, the bytes on standard output, an estimate
+of their tokens, and the exit code. It never holds arguments, paths, messages or output, and nothing is sent anywhere. A call without
+a command is `help` or `version`; a word that is no command is left out. The answer and the exit code never depend on the log.
+
+```json
+{"ts":1798537000,"tool":"bgit","cmd":"status","project":"app","us":2150,"rss_kb":4208,"out_bytes":184,"est_tokens":46,"exit":0}
+```
+
+Run `bloodtools stats --tool bgit` to read it. The log is `$XDG_CACHE_HOME/bloodtools/telemetry.jsonl` or
+`~/.cache/bloodtools/telemetry.jsonl`; `BLOODTOOLS_TELEMETRY_FILE` names another file. `BLOODTOOLS_TELEMETRY=0` or
+`BLOODTOOLS_NO_TELEMETRY=1` turns it off, also for folders whose name is confidential. The library records nothing.
 
 ## Link the library
 
@@ -252,10 +272,10 @@ does that; it writes a new file and renames it. Loose objects and packs may have
   commits without a signature), and where `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` and their like are set.
 - `add` stages nothing when one of its paths is ignored; Git stages the others. It adds no new submodules and knows no pathspec
   magic (`:(top)`). A name with brackets that exists, such as `app/[id]/page.tsx`, is that file and no pattern.
-- `commit` takes no paths, has no `-a` and no `-F`, and opens no editor. `--date` takes ISO 8601, the form of a mail
+- `commit` takes no paths, has no `-a`, and opens no editor. A second `-F` is an error; Git takes the last one. `--date` takes ISO 8601, the form of a mail
   or of `git log`, and seconds with a zone; `yesterday` is an error.
 - `commit` finishes merges, but no cherry-pick and no revert. A merge begun with `--autostash` is `Unsupported`, because bgit cannot
-  bring the stashed changes back. So are, without `-m`, `commit.cleanup=scissors` and `core.commentChar=auto`; `--no-edit` works with
+  bring the stashed changes back. So are, without `-m` or `-F`, `commit.cleanup=scissors` and `core.commentChar=auto`; `--no-edit` works with
   both. `git rerere` does not learn the resolution. A submodule in dispute is not staged by `add`: settle it with Git.
 - A name such as `A. N. Other Jr.` keeps its last dot, as in today's Git. Git 2.43 takes it away.
 
@@ -332,7 +352,7 @@ blood build . --release --emit cdylib --rt-prefix bext_bgit -o bext_bgit.bext.dy
 Its functions are `status`, `log`, `refs`, `show`, `show_file`, `diff`, `diff_stat`, `changed_files`, `merge_base` and `merge_tree`.
 `bgit call log '[".","HEAD",5]'` shows an answer without an extension.
 
-## The 25 checks
+## The 26 checks
 
 `bgit torture-check --all` makes its fixtures with stock `git` in the folder for temporary files, and asks stock `git` for the
 right answers. Use a new Git for these comparisons: 2.98.0 on macOS and 2.56.1 on Linux pass. Git 2.43.0 prints UTC dates differently,
@@ -356,16 +376,17 @@ No check fails for being slow. A child that hangs for two minutes is stopped.
 | 13 | `conflict-marker-size`: 17 rules, valid and odd, give Git's trees |
 | 14 | Changed files with a backslash in the name: Git's diffs; only fenced names and second hard links are withheld |
 | 15 | `add` and `git add` in twin repositories, 40 kinds of change: the same index, status and diffs |
-| 16 | 37 commit cases compare IDs, refs and logs, including file and directory prefixes. Both repositories must pass `git fsck --full --strict` |
+| 16 | 42 commit cases compare IDs, refs and logs, including file and directory prefixes and messages from `-F`. Both repositories must pass `git fsck --full --strict` |
 | 17 | Random work staged and committed by both: the same ids |
 | 18 | Commits in linked worktrees, also of a bare repository; the lock of one leaves the others free |
 | 19 | A held `index.lock`, `HEAD.lock` or branch lock stops the write without changes. Concurrent writers preserve all 16 updates |
 | 20 | Secrets are refused by name, withheld by folder and pattern, and in no object |
-| 21 | 55 refusals check the exit code, the reason and that no byte changed |
+| 21 | 62 refusals check the exit code, the reason and that no byte changed |
 | 22 | No hook, filter, editor or signer runs, each commit says so, and nothing reaches a remote |
 | 23 | Times, device, inode, owner and size in the index are the ones that Git writes |
 | 24 | `--help` for every command; every wrong command line ends with exit code 2 and shows one that works |
-| 25 | `commit` in an unfinished `git merge`, 32 kinds and random ones, also in linked worktrees: Git's parents, trees, messages and logs, nothing left of the merge, and `git fsck --full --strict` on both sides |
+| 25 | `commit` in an unfinished `git merge`, 35 kinds and random ones, also in linked worktrees and with `-F`: Git's parents, trees, messages and logs, nothing left of the merge, and `git fsck --full --strict` on both sides |
+| 26 | Telemetry on and off: the same answers and exit codes, one line for each call without a word of the user, none when it is off, and a log that cannot be written changes nothing |
 
 `--seed` and `--rounds` make checks 11, 17 and 25 fuzzers. The run always removes its folders, also after a failure; the line of a failed
 check says what differed, and `--only` with the same seed makes the case again. Only a run that is killed leaves its

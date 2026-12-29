@@ -116,7 +116,7 @@ fn adding(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Fs, std.sys.P
 
 // ---- 16: commit ---------------------------------------------------------------------------------------------------------------
 
-const COMMIT: [(str, str); 37] = [
+const COMMIT: [(str, str); 42] = [
     ("prefixes around a directory", r#"base; mkdir foo; echo a > foo/a; echo b > foo/bar; echo c > foo-bar; echo d > foo.txt; echo e > foo0; t add -A; t commit -m prefixes; echo f >> foo/a; t add foo/a; t commit -m nested"#),
     ("the first commit", r#"git init -q -b main w; cd w; mkdir -p foo x/y/z; echo a > foo/bar; echo b > foo-bar; echo c > foo0; echo d > foo.c; : > empty; ln -s foo l; echo x > run; chmod +x run; echo z > x/y/z/f; t add -A; t commit -m one"#),
     ("one after the other", r#"base; for i in 1 2 3; do echo $i >> a; echo $i > d/e/n$i; mkdir -p "p$i/q"; echo $i > "p$i/q/f"; t add -A; t commit -m "commit $i"; done; mv d ../d; t add -u; t commit -m gone"#),
@@ -165,7 +165,12 @@ git config user.name 'The Repository'; git config user.email repo@example.com; t
     ("a squashed merge", r#"base; git checkout -q -b s; echo s > s; git add s; git commit -qm s; git checkout -q main; git merge -q --squash s >/dev/null; t commit -m squashed"#),
     ("a submodule", r#"base; cd ..; git clone -q w up; cd w; git -c protocol.file.allow=always submodule --quiet add ../up sub; t commit -m sub; cd sub; echo n > n; git add n; git commit -qm n; cd ..; t add sub; t commit -m next"#),
     ("options that change nothing", r#"base; echo x >> a; t add a; t commit --no-verify -q -m x; echo y >> a; t add a; t commit -n --no-gpg-sign -m y"#),
-    ("an id that stands already", r#"base; echo x >> a; t add a; t commit -m x; git reset -q --hard HEAD~1; echo x >> a; t add a; t commit -m x"#)]
+    ("an id that stands already", r#"base; echo x >> a; t add a; t commit -m x; git reset -q --hard HEAD~1; echo x >> a; t add a; t commit -m x"#),
+    ("a message from a file", r#"base; printf one > ../m1; printf '\n\n  lead  and\ttrail \t\r\n\n\n# stays\nbl\303\245\n # too\n\n\n' > ../m2; echo x >> a; t add a; t commit -F ../m1; t commit --allow-empty -F../m2; t commit --allow-empty --file ../m1; t commit --allow-empty --file="$PWD/../m2"; t commit --amend --allow-empty -F ../m1 --author 'One Two <one@two>'; t commit --amend --allow-empty --no-edit -F ../m2; ln -s ../m1 way; t add way; t commit -F way"#),
+    ("a message from standard input", r#"base; echo x >> a; t add a; printf 'in\n\nbody' | t commit -F -; printf '  \n' | t commit --allow-empty -F -; echo 'by redirection' > ../m; t commit --allow-empty --file=- < ../m; mkfifo ../p; echo 'by a pipe with a name' > ../p & t commit --allow-empty -F ../p; wait"#),
+    ("a file of the folder that bgit works in", r#"base; echo top > m; echo below > d/m; t commit --allow-empty -F m; t -C d commit --allow-empty -F m; cd d; t commit --allow-empty -F m; t commit --allow-empty -F ../m; t commit --allow-empty -F d/m"#),
+    ("a file that gives no message", r#"base; echo x >> a; t add a; : > ../empty; printf ' \n\t\n' > ../blank; printf 'a\0b\n' > ../nul; for f in ../nosuch d ../empty ../blank ../nul ''; do t commit -F "$f"; done; echo m > ../m; t commit -m x -F ../m; t commit -F ../m -m x; t commit -F"#),
+    ("a file and commit.cleanup", r#"base; printf '\n one \n\n\n# two\n# ------------------------ >8 ------------------------\nthree' > ../m; for h in whitespace scissors verbatim default; do git config commit.cleanup $h; t commit --allow-empty -F ../m; t commit --allow-empty -m " one " -m two; done"#)]
 
 fn committing(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { bgit.cli.lab.Broken } {
     all_twins(l, COMMIT)?
@@ -284,7 +289,7 @@ for f in .env d/.env.local id_rsa d/key.pem credentials.json; do echo SECRET > "
 const SIDE: str = "git checkout -q -b s; echo s > n; git add n; git commit -qm s; git checkout -q main; echo m > m; git add m; git commit -qm m"
 
 /// How the repository is made, what bgit is told, its exit code, and a part of its message. Nothing may change.
-const REFUSED: [(str, str, u8, str); 52] = [
+const REFUSED: [(str, str, u8, str); 59] = [
     ("echo x >> a; git add a", "-C a commit -m x", 2, "-C names no folder: a"),
     (r#"git update-index --add --cacheinfo "100644,$(git rev-parse HEAD),wrong""#, "commit -m x", 4, "wrong"),
     (r#"git update-index --add --cacheinfo "120000,$(git rev-parse HEAD^{tree}),bad-link""#, "commit -m x", 4, "bad-link"),
@@ -309,6 +314,13 @@ const REFUSED: [(str, str, u8, str); 52] = [
     ("SIDE; git merge -q --no-ff --no-commit s; git config core.commentChar auto", "commit", 4, "commentChar"),
     ("git checkout -q -b s; echo s > a; git commit -qam s; git checkout -q main; echo m > a; git commit -qam m; git cherry-pick s >/dev/null 2>&1 || :", "commit -m x", 3, "cherry-pick or revert is not finished"),
     ("echo x >> a; git add a", "commit", 2, "-m"),
+    ("echo x >> a; git add a", "commit -F nosuch", 2, "\"nosuch\""),
+    ("echo x >> a; git add a", "commit -F d", 2, "is a folder"),
+    ("echo x >> a; git add a; echo m > ../m", "commit -m x -F ../m", 2, "-m and -F exclude each other"),
+    ("echo x >> a; git add a; echo m > ../m", "commit -F ../m -F ../m", 2, "stands there twice"),
+    ("echo x >> a; git add a; echo SECRET > ../.env; ln -s .env ../m", "commit -F ../m", 3, "behind the fence"),
+    ("echo x >> a; git add a; echo SECRET > ../s; ln ../s ../m", "commit -F ../m", 3, "second hard link"),
+    ("echo x >> a; git add a; printf 'caf\\351\\n' > ../m", "commit -F ../m", 4, "not UTF-8"),
     ("echo x >> a; git add a", "commit a -m x", 2, "takes no paths"),
     ("echo x >> a; git add a", "commit -m x --author Me", 2, "--author"),
     ("echo x >> a; git add a", "commit -m x --date yesterday", 2, "yesterday"),
@@ -434,7 +446,7 @@ fn command_line(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Process
     for (line, part) in [("status --help --bogus", "--bogus"), ("--version --bogus", "--bogus"), ("status --help -h", "-h"), ("--version -V", "-V"), ("help add extra", "extra"), ("torture-check extra", "extra"), ("refs typo", "typo"), ("diff HEAD HEAD extra", "extra"),
         ("status --untracked-files=typo", "typo"), ("-C README.md status", "README.md"), ("status -- nosuch", "nosuch"), ("log nosuch", "nosuch"), ("log -- nosuch", "nosuch"), ("log main..nosuch", "nosuch"), ("show nosuch", "nosuch"), ("show HEAD:nosuch", "nosuch"), ("diff nosuch", "nosuch"), ("diff -- nosuch", "nosuch"), ("diff-stat HEAD -- nosuch", "nosuch"),
         ("changed-files nosuch HEAD", "nosuch"), ("refs refs/nosuch", "nosuch"), ("merge-base main nosuch", "nosuch"), ("merge-base main", "merge-base"), ("merge-tree main", "merge-tree"), ("merge-tree nosuch main", "nosuch"), ("add nosuch", "nosuch"), ("add", "nothing is named"),
-        ("commit", "-m"), ("nosuch", "nosuch"), ("status extra", "extra"), ("log -n x", "x"), ("log -n", "-n"), ("status -uno -uall", "-uall"), ("diff --cached --staged", "--staged"), ("add -A --all", "--all"), ("commit --amend --amend -m x", "--amend"), ("-C nosuch status", "nosuch"),
+        ("commit", "-m"), ("commit -F", "-F"), ("commit -F nosuch", "nosuch"), ("commit -F src", "src"), ("commit -m x -F README.md", "-F"), ("nosuch", "nosuch"), ("status extra", "extra"), ("log -n x", "x"), ("log -n", "-n"), ("status -uno -uall", "-uall"), ("diff --cached --staged", "--staged"), ("add -A --all", "--all"), ("commit --amend --amend -m x", "--amend"), ("-C nosuch status", "nosuch"),
         ("torture-check --only 99", "checks"), ("help nosuch", "nosuch"), ("", "no command"), ("call log", "call")] {
         let words: Vec<str> = if line.len() == 0 { [] } else { [x.clone() for x in line.split(" ")] }
         let (code, out, wrong) = bgit.cli.lab.tool(l, "w", words)?

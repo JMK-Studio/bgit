@@ -14,7 +14,7 @@ fork() { base; git checkout -q -b s; echo s > s; echo s >> d/c; git add .; git c
 clash() { unmerged; echo done > a; echo done > new; t add a new b; }
 "#
 
-const MERGE: [(str, str); 32] = [
+const MERGE: [(str, str); 35] = [
     ("settled conflicts", r#"unmerged; t commit -m early; echo done > a; t add a; t commit -m early; echo done > new; mv b ../b; t add new b; t commit -m merged; t commit --allow-empty -m next"#),
     ("line ends in a settled conflict", r#"base; printf '* text=auto\n' > .gitattributes; printf '1\r\n2\r\n' > new; git -c core.autocrlf=false add .gitattributes; git update-index --add --cacheinfo "100644,$(git hash-object -w --no-filters new),new"; git commit -qm crlf; git checkout -q -b s; printf 's\n' > new; echo s > a; git add new a; git commit -qm s; git checkout -q main; printf 'm\r\n2\r\n' > new; echo m > a; git add new a; git commit -qm m; git merge -q s >/dev/null 2>&1 || :; printf 'done\r\n2\r\n' > new; printf 'done\r\n' > a; t add new a; t commit --no-edit"#),
     ("the message of the merge, --no-edit", r#"clash; t commit --no-edit"#),
@@ -46,7 +46,10 @@ const MERGE: [(str, str); 32] = [
     ("MERGE_HEAD without a line end", r#"fork; git merge -q --no-commit s; printf %s "$(git rev-parse s)" > .git/MERGE_HEAD; t commit --no-edit"#),
     ("a linked worktree", r#"unmerged; git merge --abort; git worktree add -q ../side -b side; cd ../side; git merge -q s >/dev/null 2>&1 || :; test -f ../w/.git/worktrees/side/MERGE_HEAD; test ! -e ../w/.git/MERGE_HEAD; t commit -m early; t commit --amend -m x; t add -A; t commit --amend -m x; t commit --no-edit; state; echo x >> a; t add a; t commit -m next; cd ../w; state; cd ../side"#),
     ("two worktrees that merge at once", r#"unmerged; git worktree add -q ../side -b side main; cd ../side; git merge -q s >/dev/null 2>&1 || :; echo side > a; t add -A; t commit; state; cd ../w; state; echo main > a; t add -A; t commit -m main; state; cd ../side"#),
-    ("a worktree of a bare repository", r#"unmerged; git merge --abort; cd ..; git clone -q --bare w bare; cd bare; git worktree add -q ../side -b side main; cd ../side; git merge -q s >/dev/null 2>&1 || :; t add -A; t commit --no-edit"#)]
+    ("a worktree of a bare repository", r#"unmerged; git merge --abort; cd ..; git clone -q --bare w bare; cd bare; git worktree add -q ../side -b side main; cd ../side; git merge -q s >/dev/null 2>&1 || :; t add -A; t commit --no-edit"#),
+    ("a message from a file", r#"unmerged; printf 'Merge s\n\n# stays\nbody  \n\n' > ../m; t commit -F ../m; echo done > a; echo done > new; t add a new b; t commit --amend -F ../m; t commit -F ../nosuch; t commit -F ../m; t commit --allow-empty -F ../m; t commit --amend -F ../m"#),
+    ("a message from standard input, no conflict", r#"fork; git merge -q --no-ff --no-commit s; printf '' | t commit -F -; printf 'from a pipe' | t commit --no-edit -F -"#),
+    ("a message from a file in a linked worktree", r#"unmerged; git merge --abort; git worktree add -q ../side -b side; cd ../side; git merge -q s >/dev/null 2>&1 || :; t add -A; echo below > d/m; t -C d commit -F m; state; cd ../w; state; cd ../side"#)]
 
 /// Merges of random branches: with and without conflicts, fast-forwards, and more than two parents. Git's own maintenance is off: it
 /// takes locks behind the back of the script, and bgit does not wait for one. A submodule in dispute is not for `bgit add`.

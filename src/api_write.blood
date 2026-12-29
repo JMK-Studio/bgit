@@ -408,7 +408,7 @@ fn recorded(mut r: Repo, o: CommitOptions) -> Committed needs { std.sys.Fs, Syst
         }
     } else if o.amend { fail bad_args("there is no commit to amend yet") }
     let kept: Option<str> = if old is .Some(x) { .Some(x.message.clone()) } else if merging && o.message is .None { bgit.unfinished.message(r.place.gitdir)? } else { .None }
-    if o.message is .None && kept is .None { fail bad_args("a commit needs a message: -m <message>") }
+    if o.message is .None && kept is .None { fail bad_args("a commit needs a message: -m <message> or -F <file>") }
     let message = wording(o, list, kept ?? "")?
     let committer = bgit.ident.line("committer", o.committer, list, o.user, o.now)?
     let author = signed(o, list, old)?
@@ -432,7 +432,7 @@ fn recorded(mut r: Repo, o: CommitOptions) -> Committed needs { std.sys.Fs, Syst
     let (oid, tree) = try {
         let tree = if list2.len() == 0 && !(base is .None) { base ?? bgit.odb.EMPTY_TREE } else { bgit.record.tree(mut r.store, mut w, r.index, base, news, "", 0, r.index.rows.len(), 0)? ?? w.put("tree", b"")? }
         let oid = w.put("commit", bgit.record.commit(tree, parents, author, committer, extra, message))?
-        moved(mut r, mut w, head, oid, "$committer\tcommit$kind: $subject\n", list)?
+        moved(mut r, mut w, head, oid, "$committer\tcommit$kind:${if subject.len() > 0 { " $subject" } else { "" }}\n", list)?
         (oid, tree)
     } catch { GitError { code, message } => { w.abandon(); fail GitError { code, message } } }
     bgit.unfinished.clear(r.place.gitdir)

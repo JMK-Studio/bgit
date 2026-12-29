@@ -1,0 +1,73 @@
+namespace bgit.cli
+
+// The message that the command line gives to `commit`: the paragraphs of -m, or the file of -F.
+
+/// As much as bgit reads of a message that a merge left.
+const MESSAGE_MAX: u64 = 1 << 26
+
+fn unread(name: str, kind: std.sys.IoKind) -> bgit.GitError { bgit.bad_args("-F cannot read \"$name\": ${kind.message()}") }
+
+/// The file of -F; `-` is standard input. Links are followed and a pipe is read to its end, as Git does. The text goes into the
+/// repository, so the fence counts as it does for `add`: for the name given, for the file it leads to, and for second hard links.
+fn letter(a: Args, name: str) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Stdio } fails { bgit.GitError } {
+    let much = "the message of -F is over 64 MiB"
+    if name == "-" {
+        return std.sys.Stdio.read_all_bytes(MESSAGE_MAX) catch { std.sys.IoError { path: _, kind } => fail if kind is .Invalid { bgit.too_large(much) } else { unread("standard input", kind) } }
+    }
+    if name.len() == 0 { fail bgit.bad_args("-F needs a file, or - for standard input") }
+    let path: str = if name.starts_with("/") { name.clone() } else { "${a.dir}/$name" }
+    if a.fence {
+        for p in [name.clone(), bgit.disk.followed(path)] {
+            if bsafe.fence.check_path(bsafe.fence.FencePolicy {}, p) is .Deny { reason } { fail bgit.refused("-F \"$name\" is behind the fence: $reason (--no-fence reads it all the same). Nothing was committed") }
+        }
+    }
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let st = std.sys.Fs.stat_fd(fd)?
+        if st.kind is .Dir { fail bgit.bad_args("-F \"$name\" is a folder and no file") }
+        if a.fence && st.kind is .File && st.nlink > 1 { fail bgit.refused("-F \"$name\" has a second hard link (--no-fence reads it all the same). Nothing was committed") }
+        let out = std.bytes.Bytes.new()
+        while std.sys.Fs.read_some_max(fd, mut out, MESSAGE_MAX + 1 - out.len())? > 0 { if out.len() > MESSAGE_MAX { fail bgit.too_large(much) } }
+        out
+    } catch { std.sys.IoError { path: _, kind } => fail unread(name, kind), bgit.GitError { code, message } => fail bgit.GitError { code, message } }
+}
+
+/// The message of the command line; none when it gives none. An empty file is an empty message, and no reason to take another one.
+fn message_of(a: Args) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } fails { bgit.GitError } {
+    let .Some(name) = a.file else {
+        if a.messages.len() == 0 { return .None }
+        // Git ends each -m with a line end. That shows when commit.cleanup is verbatim; the words of a file stay as they are.
+        let out: str = ""
+        for m in a.messages { if out.len() > 0 { out.push("\n") }; out.push(m); if out.len() > 0 && !out.ends_with("\n") { out.push("\n") } }
+        return .Some(out)
+    }
+    let b = letter(a, name)?
+    .Some(b.to_str() catch { std.Malformed { .. } => fail bgit.unsupported("the message of -F \"$name\" is not UTF-8") })
+}
+
+priv fn asked(words: Vec<str>) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    try { message_of(parse(words)?)? ?? "(none)" } catch { bgit.GitError { code, message } => "${code.slug()}: $message" }
+}
+
+test "MemFs: the message of -m and -F" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/w/d")?
+        std.sys.Fs.write("/w/m", b"one\n\nbody\n")?
+        std.sys.Fs.write("/w/empty", b"")?
+        std.sys.Fs.write("/w/d/latin", [99, 233])?
+        std.sys.Fs.write("/w/.env", b"SECRET")?
+        std.sys.Fs.symlink("/w/.env", "/w/way")?
+        assert asked(["commit"]) == "(none)" && asked(["commit", "-m", "a", "-m", "b\n"]) == "a\n\nb\n" && asked(["commit", "-m", ""]) == ""
+        // Relative to -C, absolute, and in every spelling of the flag.
+        for words in ["-C /w commit -F m", "-C /w commit -Fm", "-C /w commit --file m", "-C /w/d commit --file=../m", "commit -F /w/m"] { assert asked([x.clone() for x in words.split(" ")]) == "one\n\nbody\n" }
+        assert asked(["-C", "/w", "commit", "-F", "empty"]) == ""
+        for (file, said) in [("nosuch", "bad_args: -F cannot read \"nosuch\""), ("d", "bad_args: -F \"d\" is a folder"), ("", "bad_args: -F needs a file"), ("d/latin", "unsupported: "), (".env", "refused: "), ("way", "refused: ")] {
+            let got = asked(["-C", "/w", "commit", "-F", file.clone()])
+            assert got.starts_with(said) && !got.contains("SECRET")
+        }
+        assert asked(["-C", "/w", "--no-fence", "commit", "-F", "way"]) == "SECRET"
+        std.sys.Stdio.Capture.feed_text("from a pipe\n")
+        assert asked(["commit", "-F", "-"]) == "from a pipe\n" && std.sys.Stdio.Capture.stdin_left() == 0
+    }
+}

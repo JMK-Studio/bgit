@@ -233,7 +233,7 @@ fn person(role: str) -> bgit.ident.Who needs { std.sys.Clock, std.sys.Env } fail
     bgit.ident.Who { name: std.sys.Env.var("GIT_${role}_NAME"), email: std.sys.Env.var("GIT_${role}_EMAIL"), at }
 }
 
-fn commit(a: Args, from: u64) -> Output needs { std.sys.Clock, std.sys.Env, std.sys.Fs, bgit.System } fails { bgit.GitError } {
+fn commit(a: Args, from: u64) -> Output needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, bgit.System } fails { bgit.GitError } {
     if a.words.len() > 1 { fail bgit.bad_args("commit takes no paths (\"${a.words[1]}\"): stage them with bgit add, then commit") }
     lone()?
     let author = if a.author is .Some(x) { bgit.ident.parse(x)? } else { bgit.ident.Who {} }
@@ -242,7 +242,7 @@ fn commit(a: Args, from: u64) -> Output needs { std.sys.Clock, std.sys.Env, std.
     let r = opened(a, settings())?
     defer bgit.close(move r)
     let done = r.commit(bgit.CommitOptions {
-        message: if a.messages.len() > 0 { .Some(std.text.join(a.messages, "\n\n")) } else { .None },
+        message: message_of(a)?,
         now: bgit.ident.Stamp { at: now.to_u64(), zone: east(now)? / 60 }, amend: a.amend, allow_empty: a.allow_empty, author, env_author: person("AUTHOR")?, committer: person("COMMITTER")?,
         user: user()?, unsigned: a.unsigned, no_edit: a.no_edit,
     })?
@@ -272,7 +272,7 @@ fn call(a: Args) -> Output needs { std.sys.Env, std.sys.Fs } fails { bgit.GitErr
 fn plain(text: str, code: u8) -> Output { let b = std.bytes.Bytes.new(); b.push_str(text); Output { text: b, code } }
 
 /// The answer to every command but `torture-check`.
-fn act(a: Args, from: u64) -> Output needs { std.sys.Clock, std.sys.Env, std.sys.Fs, bgit.System } fails { bgit.GitError } {
+fn act(a: Args, from: u64) -> Output needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, bgit.System } fails { bgit.GitError } {
     match a.words[0] {
         "version" => plain("bgit $VERSION\n", 0),
         "help" => {
@@ -303,7 +303,7 @@ fn failed(list: Vec<str>, code: bgit.Code, message: str) -> (Output, str) {
 }
 
 /// One command line from its words to the text, the exit code and the line for standard error.
-pub fn run(list: Vec<str>) -> (Output, str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, bgit.System } {
+pub fn run(list: Vec<str>) -> (Output, str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, bgit.System } {
     let from = std.perf.now_ns()
     try {
         let a = parse(list)?
@@ -313,8 +313,9 @@ pub fn run(list: Vec<str>) -> (Output, str) needs { std.sys.Clock, std.sys.Env, 
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, HostSystem } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, HostSystem, btelemetry.TelemetrySys } {
         let list = std.os.args()
+        let span = btelemetry.begin("bgit", label(list))
         let (out, wrong) = if named(list) == "torture-check" {
             try {
                 let a = parse(list)?
@@ -324,7 +325,14 @@ pub fn main() -> u8 {
         } else { run(list) }
         if wrong.len() > 0 { std.sys.Stdio.eprintln(wrong) }
         // A reader that has gone away (`bgit log | head`) is no failure of the answer.
-        try { std.sys.Stdio.write_out(out.text)?; out.code } catch { std.sys.IoError { path: _, kind } => if kind is .BrokenPipe { out.code } else { 4 } }
+        let code: u8 = try {
+            std.sys.Stdio.write_out(out.text)?
+            btelemetry.add_out_bytes(mut span, out.text.len())
+            out.code
+        } catch { std.sys.IoError { path: _, kind } => if kind is .BrokenPipe { out.code } else { 4 } }
+        // The one way out. It says nothing and cannot fail, so the answer and the exit code stay what they are.
+        btelemetry.finish(span, code)
+        code
     }
 }
 

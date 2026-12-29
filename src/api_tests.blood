@@ -118,7 +118,7 @@ test "MemFs: finish a merge" {
                 assert refused_merge(mut r, o).contains(part) && std.sys.Fs.read_text("$g/MERGE_HEAD")? == text && !std.sys.Fs.exists("$g/index.lock")?
             }
             std.sys.write_text("$g/MERGE_HEAD", "$theirs\n$far\n")?
-            assert refused_merge(mut r, o) == "bad_args: a commit needs a message: -m <message>"
+            assert refused_merge(mut r, o) == "bad_args: a commit needs a message: -m <message> or -F <file>"
             for (name, text) in [("MERGE_MSG", "Merge s\n\n# Conflicts:\n#\tf\n"), ("MERGE_MODE", "no-ff"), ("MERGE_LABELS", "x"), ("AUTO_MERGE", "$first\n")] { std.sys.write_text("$g/$name", text)? }
             o.amend = true
             assert refused_merge(mut r, o).starts_with("refused: a merge is not finished (MERGE_HEAD exists)")
