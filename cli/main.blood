@@ -235,7 +235,6 @@ fn person(role: str) -> bgit.ident.Who needs { std.sys.Clock, std.sys.Env } fail
 
 fn commit(a: Args, from: u64) -> Output needs { std.sys.Clock, std.sys.Env, std.sys.Fs, bgit.System } fails { bgit.GitError } {
     if a.words.len() > 1 { fail bgit.bad_args("commit takes no paths (\"${a.words[1]}\"): stage them with bgit add, then commit") }
-    if a.messages.len() == 0 && !a.amend { fail bgit.bad_args("commit needs a message: -m <message>") }
     lone()?
     let author = if a.author is .Some(x) { bgit.ident.parse(x)? } else { bgit.ident.Who {} }
     if a.date is .Some(d) { author.at = .Some(moment(d)?) }
@@ -245,7 +244,7 @@ fn commit(a: Args, from: u64) -> Output needs { std.sys.Clock, std.sys.Env, std.
     let done = r.commit(bgit.CommitOptions {
         message: if a.messages.len() > 0 { .Some(std.text.join(a.messages, "\n\n")) } else { .None },
         now: bgit.ident.Stamp { at: now.to_u64(), zone: east(now)? / 60 }, amend: a.amend, allow_empty: a.allow_empty, author, env_author: person("AUTHOR")?, committer: person("COMMITTER")?,
-        user: user()?, unsigned: a.unsigned,
+        user: user()?, unsigned: a.unsigned, no_edit: a.no_edit,
     })?
     if a.json {
         let w = bgit.json.writer()

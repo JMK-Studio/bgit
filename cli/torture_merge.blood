@@ -1,0 +1,87 @@
+namespace bgit.cli.torture
+
+// The check of `commit` in an unfinished merge. Stock `git merge` stops in twin repositories, Git finishes the merge in one
+// and bgit in the other, and all that `state` prints has to be the same: the ids, and with them the order of the parents, the
+// tree and the message; the refs, the logs, the status, `git fsck --full --strict`, and the files that a merge leaves in the
+// Git folder.
+
+// ---- 25: merges ------------------------------------------------------------------------------------------------------------------
+
+/// `fork`: two branches that merge without a conflict. `clash`: `unmerged` with every path settled and staged. The editor of
+/// Git leaves the message as it is.
+const FORK: str = r#"export GIT_EDITOR=true
+fork() { base; git checkout -q -b s; echo s > s; echo s >> d/c; git add .; git commit -qm s; git checkout -q main; echo m > m; git add .; git commit -qm m; }
+clash() { unmerged; echo done > a; echo done > new; t add a new b; }
+"#
+
+const MERGE: [(str, str); 32] = [
+    ("settled conflicts", r#"unmerged; t commit -m early; echo done > a; t add a; t commit -m early; echo done > new; mv b ../b; t add new b; t commit -m merged; t commit --allow-empty -m next"#),
+    ("line ends in a settled conflict", r#"base; printf '* text=auto\n' > .gitattributes; printf '1\r\n2\r\n' > new; git -c core.autocrlf=false add .gitattributes; git update-index --add --cacheinfo "100644,$(git hash-object -w --no-filters new),new"; git commit -qm crlf; git checkout -q -b s; printf 's\n' > new; echo s > a; git add new a; git commit -qm s; git checkout -q main; printf 'm\r\n2\r\n' > new; echo m > a; git add new a; git commit -qm m; git merge -q s >/dev/null 2>&1 || :; printf 'done\r\n2\r\n' > new; printf 'done\r\n' > a; t add new a; t commit --no-edit"#),
+    ("the message of the merge, --no-edit", r#"clash; t commit --no-edit"#),
+    ("the message of the merge, edited", r#"clash; t commit"#),
+    ("no conflict, a message", r#"fork; git merge -q --no-commit s; t commit -m merged -m body; echo x >> a; t add a; t commit -m next"#),
+    ("no conflict, --no-edit", r#"fork; git merge -q --no-ff --no-commit s; t commit --no-edit"#),
+    ("a change on top of the merge", r#"fork; git merge -q --no-commit s; echo x >> a; echo n > d/n; t add -A; t commit --no-edit"#),
+    ("the tree of HEAD", r#"fork; git merge -q -s ours --no-commit s; t commit --no-edit; t commit -m none"#),
+    ("the tree of the other side", r#"base; git checkout -q -b s; echo s > s; git add s; git commit -qm s; git checkout -q main; git merge -q --no-ff --no-commit s; t commit --no-edit"#),
+    ("three other parents", r#"base; for i in 1 2 3; do git checkout -q -b "o$i" main; echo $i > "o$i"; git add .; git commit -qm "o$i"; done; git checkout -q main; echo m > m; git add m; git commit -qm m; git merge -q --no-commit o3 o1 o2; t commit --no-edit"#),
+    ("--amend in a merge and behind it", r#"fork; git merge -q --no-commit s; t commit --amend -m x; t commit --amend --no-edit; t commit -m merged; t commit --amend -m again; t commit --amend --no-edit"#),
+    ("no message", r#"fork; git merge -q --no-commit s; t commit -m ''; mv .git/MERGE_MSG ../msg; t commit --no-edit; t commit; : > .git/MERGE_MSG; t commit --no-edit; printf '# only a comment\n' > .git/MERGE_MSG; t commit; t commit --no-edit"#),
+    ("a message of one's own in MERGE_MSG", r#"fork; git merge -q --no-commit s; printf '\n\n  lead  \n# one\n\n\n# two\nbody\n # three\n\n\n' > .git/MERGE_MSG; t commit"#),
+    ("the same with --no-edit", r#"fork; git merge -q --no-commit s; printf '\n\n  lead  \n# one\n\n\n# two\nbody\n # three\n\n\n' > .git/MERGE_MSG; t commit --no-edit"#),
+    ("a message beside a squashed one", r#"clash; echo squashed > .git/SQUASH_MSG; t commit --no-edit"#),
+    ("another comment character", r#"base; git config core.commentChar ';'; git checkout -q -b s; echo s > a; git commit -qam s; git checkout -q main; echo m > a; git commit -qam m; git merge -q s >/dev/null 2>&1 || :; printf '# stays\n; goes\n' >> .git/MERGE_MSG; t add a; t commit"#),
+    ("commit.cleanup", r#"unmerged; git merge --abort; for h in whitespace scissors verbatim default; do git config commit.cleanup $h; git merge -q s >/dev/null 2>&1 || :; t add -A; t commit --no-edit; git reset -q --hard HEAD~1; done"#),
+    ("an annotated tag", r#"fork; git tag -a -m 'the tag' v1 s; git merge -q --no-commit v1; t commit --no-edit"#),
+    ("a signed tag", r#"fork; printf 'object %s\ntype commit\ntag v1\ntagger T <t@example.com> 5 +0000\n\nthe tag\n\nbody\n-----BEGIN SSH SIGNATURE-----\n\nabc\n-----END SSH SIGNATURE-----\n' "$(git rev-parse s)" > ../tag; git update-ref refs/tags/v1 "$(git hash-object -t tag -w ../tag)"; git merge -q --no-commit v1 2>/dev/null; t commit -m tagged; t commit --amend -m again; git cat-file commit HEAD"#),
+    ("a tag of a tag", r#"fork; git tag -a -m one v1 s; git tag -a -m two v2 v1; git merge -q --no-commit v2; t commit --no-edit"#),
+    ("people and dates", r#"fork; git merge -q --no-commit s; t commit --no-edit --author 'One Two <one@two>' --date '2020-01-02T03:04:05+0600'"#),
+    ("a detached HEAD", r#"unmerged; git merge --abort; git checkout -q --detach; git merge -q s >/dev/null 2>&1 || :; t add -A; t commit --no-edit"#),
+    ("packed refs, objects and a commit-graph", r#"unmerged; git merge --abort; git gc -q; git commit-graph write --reachable; git pack-refs --all; git merge -q s >/dev/null 2>&1 || :; t add -A; t commit --no-edit"#),
+    ("from a folder below", r#"clash; cd d; t commit --no-edit"#),
+    ("no logs", r#"fork; git config core.logAllRefUpdates false; git checkout -q -b quiet; git merge -q --no-commit s; t commit --no-edit"#),
+    ("no common ancestor", r#"base; git checkout -q --orphan s; git rm -rfq .; echo s > s; git add s; git commit -qm s; git checkout -q main; git merge -q --allow-unrelated-histories --no-commit s; t commit --no-edit"#),
+    ("parents that others reach", r#"fork; git rev-parse s s main main~1 > .git/MERGE_HEAD; t commit -m reduced; git rev-parse main~1 > .git/MERGE_HEAD; t commit -m none; git checkout -q -B t main~1; git rev-parse main > .git/MERGE_HEAD; t commit -m forward"#),
+    ("parents that others reach, --no-ff", r#"fork; git rev-parse s main~1 > .git/MERGE_HEAD; printf no-ff > .git/MERGE_MODE; t commit -m all"#),
+    ("MERGE_HEAD without a line end", r#"fork; git merge -q --no-commit s; printf %s "$(git rev-parse s)" > .git/MERGE_HEAD; t commit --no-edit"#),
+    ("a linked worktree", r#"unmerged; git merge --abort; git worktree add -q ../side -b side; cd ../side; git merge -q s >/dev/null 2>&1 || :; test -f ../w/.git/worktrees/side/MERGE_HEAD; test ! -e ../w/.git/MERGE_HEAD; t commit -m early; t commit --amend -m x; t add -A; t commit --amend -m x; t commit --no-edit; state; echo x >> a; t add a; t commit -m next; cd ../w; state; cd ../side"#),
+    ("two worktrees that merge at once", r#"unmerged; git worktree add -q ../side -b side main; cd ../side; git merge -q s >/dev/null 2>&1 || :; echo side > a; t add -A; t commit; state; cd ../w; state; echo main > a; t add -A; t commit -m main; state; cd ../side"#),
+    ("a worktree of a bare repository", r#"unmerged; git merge --abort; cd ..; git clone -q --bare w bare; cd bare; git worktree add -q ../side -b side main; cd ../side; git merge -q s >/dev/null 2>&1 || :; t add -A; t commit --no-edit"#)]
+
+/// Merges of random branches: with and without conflicts, fast-forwards, and more than two parents. Git's own maintenance is off: it
+/// takes locks behind the back of the script, and bgit does not wait for one. A submodule in dispute is not for `bgit add`.
+/// Conflicts among more than two parents go: Git writes the random names of its temporary files into them.
+fn random_merges(l: bgit.cli.lab.Lab, mut commits: u64) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { bgit.cli.lab.Broken } {
+    let cases: Vec<Case> = []
+    for i in 0..l.rounds {
+        let r = std.rand.seeded(l.seed * 9000011 + i)
+        bgit.cli.lab.write(l, "m$i", history(mut r, 12))?
+        let work = "${FORK}git init -q -b main w; cd w; git config maintenance.auto false; git config gc.auto 0; git fast-import --quiet < ../../../m$i; ${if i % 2 == 0 { "git repack -adq; git pack-refs --all; git commit-graph write --reachable; " } else { "" }}\n"
+        for k in 0u64..6 {
+            let more: str = if r.below(4) == 0 { " b${1 + r.below(12)}" } else { "" }
+            let how: str = match r.below(3) { 0 => " --no-edit", 1 => " -m 'merge $k'", _ => "" }
+            work.push("git checkout -q -f -B t$k b${1 + r.below(12)}; git clean -fdq; git merge -q ${if r.below(2) == 0 { "--no-ff " } else { "" }}--no-commit b${1 + r.below(12)}$more >/dev/null 2>&1 || ${if more.len() > 0 { "git reset -q --hard" } else { ":" }}; t commit -m early; if git ls-files -u | grep -q ^160000; then git add -A 2>/dev/null || :; else t add -A; fi; git ls-files -s; t commit$how; git ls-tree -r HEAD\n")
+        }
+        cases.push(Case { dir: "r$i", name: "seed ${l.seed}, round $i", work })
+    }
+    twins(l, cases, mut commits)?
+}
+
+/// What bgit itself says of a merge, in the repository and in a linked worktree, and that no trace of the merge is left.
+const ANSWER: str = r#"git init -q -b main w; cd w; echo 1 > a; git add a; git commit -qm base; git checkout -q -b s; echo s > a; git commit -qam s; git checkout -q main; echo m > a; git commit -qam m; git worktree add -q ../side -b side
+for at in ../w ../side; do cd $at; gd=$(git rev-parse --absolute-git-dir); ! git merge -q s >/dev/null 2>&1; test -f "$gd/MERGE_HEAD"; ! "$BGIT" commit --no-edit 2>/dev/null; test -f "$gd/MERGE_HEAD"; echo r > a; "$BGIT" add a; h=$(git rev-parse HEAD)
+j=$("$BGIT" commit -m merged --json); case $j in *"\"parent\":\"$h\",\"parents\":[\"$h\",\"$(git rev-parse s)\"],"*'"hooks_run":false,"hooks_skipped":[]'*) ;; *) echo "$j"; exit 0;; esac
+test "$(git rev-list --parents -n 1 HEAD)" = "$(git rev-parse HEAD) $h $(git rev-parse s)"; test -z "$(git status --porcelain)"; case $(git status) in *merging*|*'All conflicts'*) echo unfinished; exit 0;; esac
+for f in MERGE_HEAD MERGE_MSG MERGE_MODE MERGE_LABELS AUTO_MERGE index.lock HEAD.lock; do test ! -e "$gd/$f"; done; git fsck --full --strict --no-dangling; done"#
+
+fn merging(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { bgit.cli.lab.Broken } {
+    let said = bgit.cli.lab.sh(l, ANSWER, [])?
+    need(said == "", "a finished merge says: $said")?
+    let cases: Vec<Case> = []
+    for i in 0..MERGE.len() { let (name, work) = MERGE[i]; cases.push(Case { dir: "c$i", name: name.clone(), work: "$FORK$work" }) }
+    let commits: u64 = 0
+    let wrong = twins(l, cases, mut commits)?
+    wrong.append_move(random_merges(l, mut commits)?)
+    need(wrong.len() == 0, "${wrong.len()} of ${MERGE.len() + l.rounds}: ${std.text.join(wrong, " | ")}")?
+    "${MERGE.len()} kinds of merge and ${l.rounds} random histories, $commits commits: parents, trees, messages, logs and git fsck --full --strict are the same as after git commit, and nothing of the merge is left"
+}

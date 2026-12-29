@@ -56,10 +56,15 @@ pub fn tree(mut s: bgit.odb.Store, mut w: bgit.write.Objects, ix: bgit.index.Ind
 
 /// The message as `git commit -m` keeps it (commit.cleanup=whitespace): no blanks at line ends, no empty lines at both ends,
 /// one at most in between, and a line end behind the last line.
-pub fn message(text: str) -> str {
+pub fn message(text: str) -> str { stripped(text, "") }
+
+/// `message` without the lines that start with `comment` (commit.cleanup=strip), as `git commit` keeps what an editor leaves;
+/// "" for none.
+pub fn stripped(text: str, comment: str) -> str {
     let out = std.bytes.Bytes.new()
     let gap = false
     for line in text.split("\n") {
+        if comment.len() > 0 && line.starts_with(comment) { continue }
         let b: [u8] = line
         let to = b.len()
         while to > 0 && bgit.util.is_space(b[to - 1]) { to -= 1 }
@@ -121,6 +126,31 @@ pub fn renamed(line: str, person: str) -> str fails { bgit.GitError } {
     "${person[..(person.find("> ") ?? 0) + 1]}${line[at + 1..]}"
 }
 
+/// Whether a tag object has a signature, as Git finds one: a line that starts like the head of one.
+pub fn is_signed(tag: [u8]) -> bool {
+    let i: u64 = 0
+    while i < tag.len() {
+        for k in ["-----BEGIN PGP SIGNATURE-----", "-----BEGIN PGP MESSAGE-----", "-----BEGIN SIGNED MESSAGE-----", "-----BEGIN SSH SIGNATURE-----"] { if bgit.util.at(tag, i, k) { return true } }
+        i = bgit.util.find(tag, i, '\n') + 1
+    }
+    false
+}
+
+/// The header that keeps a signed tag in the merge of what it names.
+pub fn mergetag(tag: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(tag.len() + 64)
+    out.push_str("mergetag")
+    let i: u64 = 0
+    while i < tag.len() {
+        let end = bgit.util.find(tag, i, '\n')
+        out.push_byte(' ')
+        out.push_bytes(tag[i..end])
+        out.push_byte('\n')
+        i = end + 1
+    }
+    out
+}
+
 pub fn commit(tree: bgit.util.Oid, parents: Vec<bgit.util.Oid>, author: str, committer: str, extra: [u8], message: str) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.with_capacity(message.len() + 400)
     b.push_str("tree ")
@@ -136,6 +166,20 @@ pub fn commit(tree: bgit.util.Oid, parents: Vec<bgit.util.Oid>, author: str, com
 test "messages" {
     assert message("a") == "a\n" && message("\n\n a \t\n\n\n\nb\r\n\n") == " a\n\nb\n" && message(" \n\t\n") == "" && message("a\nb") == "a\nb\n"
     assert subject("one  two\tthree \n\nx\n") == "one two three" && subject("") == ""
+    let merge: str = "Merge branch 's'\n\n# Conflicts:\n#\ta\n"
+    assert stripped(merge, "#") == "Merge branch 's'\n" && message(merge) == merge && stripped(merge, ";") == merge
+    // A comment is no empty line, and one with a blank before it is none.
+    assert stripped("a\n# x\nb\n\n# y\n\nc\n # z\n", "#") == "a\nb\n\nc\n # z\n" && stripped("// x\n# y\n", "//") == "# y\n" && stripped("# x\n", "#") == ""
+}
+
+test "signed tags" {
+    let plain: str = "object 0123456789abcdef0123456789abcdef01234567\ntype commit\ntag v\ntagger T <t@t> 5 +0000\n\nm -----BEGIN PGP SIGNATURE-----\n"
+    let signed: str = "$plain-----BEGIN SSH SIGNATURE-----\n\nx"
+    assert !is_signed(plain) && is_signed(signed) && !is_signed("")
+    let head = bgit.util.text(mergetag(signed))
+    assert head.starts_with("mergetag object 0123456789abcdef0123456789abcdef01234567\n type commit\n") && head.ends_with("\n -----BEGIN SSH SIGNATURE-----\n \n x\n")
+    let c = old("tree 0123456789abcdef0123456789abcdef01234567\nauthor A <a@b> 5 +0100\ncommitter C <c@d> 6 +0000\n$head\nm\n")?
+    assert bgit.util.text(c.extra) == head && c.message == "m\n"
 }
 
 test "what an amended commit keeps" {

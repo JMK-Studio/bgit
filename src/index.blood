@@ -81,6 +81,12 @@ pub fn Index.disputed(ix: Index, path: str) -> bool {
     j < ix.conflicts.len() && bgit.util.inside(ix.conflicts[j].path, path)
 }
 
+/// Our side (stage 2) of a path in dispute; zero when there is none.
+pub fn Index.ours(ix: Index, path: str) -> bgit.util.Oid {
+    let i = ix.conflict_before(path)
+    if i < ix.conflicts.len() && ix.conflicts[i].path == path { ix.conflicts[i].stages[1].oid } else { bgit.util.zero() }
+}
+
 /// The offset encoding of version 4.
 fn varint(b: [u8], mut at: u64) -> u64 fails { bgit.GitError } {
     let n: u64 = 0

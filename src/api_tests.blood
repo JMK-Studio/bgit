@@ -93,6 +93,53 @@ test "MemFs: stage and commit" {
     }
 }
 
+/// What `commit` says of the merge that waits; "" when it makes the commit.
+priv fn refused_merge(mut r: Repo, o: CommitOptions) -> str needs { std.sys.Fs, System } { try { let _ = r.commit(o)?; "" } catch { GitError { code, message } => "${code.slug()}: $message" } }
+
+test "MemFs: finish a merge" {
+    provide { std.sys.MemFs } {
+        made()?
+        let first = put("base", "one\n", "")?
+        let ours = put("main", "two\n", first)?
+        let theirs = put("s", "three\n", first)?
+        let far = put("far", "four\n", first)?
+        std.sys.write_text("/r/f", "two\n")?
+        let g: str = "/r/.git"
+        let who = bgit.ident.Who { name: .Some("N"), email: .Some("n@x") }
+        let o = CommitOptions { message: .None, now: bgit.ident.Stamp { at: 1700000000, zone: 0 }, env_author: bgit.ident.Who { name: .Some("N"), email: .Some("n@x") }, committer: move who }
+        provide { PlainSystem } {
+            let r = open("/r", Options {})?
+            defer close(move r)
+            assert stage(mut r, ["f"])? == "Af "
+            // A file that names no commit stops everything, and stays.
+            for (text, part) in [("", "corrupt: MERGE_HEAD is empty"), ("s\n", "corrupt: line 1 of MERGE_HEAD"), ("$theirs\n\n", "corrupt: line 2 of MERGE_HEAD"), ("$theirs x\n", "corrupt: line 1 of MERGE_HEAD"), ("${first[..39]}g\n", "corrupt: line 1 of MERGE_HEAD"),
+                ("$theirs\n1111111111111111111111111111111111111111\n", "which is missing")] {
+                std.sys.write_text("$g/MERGE_HEAD", text)?
+                assert refused_merge(mut r, o).contains(part) && std.sys.Fs.read_text("$g/MERGE_HEAD")? == text && !std.sys.Fs.exists("$g/index.lock")?
+            }
+            std.sys.write_text("$g/MERGE_HEAD", "$theirs\n$far\n")?
+            assert refused_merge(mut r, o) == "bad_args: a commit needs a message: -m <message>"
+            for (name, text) in [("MERGE_MSG", "Merge s\n\n# Conflicts:\n#\tf\n"), ("MERGE_MODE", "no-ff"), ("MERGE_LABELS", "x"), ("AUTO_MERGE", "$first\n")] { std.sys.write_text("$g/$name", text)? }
+            o.amend = true
+            assert refused_merge(mut r, o).starts_with("refused: a merge is not finished (MERGE_HEAD exists)")
+            o.amend = false
+            std.sys.write_text("$g/MERGE_AUTOSTASH", "$first\n")?
+            assert refused_merge(mut r, o).starts_with("unsupported: git merge --autostash")
+            std.sys.Fs.remove("$g/MERGE_AUTOSTASH")?
+            // The tree is HEAD's, and it is a commit all the same.
+            let done = r.commit(o)?
+            assert [p.hex() for p in done.parents] == [ours.clone(), theirs.clone(), far.clone()] && done.files.len() == 0 && r.show("HEAD")?.text.message.trim() == "Merge s"
+            assert std.sys.Fs.read_text("$g/logs/HEAD")? == "$ours ${done.oid.hex()} N <n@x> 1700000000 +0000\tcommit (merge): Merge s\n"
+            for name in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "MERGE_LABELS", "AUTO_MERGE"] { assert !std.sys.Fs.exists("$g/$name")? }
+            // Without no-ff a parent that another one reaches goes, and each one counts once.
+            std.sys.write_text("$g/MERGE_HEAD", "$theirs\n$first\n${done.oid.hex()}\n")?
+            o.message = .Some("again")
+            assert r.commit(o)?.parents == [done.oid]
+            assert refused_merge(mut r, o).starts_with("refused: nothing is staged")
+        }
+    }
+}
+
 test "MemFs: conflict-marker-size" {
     provide { std.sys.MemFs } {
         made()?

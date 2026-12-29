@@ -3,19 +3,19 @@ namespace bgit.cli
 // What stands on the command line, and the help. Each command has its own flags: a flag that it does not know, one that is
 // given twice, and a missing value are errors that name the flag. A flag that is quietly ignored would be a wrong answer.
 
-pub const VERSION: str = "2.5.0"
+pub const VERSION: str = "2.5.1"
 
 const USAGE: str = "Use this instead of git for status, add, commit, log, show, diff, refs, merge-base and merge-tree.
 Example: bgit add src/app.blood && bgit commit -m \"Fix the parser\" --json
 
-bgit 2.5.0 reads and writes the repository itself. It never starts git, a hook or a filter, and it cannot push.
+bgit 2.5.1 reads and writes the repository itself. It never starts git, a hook or a filter, and it cannot push.
 Commit hooks are skipped. Run their checks yourself.
 
 Usage: bgit [-C <dir>] [--json] [--no-fence] <command> [arguments] [-- <path>...]
 
   status         what is staged, changed and untracked
   add            stage files: bgit add <path>... | -A | -u
-  commit         commit what is staged: bgit commit -m <message>
+  commit         commit what is staged, or finish a merge: bgit commit -m <message>
   log            commits, the newest first: bgit log -n 20 main..topic
   show           a commit with its patch, or one file: bgit show HEAD:src/app.blood
   diff           the patch; diff-stat counts lines, changed-files names files
@@ -84,6 +84,10 @@ Example: bgit add -A --json
 
 Commit what is staged. Stage first: bgit add <path>.... bgit commit takes no paths and has no -a.
 
+A merge: after git merge stopped (conflicts, --no-commit), stage the resolution with bgit add and commit. The
+commit gets the parents that MERGE_HEAD names and ends the merge. Without -m it takes the message of git merge
+(MERGE_MSG) without its comment lines; --no-edit keeps those, as git commit --no-edit does.
+
 NO HOOK RUNS: pre-commit, commit-msg, post-commit and all others are skipped, always. The answer names the
 ones that were skipped; run their checks yourself. bgit cannot push, so it cannot force-push either.
 
@@ -92,17 +96,19 @@ ones that were skipped; run their checks yourself. bgit cannot push, so it canno
   --allow-empty          commit although nothing is staged
   --author \"Name <mail>\" another author than the configured one
   --date <when>          the author date: 2026-01-31T12:00:00+01:00 or \"1700000000 +0100\"
-  --no-verify, --no-edit change nothing; they are here because git has them
+  --no-edit              keep the comment lines of a waiting merge message; else it changes nothing
+  --no-verify            changes nothing; it is here because git has it
   --no-gpg-sign          commit without a signature where commit.gpgSign asks for one
   -q, --quiet            print only which hooks were skipped, if any
 
 The author is the one that Git's configuration sets for this repository (GIT_AUTHOR_NAME and _EMAIL count
 more, --author most). bgit never makes one up: without a name and an address it stops with exit code 2.
 
-JSON: commit, tree, branch, parent, files_staged, author, subject, hooks_run (always false),
-hooks_skipped[], elapsed_us
-Exit codes: 0 done; 2 a bad flag, no message, no author; 3 nothing staged, paths in dispute, an unfinished
-merge; 4 index.lock, HEAD.lock or a branch lock is held, a staged blob is invalid, or a setting is unsupported
+JSON: commit, tree, branch, parent (the first), parents[], files_staged, author, subject,
+hooks_run (always false), hooks_skipped[], elapsed_us
+Exit codes: 0 done; 2 a bad flag, no message, no author; 3 nothing staged, paths in dispute, --amend in a
+merge, an unfinished cherry-pick or revert; 4 index.lock, HEAD.lock or a branch lock is held, MERGE_HEAD or a
+staged blob is invalid, or a setting is unsupported
 Example: bgit commit -m \"Fix the parser\" -m \"It dropped the last token.\" --json
 " },
     Command { name: "log", flags: "-n=", example: "bgit log -n 20", help: "bgit log [-n <count>] [<rev>|<base>..<tip>] [-- <path>...]
@@ -206,7 +212,7 @@ pub fn example(cmd: str) -> str { if command(cmd) is .Some(c) { c.example.clone(
 pub fn help(cmd: str) -> str { if command(cmd) is .Some(c) { "${c.help}$COMMON" } else { USAGE } }
 
 pub struct Args { dir: str, json: bool, fence: bool, cached: bool, all: bool, unrelated: bool, untracked: bgit.Untracked, limit: u64, only: u64, seed: u64, rounds: u64, words: Vec<str>, paths: Vec<str>,
-    update: bool, force: bool, dry: bool, verbose: bool, quiet: bool, amend: bool, allow_empty: bool, unsigned: bool, messages: Vec<str>, author: Option<str>, date: Option<str> }
+    update: bool, force: bool, dry: bool, verbose: bool, quiet: bool, amend: bool, no_edit: bool, allow_empty: bool, unsigned: bool, messages: Vec<str>, author: Option<str>, date: Option<str> }
 
 /// The long name of a flag that the command takes, and the value that stands in the same word.
 fn known(cmd: str, w: str) -> (str, Option<str>) {
@@ -240,7 +246,7 @@ fn number(value: str, flag: str) -> u64 fails { bgit.GitError } { bgit.util.deci
 
 pub fn parse(list: Vec<str>) -> Args fails { bgit.GitError } {
     let a = Args { dir: ".", json: false, fence: true, cached: false, all: false, unrelated: false, untracked: .Folders, limit: 50, only: 0, seed: 1, rounds: 4, words: [], paths: [],
-        update: false, force: false, dry: false, verbose: false, quiet: false, amend: false, allow_empty: false, unsigned: false, messages: [], author: .None, date: .None }
+        update: false, force: false, dry: false, verbose: false, quiet: false, amend: false, no_edit: false, allow_empty: false, unsigned: false, messages: [], author: .None, date: .None }
     let cmd = named(list)
     let c = command(cmd)
     let own: str = if c is .Some(x) { " ${x.flags} " } else { " " }
@@ -289,12 +295,13 @@ pub fn parse(list: Vec<str>) -> Args fails { bgit.GitError } {
             "--verbose" => { a.verbose = true }
             "--quiet" => { a.quiet = true }
             "--amend" => { a.amend = true }
+            "--no-edit" => { a.no_edit = true }
             "--allow-empty" => { a.allow_empty = true }
             "--no-gpg-sign" => { a.unsigned = true }
             "--message" => a.messages.push(value)
             "--author" => { a.author = .Some(value) }
             "--date" => { a.date = .Some(value) }
-            // --no-verify and --no-edit say what bgit does anyway.
+            // --no-verify says what bgit does anyway.
             _ => {}
         }
     }

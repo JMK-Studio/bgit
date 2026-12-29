@@ -13,7 +13,8 @@ Two packages in one workspace:
   and `Repo.commit` write, and only through `bgit.write`.
 - `cli/` is the program `bgit.cli`. `cli/main.blood` has the only `provide`: the host, `std.os.Libc` for the owner of a file, and
   threads for the syncs (`HostSystem`, a layer of `bgit.System`).
-  `cli/torture.blood`, `cli/torture_write.blood` and `cli/lab.blood` are the only files that start other programs.
+  `cli/torture.blood`, `cli/torture_write.blood`, `cli/torture_merge.blood` and `cli/lab.blood` are the only files that start other
+  programs.
 
 The public API and every difference from Git stand in [README.md](README.md). Change them together with the code.
 
@@ -33,13 +34,15 @@ The public API and every difference from Git stand in [README.md](README.md). Ch
 | `delta`, `xdiff`, `patch` | which files differ, which lines, and the text of it |
 | `merge3`, `merge_tree` | merging lines and trees in memory |
 | `write`, `stage`, `record`, `ident` | locks, loose objects and logs; the next index file; trees and commits; who and when |
+| `unfinished` | the merge that `git merge` left open: `MERGE_HEAD`, `MERGE_MODE`, `MERGE_MSG`, and their end |
 | `cli/args`, `cli/main` | flags and help; the commands |
 
 ## Rules for changes
 
 - **Stock Git is the judge.** A new answer gets a comparison in `cli/torture.blood`. What writes gets a case in
-  `cli/torture_write.blood`: Git and bgit do the same work in twin repositories, and the ids have to be the same. Compare with Git's
-  global configuration masked. Require a successful `git fsck --full --strict` on both sides of each write comparison.
+  `cli/torture_write.blood`, a merge one in `cli/torture_merge.blood`: Git and bgit do the same work in twin repositories, and the
+  ids have to be the same, and so have the names of the files in the Git folder. Compare with Git's global configuration masked.
+  Require a successful `git fsck --full --strict` on both sides of each write comparison.
 - **Fail closed.** What bgit cannot read as Git would is a typed error, never a guess. Damage is `Corrupt`, a way out of the
   repository is `Refused`, a feature that is missing is `Unsupported`.
 - Every file of the Git folder is opened through `bgit.disk`, and every file of the checkout through `bsafe.pinned`. One exception:
@@ -53,6 +56,11 @@ The public API and every difference from Git stand in [README.md](README.md). Ch
   from Git's configuration; bgit never makes one up. Do not add a way to push or to move a ref by force.
 - **Every wrong word on the command line ends with exit code 2**, names the word and shows a command that works. A new flag stands in
   `COMMANDS` (`cli/args.blood`) with its help. Never ignore a flag.
+- **`commit` finishes a merge natively (since 2.5.1).** The parents are HEAD, then `MERGE_HEAD` in its order, less the ones that another
+  parent reaches (`reduce_heads`; `MERGE_MODE=no-ff` keeps all). The merge state lies in the worktree's own Git folder
+  (`place.gitdir`), never in `place.common`. Clear it only after the branch has moved, `MERGE_HEAD` first. Without `-m`,
+  `MERGE_MSG` loses its comment lines; with `--no-edit` it keeps them, as in Git. Refuse paths in dispute, `--amend`, an autostash, and
+  any line of `MERGE_HEAD` that does not lead to a commit. A cherry-pick or revert is still finished with Git.
 - An error message never holds file content.
 - No test has a tight time limit. A watchdog against a hang waits 5,000 ms or more.
 - Fixtures never delete: each case gets a folder of its own, and the run removes its one temporary folder at the end, whether the
@@ -69,7 +77,8 @@ blood build --release -o ./bgit
 ./bgit torture-check --all
 ./bgit torture-check --only 11 --seed 7 --rounds 20
 ./bgit torture-check --only 17 --seed 7 --rounds 20
+./bgit torture-check --only 25 --seed 7 --rounds 20
 bsynth scan --repo . --json
 ```
 
-The gate is 0 lint findings, 24/24 checks and 0 hazards. Use a new seed each time you change an answer.
+The gate is 0 lint findings, 25/25 checks and 0 hazards. Use a new seed each time you change an answer.

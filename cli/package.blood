@@ -1,6 +1,6 @@
 Package {
     name: "bgit.cli"
-    version: "2.5.0"
+    version: "2.5.1"
     entry: "bgit.cli.main"
     caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
     ffi: Ffi {}

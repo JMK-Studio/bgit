@@ -234,7 +234,9 @@ fn take(mut r: Repo, mut t: bgit.work.Tree, mut w: bgit.write.Objects, mut p: Pl
     if !(now.kind is .File) && !(now.kind is .Symlink) { p.hold(path, .Refused, "no regular file")?; return }
     let buf = std.mem.take(mut t.buf)
     let kept: Option<str> = .None
-    let st = try { t.take(mut r.store, was.oid, disk, t.mode(now, was.mode), true, mut buf)? } catch { GitError { code, message } => {
+    // Whether a file had CRLF before, Git asks its own side of a path in dispute.
+    let before = if row is .None { r.index.ours(path) } else { was.oid }
+    let st = try { t.take(mut r.store, before, disk, t.mode(now, was.mode), true, mut buf)? } catch { GitError { code, message } => {
         if code != .Refused { fail GitError { code, message: "$path: $message. Nothing was staged" } }
         kept = .Some(message)
         now
@@ -280,7 +282,7 @@ fn link(r: Repo, mut p: Plan, path: str, commit: bgit.util.Oid) needs { std.sys.
 // ---- commit ------------------------------------------------------------------------------------------------------------------------
 
 pub struct CommitOptions {
-    /// None only with `amend`: the old message stays.
+    /// None with `amend`: the old message stays. None in an unfinished merge: the message that `git merge` left counts.
     pub message: Option<str>
     /// The moment of the commit. The library has no clock.
     pub now: bgit.ident.Stamp
@@ -296,6 +298,9 @@ pub struct CommitOptions {
     pub user: bgit.ident.User = bgit.ident.User {}
     /// Go on without a signature where commit.gpgSign asks for one. bgit cannot sign.
     pub unsigned: bool = false
+    /// Take the message that `git merge` left with its comment lines, as `git commit --no-edit` does. Without this they go, as
+    /// when an editor is closed. bgit opens none.
+    pub no_edit: bool = false
 }
 
 pub struct Filed { pub path: str, pub status: str, pub old: u32, pub new: u32 }
@@ -315,8 +320,9 @@ pub struct Committed {
     pub hooks: Vec<str>
 }
 
-/// `git commit`: a commit of the index, with HEAD's commit as its parent, and the branch moved to it. No hook runs.
-/// `Refused` when nothing is staged, in an unfinished merge, and while paths are in dispute.
+/// `git commit`: a commit of the index, with HEAD's commit as its parent, and the branch moved to it. In an unfinished merge
+/// the commits of MERGE_HEAD are parents too, and the merge is done. No hook runs.
+/// `Refused` when nothing is staged, while paths are in dispute, and for `amend` in an unfinished merge.
 pub fn Repo.commit(mut r: Repo, o: CommitOptions) -> Committed needs { std.sys.Fs, System } fails { GitError } {
     checkout(r)?
     r.conf = bgit.config.load(r.place.gitdir, r.place.common)?
@@ -346,16 +352,38 @@ fn wording(o: CommitOptions, list: Vec<bgit.config.Entry>, old: str) -> str fail
     if charset != "utf-8" && charset != "utf8" { fail unsupported("i18n.commitEncoding is $charset; bgit writes UTF-8") }
     let given: str = if o.message is .Some(m) { m.clone() } else { old.clone() }
     if given.contains("\0") { fail bad_args("the message holds a NUL byte") }
-    let text = if how == "verbatim" { given } else { bgit.record.message(given) }
+    // Git would open an editor on the message of a merge. What it does behind the editor is done here to the untouched text.
+    let edited = o.message is .None && !o.amend && !o.no_edit
+    if edited && how == "scissors" { fail unsupported("commit.cleanup is scissors; give the message with -m <message> or take MERGE_MSG as it is with --no-edit") }
+    let text = if how == "verbatim" { given } else if edited && how == "default" { bgit.record.stripped(given, bgit.unfinished.comment(list)?) } else { bgit.record.message(given) }
     if text.trim().len() == 0 { fail bad_args("the commit message is empty") }
     text
 }
 
+/// What the unfinished merge gives its commit: the parents behind HEAD's, and the headers of the signed tags among them.
+fn joined(mut r: Repo, head: bgit.refs.Head, swapped: bool) -> (Vec<bgit.util.Oid>, std.bytes.Bytes) needs { std.sys.Fs } fails { GitError } {
+    let .Some(h) = head.oid else { fail corrupt("MERGE_HEAD exists, but the branch has no commit yet") }
+    let heads = bgit.unfinished.heads(r.place.gitdir, mut r.store)?
+    let parents: Vec<bgit.util.Oid> = [h]
+    for x in heads { parents.push(x.oid) }
+    if !bgit.unfinished.keeps_all(r.place.gitdir)? {
+        r.graph.open(r.place.common, swapped)?
+        parents = bgit.unfinished.reduced(mut r.graph, mut r.store, parents)?
+    }
+    let tags = std.bytes.Bytes.new()
+    for p in parents { for x in heads { if x.oid == p { tags.push_bytes(x.tag); break } } }
+    (parents, tags)
+}
+
 fn recorded(mut r: Repo, o: CommitOptions) -> Committed needs { std.sys.Fs, System } fails { GitError } {
-    for f in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"] { if !(bgit.disk.look("${r.place.gitdir}/$f") is .None) { fail refused("a merge, cherry-pick or revert is not finished ($f exists); finish it with git") } }
+    for f in ["CHERRY_PICK_HEAD", "REVERT_HEAD"] { if !(bgit.disk.look("${r.place.gitdir}/$f") is .None) { fail refused("a cherry-pick or revert is not finished ($f exists); finish it with git") } }
+    let merging = bgit.unfinished.waits(r.place.gitdir)
+    if merging && o.amend { fail refused("a merge is not finished (MERGE_HEAD exists), and --amend would lose it: commit the merge first") }
+    if merging && !(bgit.disk.look("${r.place.gitdir}/MERGE_AUTOSTASH") is .None) { fail unsupported("git merge --autostash has put changes away (MERGE_AUTOSTASH exists), and bgit cannot bring them back: finish this merge with git commit") }
     r.index.open(r.place.gitdir)?
     if r.index.conflicts.len() > 0 { fail refused("${r.index.conflicts.len()} paths are in dispute, first ${r.index.conflicts[0].path}: settle them and stage them with bgit add") }
     // The commit builds on the objects as they are, not on what refs/replace shows in their place.
+    let swapped = r.store.swaps.len() > 0
     r.store.swaps = Map.new()
     let _ = r.store.scan()?
     let head = r.refs.head()?
@@ -365,24 +393,30 @@ fn recorded(mut r: Repo, o: CommitOptions) -> Committed needs { std.sys.Fs, Syst
     if !o.unsigned && bgit.ident.on(list, "commit.gpgsign")? { fail unsupported("commit.gpgSign asks for a signature, and bgit cannot sign; --no-gpg-sign commits without one") }
     // The parents, and what an amended commit hands on.
     let parents: Vec<bgit.util.Oid> = []
+    let extra = std.bytes.Bytes.new()
     let old: Option<bgit.record.Old> = .None
     let raw: Vec<u8> = []
-    if head.oid is .Some(h) {
+    if merging { let (all, tags) = joined(mut r, head, swapped)?; parents = all; extra = tags }
+    else if head.oid is .Some(h) {
         parents = [h]
         if o.amend {
             r.store.near(h, bgit.odb.COMMIT, mut raw)?
             parents = bgit.graph.decode(raw)?.parents.clone()
-            old = .Some(bgit.record.old(raw)?)
+            let was = bgit.record.old(raw)?
+            extra = was.extra.clone()
+            old = .Some(was)
         }
     } else if o.amend { fail bad_args("there is no commit to amend yet") }
-    if o.message is .None && !o.amend { fail bad_args("a commit needs a message") }
-    let message = wording(o, list, if old is .Some(x) { x.message } else { "" })?
+    let kept: Option<str> = if old is .Some(x) { .Some(x.message.clone()) } else if merging && o.message is .None { bgit.unfinished.message(r.place.gitdir)? } else { .None }
+    if o.message is .None && kept is .None { fail bad_args("a commit needs a message: -m <message>") }
+    let message = wording(o, list, kept ?? "")?
     let committer = bgit.ident.line("committer", o.committer, list, o.user, o.now)?
     let author = signed(o, list, old)?
     let base: Option<bgit.util.Oid> = .None
     if parents.len() > 0 { r.store.near(parents[0], bgit.odb.COMMIT, mut raw)?; base = .Some(bgit.graph.decode(raw)?.tree) }
     let list2 = bgit.delta.cached(mut r.store, base, r.index, bgit.spec.Spec { paths: [] })?
-    if list2.len() == 0 && !o.allow_empty && !(o.amend && parents.len() > 1) {
+    // A merge records the other history also when it changes no file.
+    if list2.len() == 0 && !o.allow_empty && !merging && !(o.amend && parents.len() > 1) {
         fail refused(if o.amend { "without its changes the amended commit would be empty (--allow-empty makes it all the same)" } else { "nothing is staged: the index is the same as HEAD (stage files with bgit add; --allow-empty commits all the same)" })
     }
     let news: Set<str> = Set.new()
@@ -392,8 +426,7 @@ fn recorded(mut r: Repo, o: CommitOptions) -> Committed needs { std.sys.Fs, Syst
         if c.new.mode == 0 || c.new.mode == bgit.tree.GITLINK || !verified.insert(c.new.oid) { continue }
         if r.store.stored(c.new.oid, mut raw)? != bgit.odb.BLOB { fail corrupt("the index names a missing object or a non-blob for ${c.path}") }
     }
-    let extra: str = if old is .Some(x) { bgit.util.text(x.extra) } else { "" }
-    let kind: str = if o.amend { " (amend)" } else if parents.len() == 0 { " (initial)" } else { "" }
+    let kind: str = if o.amend { " (amend)" } else if merging { " (merge)" } else if parents.len() == 0 { " (initial)" } else { "" }
     let subject = bgit.record.subject(message)
     let w = bgit.write.objects(r.place.common)?
     let (oid, tree) = try {
@@ -402,7 +435,7 @@ fn recorded(mut r: Repo, o: CommitOptions) -> Committed needs { std.sys.Fs, Syst
         moved(mut r, mut w, head, oid, "$committer\tcommit$kind: $subject\n", list)?
         (oid, tree)
     } catch { GitError { code, message } => { w.abandon(); fail GitError { code, message } } }
-    for f in ["SQUASH_MSG", "MERGE_MSG", "MERGE_MODE"] { if !(bgit.disk.look("${r.place.gitdir}/$f") is .None) { bgit.write.discard("${r.place.gitdir}/$f") } }
+    bgit.unfinished.clear(r.place.gitdir)
     Committed { oid, tree, branch, parents, subject, author, files: [Filed { path: c.path.clone(), status: c.letter(), old: c.old.mode, new: c.new.mode } for c in list2], hooks: hooks(r, o, list) }
 }
 

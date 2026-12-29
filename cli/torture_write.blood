@@ -4,15 +4,16 @@ namespace bgit.cli.torture
 // with the same words and the same dates, and compare everything: index, status, refs, logs, and the ids of the commits. Two
 // commits with one id have the same tree, parents, people, dates and message. Here bgit runs as a program of its own.
 
-/// `$1/$2` is the folder of this side; `t` runs git on the side `g` and bgit on the side `b`, and says whether it worked.
+/// `$1/$2` is the folder of this side; `t` runs git on the side `g` and bgit on the side `b`, and says whether it worked. Why it did
+/// not goes to stderr, for the message of a failed check.
 const TWIN: str = r#"export GIT_AUTHOR_DATE='1700000000 +0130' GIT_COMMITTER_DATE='1700000100 -0200'
 if [ "$2" = g ]; then T=git; else T="$BGIT"; fi
-t() { if "$T" "$@" >/dev/null 2>&1; then echo "ok $1"; else echo "no $1"; fi; }
+t() { if m=$("$T" "$@" 2>&1 >/dev/null); then echo "ok $1"; else echo "no $1"; echo "$*: $m" >&2; fi; }
 base() { git init -q -b main w; cd w; mkdir -p d/e src; echo 1 > a; echo 2 > b; echo 3 > d/c; echo 4 > d/e/f; echo run > run.sh; chmod +x run.sh; ln -s a link; echo int > src/x.c; git add .; git commit -qm base; }
 unmerged() { base; git checkout -q -b s; echo s > a; echo s > new; git rm -q b; git add .; git commit -qm s; git checkout -q main; echo m > a; echo m > new; echo m >> b; git add .; git commit -qm m; git merge -q s >/dev/null 2>&1 || :; }
 state() { gd=$(git rev-parse --absolute-git-dir); cd "$(git rev-parse --show-toplevel)"; git ls-files -s; git ls-files -v; echo '-- status'; git status --porcelain --branch; echo '-- fsck'; git fsck --full --strict --no-dangling || exit 1; echo '-- tree'; git write-tree 2>&1 || :
 echo '-- refs'; git for-each-ref; cat "$gd/HEAD"; echo '-- commits'; git log --all --format=raw; echo '-- logs'; cat "$gd/logs/HEAD" 2>/dev/null || :; for r in $(git for-each-ref --format='%(refname)' refs/heads); do echo "$r"; cat "$(git rev-parse --git-common-dir)/logs/$r" 2>/dev/null || echo none; done
-echo '-- left'; ls "$gd" | grep -E 'SQUASH|MERGE|lock' || :; git diff --no-renames --full-index; git diff --cached --no-renames --full-index; }
+echo '-- left'; ls "$gd" | grep -vE '^(COMMIT_EDITMSG|packed-refs|gc[.].*)$' || :; git diff --no-renames --full-index; git diff --cached --no-renames --full-index; }
 mkdir -p "$1/$2"; cd "$1/$2"
 "#
 
@@ -21,6 +22,13 @@ struct Case { dir: str, name: str, work: str }
 
 /// `$@` are folders: do the work of each with git and with bgit, all at the same time.
 const BOTH: str = r#"for d in "$@"; do mkdir -p "$d"; for s in g b; do ( c=0; sh -e "$d.sh" "$d" $s > "$d/$s.out" 2> "$d/$s.err" || c=$?; echo $c > "$d/$s.code" ) & done; done; wait"#
+
+/// The first errors of a script, without Git's hints.
+fn brief(b: [u8]) -> str {
+    let lines = [x.clone() for x in bgit.util.text(b).split("\n") if x.len() > 0 && !x.starts_with("hint: ")]
+    if lines.len() > 6 { lines.truncate(6) }
+    std.text.join(lines, " / ")
+}
 
 /// The same work with git and with bgit: what they leave has to be the same, and so has what each command says of itself.
 /// Gives what is wrong, and counts the commits.
@@ -40,7 +48,7 @@ fn twins(l: bgit.cli.lab.Lab, cases: Vec<Case>, mut commits: u64) -> Vec<str> ne
                 if code != "0" { wrong.push("$name, with ${if s == "g" { "git" } else { "bgit" }}: the script ended with $code: ${bgit.util.text(bgit.cli.lab.read(l, "$at.err")?).trim()}") }
                 sides.push(bgit.util.text(bgit.cli.lab.read(l, "$at.out")?))
             }
-            if sides[0] != sides[1] { wrong.push("$name: ${bgit.cli.lab.unlike(sides[0], sides[1])}") }
+            if sides[0] != sides[1] { wrong.push("$name: ${bgit.cli.lab.unlike(sides[0], sides[1])} (git said: ${brief(bgit.cli.lab.read(l, "${cases[i].dir}/g.err")?)}; bgit said: ${brief(bgit.cli.lab.read(l, "${cases[i].dir}/b.err")?)})") }
             for x in sides[1].split("\n") { if x == "ok commit" { commits += 1 } }
         }
         from = to
@@ -272,15 +280,34 @@ for f in .env d/.env.local id_rsa d/key.pem credentials.json; do echo SECRET > "
 
 // ---- 21: refusals -------------------------------------------------------------------------------------------------------------------------
 
+/// `main` and `s`, which merge without a conflict: what SIDE in front of a case stands for.
+const SIDE: str = "git checkout -q -b s; echo s > n; git add n; git commit -qm s; git checkout -q main; echo m > m; git add m; git commit -qm m"
+
 /// How the repository is made, what bgit is told, its exit code, and a part of its message. Nothing may change.
-const REFUSED: [(str, str, u8, str); 36] = [
+const REFUSED: [(str, str, u8, str); 52] = [
     ("echo x >> a; git add a", "-C a commit -m x", 2, "-C names no folder: a"),
     (r#"git update-index --add --cacheinfo "100644,$(git rev-parse HEAD),wrong""#, "commit -m x", 4, "wrong"),
     (r#"git update-index --add --cacheinfo "120000,$(git rev-parse HEAD^{tree}),bad-link""#, "commit -m x", 4, "bad-link"),
     ("echo x >> a", "commit -m x", 3, "nothing is staged"),
-    ("git checkout -q -b s; echo s > a; git commit -qam s; git checkout -q main; echo m > a; git commit -qam m; git merge -q s >/dev/null 2>&1 || :", "commit -m x", 3, "not finished"),
+    ("git checkout -q -b s; echo s > a; git commit -qam s; git checkout -q main; echo m > a; git commit -qam m; git merge -q s >/dev/null 2>&1 || :", "commit -m x", 3, "in dispute, first a"),
     ("git checkout -q -b s; echo s > a; git commit -qam s; git checkout -q main; echo m > a; git commit -qam m; git merge -q s >/dev/null 2>&1 || :; mv .git/MERGE_HEAD ..", "commit -m x", 3, "in dispute, first a"),
-    ("git checkout -q -b s; echo s > n; git add n; git commit -qm s; git checkout -q main; git merge -q --no-ff --no-commit s", "commit -m x", 3, "MERGE_HEAD"),
+    ("SIDE; git merge -q --no-ff --no-commit s", "commit --amend -m x", 3, "--amend would lose it"),
+    ("SIDE; git worktree add -q ../side -b side; cd ../side; git merge -q --no-ff --no-commit s", "-C ../side commit --amend --no-edit", 3, "--amend would lose it"),
+    ("git checkout -q -b s; echo s > a; git commit -qam s; git checkout -q main; echo m > a; git commit -qam m; git worktree add -q ../side -b side; cd ../side; git merge -q s >/dev/null 2>&1 || :", "-C ../side commit -m x", 3, "in dispute, first a"),
+    ("SIDE; git merge -q --no-ff --no-commit s; echo 1111111111111111111111111111111111111111 > .git/MERGE_HEAD", "commit -m x", 4, "1111111111111111111111111111111111111111, which is missing"),
+    ("SIDE; git merge -q --no-ff --no-commit s; echo 1111111111111111111111111111111111111111 >> .git/MERGE_HEAD", "commit -m x", 4, "which is missing"),
+    ("SIDE; git worktree add -q ../side -b side; cd ../side; git merge -q --no-ff --no-commit s; echo 1111111111111111111111111111111111111111 > ../w/.git/worktrees/side/MERGE_HEAD", "-C ../side commit -m x", 4, "which is missing"),
+    ("SIDE; git merge -q --no-ff --no-commit s; git rev-parse 's^{tree}' > .git/MERGE_HEAD", "commit -m x", 4, "is a tree and not a commit"),
+    ("SIDE; git merge -q --no-ff --no-commit s; echo s > .git/MERGE_HEAD", "commit -m x", 4, "line 1 of MERGE_HEAD"),
+    ("SIDE; git merge -q --no-ff --no-commit s; echo oops >> .git/MERGE_HEAD", "commit -m x", 4, "line 2 of MERGE_HEAD"),
+    ("SIDE; git merge -q --no-ff --no-commit s; : > .git/MERGE_HEAD", "commit -m x", 4, "MERGE_HEAD is empty"),
+    ("SIDE; git merge -q --no-ff --no-commit s; mv .git/MERGE_HEAD ../head; ln -s ../../head .git/MERGE_HEAD", "commit -m x", 3, "symbolic link"),
+    (r#"SIDE; git merge -q --no-ff --no-commit s; f=$(git rev-parse s | sed 's,^..,.git/objects/&/,'); chmod u+w $f; echo x > $f"#, "commit -m x", 4, "cannot be read"),
+    ("SIDE; echo x >> a; git merge -q --no-ff --no-commit --autostash s 2>/dev/null", "commit -m x", 4, "MERGE_AUTOSTASH"),
+    ("SIDE; git merge -q --no-ff --no-commit s; mv .git/MERGE_MSG ../msg", "commit", 2, "-m"),
+    ("SIDE; git merge -q --no-ff --no-commit s; git config commit.cleanup scissors", "commit", 4, "--no-edit"),
+    ("SIDE; git merge -q --no-ff --no-commit s; git config core.commentChar auto", "commit", 4, "commentChar"),
+    ("git checkout -q -b s; echo s > a; git commit -qam s; git checkout -q main; echo m > a; git commit -qam m; git cherry-pick s >/dev/null 2>&1 || :", "commit -m x", 3, "cherry-pick or revert is not finished"),
     ("echo x >> a; git add a", "commit", 2, "-m"),
     ("echo x >> a; git add a", "commit a -m x", 2, "takes no paths"),
     ("echo x >> a; git add a", "commit -m x --author Me", 2, "--author"),
@@ -314,7 +341,8 @@ const REFUSED: [(str, str, u8, str); 36] = [
 fn refusals(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Process } fails { bgit.cli.lab.Broken } {
     let bad: Vec<str> = []
     for i in 0..REFUSED.len() {
-        let (made, line, want, part) = REFUSED[i]
+        let (setup, line, want, part) = REFUSED[i]
+        let made: str = if setup.starts_with("SIDE;") { "$SIDE${setup[4..]}" } else { setup.clone() }
         let _ = bgit.cli.lab.sh(l, "mkdir r$i; cd r$i; git init -q -b main w; cd w; mkdir d; echo 1 > a; echo 3 > d/c; git add .; git commit -qm a; $made", [])?
         let before = bgit.cli.lab.sums(l, "r$i")?
         let (code, out, wrong) = bgit.cli.lab.tool(l, "r$i/w", line.split(" "))?

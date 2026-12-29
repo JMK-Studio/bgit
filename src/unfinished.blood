@@ -1,0 +1,100 @@
+namespace bgit.unfinished
+
+// A merge that waits for its commit, as `git merge` leaves it: MERGE_HEAD names the other parents, MERGE_MSG has the message
+// that Git proposes, MERGE_MODE says whether a parent that another one reaches may go. They lie in the Git folder of the
+// worktree itself, not in the shared one, and `git merge` in one worktree is nothing to the others.
+
+/// Another parent, and the header that the commit gets when it was merged by a signed tag.
+pub struct Head { pub oid: bgit.util.Oid, pub tag: std.bytes.Bytes }
+
+/// Whether a merge waits in the Git folder `gitdir`. A file that cannot be read counts: a commit with one parent in the place
+/// of a merge would lose the other history.
+pub fn waits(gitdir: str) -> bool needs { std.sys.Fs } { !(bgit.disk.see("$gitdir/MERGE_HEAD") is .Gone) }
+
+/// The parents that MERGE_HEAD names, in its order. Each line has to be the full id of a commit that the repository has, or
+/// of a tag that leads to one.
+pub fn heads(gitdir: str, mut s: bgit.odb.Store) -> Vec<Head> needs { std.sys.Fs } fails { bgit.GitError } {
+    let .Some(b) = bgit.disk.admin_file("$gitdir/MERGE_HEAD", 1 << 20, .One)? else { fail bgit.corrupt("MERGE_HEAD is no regular file") }
+    let out: Vec<Head> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let end = bgit.util.find(b, i, '\n')
+        let line = out.len() + 1
+        if end - i != 40 { fail bgit.corrupt("line $line of MERGE_HEAD is not the full id of a commit") }
+        let .Some(o) = bgit.util.oid_hex(b, i) else { fail bgit.corrupt("line $line of MERGE_HEAD is not the full id of a commit") }
+        out.push(head(mut s, o)?)
+        i = end + 1
+    }
+    if out.len() == 0 { fail bgit.corrupt("MERGE_HEAD is empty") }
+    out
+}
+
+fn head(mut s: bgit.odb.Store, o: bgit.util.Oid) -> Head needs { std.sys.Fs } fails { bgit.GitError } {
+    let cur = o
+    let raw: Vec<u8> = []
+    let tag = std.bytes.Bytes.new()
+    for step in 0u64..16 {
+        let kind = s.stored(cur, mut raw)?
+        if kind == bgit.odb.COMMIT { let _ = bgit.graph.decode(raw)?; return Head { oid: cur, tag } }
+        if kind == 0 { fail bgit.corrupt("MERGE_HEAD leads to ${cur.hex()}, which is missing") }
+        if kind != bgit.odb.TAG { fail bgit.corrupt("MERGE_HEAD leads to ${cur.hex()}, which is a ${bgit.odb.kind_name(kind)} and not a commit") }
+        if step == 0 && bgit.record.is_signed(raw) { tag = bgit.record.mergetag(raw) }
+        cur = bgit.graph.tag_target(raw)?
+    }
+    fail bgit.unsupported("a tag has too many steps")
+}
+
+/// Whether every parent stays, also one that another parent reaches (`git merge --no-ff`).
+pub fn keeps_all(gitdir: str) -> bool needs { std.sys.Fs } fails { bgit.GitError } {
+    if bgit.disk.admin_file("$gitdir/MERGE_MODE", 4096, .Any)? is .Some(b) { bgit.util.same(b, b"no-ff") } else { false }
+}
+
+/// Git's `reduce_heads`: each commit once, and none that another one of them reaches. The order stays.
+pub fn reduced(mut g: bgit.graph.Graph, mut s: bgit.odb.Store, list: Vec<bgit.util.Oid>) -> Vec<bgit.util.Oid> needs { std.sys.Fs } fails { bgit.GitError } {
+    let once: Vec<bgit.util.Oid> = []
+    for o in list { if !once.contains(o) { once.push(o) } }
+    let out: Vec<bgit.util.Oid> = []
+    for i in 0..once.len() {
+        let reached = false
+        for j in 0..once.len() {
+            if i == j || reached { continue }
+            let shared = g.merge_bases(mut s, once[i], once[j])?
+            reached = shared.len() == 1 && shared[0] == once[i]
+        }
+        if !reached { out.push(once[i]) }
+    }
+    out
+}
+
+/// The message that waits: MERGE_MSG, behind SQUASH_MSG where that one is left; none without MERGE_MSG.
+pub fn message(gitdir: str) -> Option<str> needs { std.sys.Fs } fails { bgit.GitError } {
+    let .Some(own) = bgit.disk.admin_file("$gitdir/MERGE_MSG", 1 << 26, .Any)? else { return .None }
+    let all = bgit.disk.admin_file("$gitdir/SQUASH_MSG", 1 << 26, .Any)? ?? std.bytes.Bytes.new()
+    all.push_bytes(own)
+    .Some(std.bytes.to_str(all) catch { std.Malformed { .. } => fail bgit.unsupported("the message in MERGE_MSG is not UTF-8; give one with -m <message>") })
+}
+
+/// What marks a comment in a message: `core.commentChar` or `core.commentString`, whichever comes last.
+pub fn comment(list: Vec<bgit.config.Entry>) -> str fails { bgit.GitError } {
+    let out: str = "#"
+    for e in list {
+        if e.key != "core.commentchar" && e.key != "core.commentstring" { continue }
+        if e.value.len() == 0 || e.value.contains("\n") { fail bgit.unsupported("${e.key} is empty or has more than one line") }
+        out = e.value.clone()
+    }
+    if std.text.ascii_lower_str(out) == "auto" { fail bgit.unsupported("core.commentChar is auto, and bgit does not choose one; give the message with -m <message> or take MERGE_MSG as it is with --no-edit") }
+    out
+}
+
+/// The merge is done: forget it. MERGE_HEAD goes first, because it alone makes a merge.
+pub fn clear(gitdir: str) needs { std.sys.Fs } {
+    for f in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "MERGE_LABELS", "SQUASH_MSG", "AUTO_MERGE"] { if !(bgit.disk.look("$gitdir/$f") is .None) { bgit.write.discard("$gitdir/$f") } }
+}
+
+test "what marks a comment" {
+    let e = setting("core.commentchar", ";")
+    assert comment([])? == "#" && comment([e.clone()])? == ";" && comment([e.clone(), setting("core.commentstring", "//")])? == "//"
+    for bad in ["", "a\nb", "Auto"] { assert try { let _ = comment([e.clone(), setting("core.commentchar", bad)])?; false } catch { bgit.GitError { code, .. } => code == .Unsupported } }
+}
+
+priv fn setting(key: str, value: str) -> bgit.config.Entry { bgit.config.Entry { key: key.clone(), value: value.clone(), bare: false } }
