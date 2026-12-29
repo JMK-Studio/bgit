@@ -9,6 +9,7 @@ pub struct Node {
     pub oid: bgit.util.Oid
     pub tree: bgit.util.Oid
     pub date: u64
+    corrected: u64
     pub parents: Vec<u32>
     parsed: bool
     flags: u32
@@ -100,7 +101,7 @@ pub fn Graph.fresh(mut g: Graph) { for n in mut g.nodes { n.flags = 0; n.only = 
 fn node(mut g: Graph, o: bgit.util.Oid, place: u32) -> u32 {
     if g.ids.lookup(o) is .Some(i) { return i }
     let i = g.nodes.len().to_u32()
-    g.nodes.push(Node { oid: o, tree: bgit.util.zero(), date: 0, parents: [], parsed: false, flags: 0, queued: 0, only: NONE, place })
+    g.nodes.push(Node { oid: o, tree: bgit.util.zero(), date: 0, corrected: std.u64.MAX, parents: [], parsed: false, flags: 0, queued: 0, only: NONE, place })
     g.ids.insert(o, i)
     i
 }
@@ -115,6 +116,7 @@ fn filed(mut g: Graph, at: u64) -> bool {
     for p in e.parents { let .Some(o) = g.files.oid(p) else { return false }; parents.push(node(mut g, o, p)) }
     g.nodes[at].tree = e.tree
     g.nodes[at].date = e.date
+    g.nodes[at].corrected = e.corrected
     g.nodes[at].parents = move parents
     g.nodes[at].parsed = true
     true
@@ -263,18 +265,21 @@ pub fn Graph.name(mut g: Graph, mut s: bgit.odb.Store, mut r: bgit.refs.Refs, re
 
 // ---- a queue by date ----------------------------------------------------------------------------------------------------
 
-/// The newest commit first; of two with one date, the one that came first (Git's prio_queue and commit lists agree). It
+/// Merge-base uses corrected dates first when every graph layer has them. Then take the newest date and keep ties in insertion order. It
 /// counts the commits without the `dead` flag, so no step has to look through the whole queue for a live one.
-struct Queue { heap: Vec<Item>, count: u64, live: u64, dead: u32 }
+struct Queue { heap: Vec<Item>, count: u64, live: u64, dead: u32, corrected: bool = false }
 @derive(Copy)
-struct Item { date: u64, turn: u64, node: u32 }
+struct Item { date: u64, corrected: u64, turn: u64, node: u32 }
 
 fn queue(dead: u32) -> Queue { Queue { heap: [], count: 0, live: 0, dead } }
 
-fn ahead(a: Item, b: Item) -> bool { a.date > b.date || (a.date == b.date && a.turn < b.turn) }
+fn ahead(a: Item, b: Item) -> bool {
+    if a.corrected != b.corrected { return a.corrected > b.corrected }
+    a.date > b.date || (a.date == b.date && a.turn < b.turn)
+}
 
-fn Queue.add(mut q: Queue, date: u64, node: u32) {
-    q.heap.push(Item { date, turn: q.count, node })
+fn Queue.add(mut q: Queue, date: u64, corrected: u64, node: u32) {
+    q.heap.push(Item { date, corrected, turn: q.count, node })
     q.count += 1
     let i = q.heap.len() - 1
     while i > 0 {
@@ -306,7 +311,7 @@ fn push(mut g: Graph, mut q: Queue, i: u32) {
     let n = i.to_u64()
     if g.nodes[n].flags & q.dead == 0 { q.live += 1 }
     g.nodes[n].queued += 1
-    q.add(g.nodes[n].date, i)
+    q.add(g.nodes[n].date, if q.corrected { g.nodes[n].corrected } else { 0 }, i)
 }
 
 fn pop(mut g: Graph, mut q: Queue) -> u32 {
@@ -334,17 +339,23 @@ const BOTH: u32 = 3
 
 /// paint_down_to_common: mark what each side reaches; the common commits that no other common commit reaches come back.
 /// With `exact`, go on until no commit of one side alone could still turn out to be common.
-fn paint(mut g: Graph, mut s: bgit.odb.Store, left: u32, right: u32, exact: bool) -> Vec<u32> needs { std.sys.Fs } fails { bgit.GitError } {
+fn paint(mut g: Graph, mut s: bgit.odb.Store, left: u32, right: Vec<u32>, exact: bool) -> Vec<u32> needs { std.sys.Fs } fails { bgit.GitError } {
     g.fresh()
     let out: Vec<u32> = []
     let q = queue(STALE)
     g.nodes[left.to_u64()].flags |= LEFT
-    g.nodes[right.to_u64()].flags |= RIGHT
+    q.corrected = !exact && g.files.has_dates()
     push(mut g, mut q, left)
-    push(mut g, mut q, right)
+    for i in right { g.nodes[i.to_u64()].flags |= RIGHT; push(mut g, mut q, i) }
+    let slop: u64 = 5
     let oldest: u64 = std.u64.MAX
     while q.heap.len() > 0 {
-        if q.live == 0 && (!exact || q.heap[0].date < oldest) { break }
+        if q.live == 0 && !exact { break }
+        // Like limit_list in log, allow five older entries before trusting the dates.
+        if q.live == 0 && q.heap[0].date < oldest {
+            if slop == 0 { break }
+            slop -= 1
+        } else { slop = 5 }
         let i = pop(mut g, mut q)
         let flags = g.nodes[i.to_u64()].flags & 7
         if flags == BOTH {
@@ -367,15 +378,18 @@ pub fn Graph.merge_bases(mut g: Graph, mut s: bgit.odb.Store, left: bgit.util.Oi
     if left == right { return [left] }
     let a = g.at(mut s, left)?
     let b = g.at(mut s, right)?
-    let found = paint(mut g, mut s, a, b, false)?
+    let found = paint(mut g, mut s, a, [b], false)?
     if found.len() > 1 {
         // Drop each base that another one reaches.
         let gone: Vec<bool> = Vec.filled(found.len(), false)
         for i in 0..found.len() {
+            if gone[i] { continue }
+            let rest = [found[j] for j in 0..found.len() if i != j && !gone[j]]
+            if rest.len() == 0 { break }
+            let _ = paint(mut g, mut s, found[i], rest, false)?
+            if g.nodes[found[i].to_u64()].flags & RIGHT != 0 { gone[i] = true }
             for j in 0..found.len() {
-                if i == j || gone[i] || gone[j] { continue }
-                let shared = paint(mut g, mut s, found[i], found[j], false)?
-                if shared.len() == 1 && shared[0] == found[i] { gone[i] = true }
+                if j != i && g.nodes[found[j].to_u64()].flags & LEFT != 0 { gone[j] = true }
             }
         }
         found = [found[i] for i in 0..found.len() if !gone[i]]
@@ -389,7 +403,7 @@ pub fn Graph.apart(mut g: Graph, mut s: bgit.odb.Store, left: bgit.util.Oid, rig
     if left == right { return (0, 0) }
     let a = g.at(mut s, left)?
     let b = g.at(mut s, right)?
-    let _ = paint(mut g, mut s, a, b, true)?
+    let _ = paint(mut g, mut s, a, [b], true)?
     let l: u64 = 0
     let r: u64 = 0
     for n in g.nodes {
@@ -560,7 +574,7 @@ test "commit fields" {
 test "the queue keeps Git's order" {
     let q = queue(DULL)
     let dates: [u64; 7] = [5, 9, 5, 1, 9, 7, 5]
-    for i in 0..dates.len() { q.add(dates[i], i.to_u32()) }
+    for i in 0..dates.len() { q.add(dates[i], 0, i.to_u32()) }
     let got: Vec<u32> = []
     while q.heap.len() > 0 { got.push(q.take()) }
     assert got == [1, 4, 5, 0, 2, 6, 3]

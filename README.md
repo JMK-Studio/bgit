@@ -27,13 +27,14 @@ Set `BGIT_LOCK_FENCE=1` in the environment to disable `--no-fence` for every CLI
 | Command | Answers like |
 |---|---|
 | `init [-b <branch>] [--bare] [-q] [-c <name>=<value>] [<directory>]` | `git init` |
-| `status [-uno\|-unormal\|-uall]` | `git status --porcelain --branch --no-renames` |
+| `status [-s\|--short\|--porcelain] [-uno\|-unormal\|-uall]` | `git status --porcelain --branch --no-renames` |
 | `add <path>... \| -A \| -u` `[-f] [-n] [-v]` | `git add` |
 | `commit -m <message> \| -F <file> [--amend] [--no-edit] [--allow-empty] [--author <who>] [--date <when>] [-q]` | `git commit --no-verify`, also to finish a merge; no other hook runs either |
-| `log [-n <count>\|--limit <count>] [<rev>\|<base>..<tip>]` | `git log`: id, date, author and subject with tabs between them |
+| `log [--oneline] [-<n>\|-n <count>\|--limit <count>] [<rev>\|<base>..<tip>]` | id, date, author and subject, or short id and subject with `--oneline` |
 | `show <rev>`, `show <rev>:<path>` | `git show`; a merge is compared with its first parent |
 | `diff [--cached] [<rev>\|<a> <b>\|<a>..<b>\|<a>...<b>]` | `git diff --no-renames --full-index` |
 | `diff-stat` or `diff --stat` (same arguments as `diff`) | `git diff --no-renames --numstat` |
+| `diff --name-only` (same arguments as `diff`) | `git diff --no-renames --name-only` |
 | `changed-files` (as `diff`) | `git diff --no-renames --name-status` |
 | `refs [<folder>]` | `git show-ref` |
 | `rev-parse [<flag>...] [<rev>...]` | `git rev-parse`, for the flags and revisions below |
@@ -42,8 +43,15 @@ Set `BGIT_LOCK_FENCE=1` in the environment to disable `--no-fence` for every CLI
 | `torture-check [--all] [--only <n>] [--seed <n>] [--rounds <n>]` | the 27 checks below |
 | `call <function> <json>` | what a `.bext` extension answers |
 
-`log -n 5`, `log --limit 5` and `log --limit=5` each show up to five commits. The default is 50.
+In 2.5.4, `log -5`, `log -n 5`, `log --limit 5` and `log --limit=5` each show up to five commits. The default is 50.
 Give the count once. Missing, invalid or repeated counts exit 2. `diff --stat` and `diff-stat` share text and JSON output.
+Use `diff --name-only` for paths alone. Its JSON keeps the status fields of `changed-files`. Choose either `--stat` or
+`--name-only`. The `--oneline` option also keeps the full JSON. All three short status flags keep the branch line.
+When a revision names an existing path, the error shows how to use `--`, as in `bgit diff -- a/b/f`.
+For commands such as `ls-files` the error points to Git.
+
+On macOS with `core.precomposeunicode`, status composes supported Latin letters, voiced and semi-voiced kana and modern
+Hangul syllables. Other unsupported combining sequences still give an error.
 
 `bgit <command> --help` has the flags, the JSON fields and an example of each command. Help and version requests still
 check for unknown and repeated flags. When opening a repository, `-C` must name a directory. A file gives exit code 2.
@@ -82,7 +90,11 @@ JSON: `{"git_dir","top","bare","branch","reinitialized","branch_ignored","elapse
 counts for what follows it. It works in checkouts, their subfolders, linked worktrees, submodules, bare repositories and Git folders.
 
 - Flags: `--show-toplevel`, `--git-dir`, `--absolute-git-dir`, `--git-common-dir`, `--is-inside-work-tree`, `--is-bare-repository`,
-  `--abbrev-ref`, `--symbolic-full-name`, `--short`, `--short=<n>`, `--verify`, `-q`.
+  `--is-inside-git-dir`, `--show-prefix`, `--show-cdup`, `--abbrev-ref`, `--symbolic-full-name`, `--short`, `--short=<n>`, `--verify`, `-q`.
+- `--path-format=absolute` applies to the Git directories and paths that follow. Repeat `--git-path <path>` to locate several
+  files. In linked worktrees, `index` and `logs/HEAD` are local and `objects` is shared. Hook paths honor `core.hooksPath`.
+- `@{u}` or `@{upstream}` names the current branch's upstream. Use `HEAD:src/app.blood` for a blob id, `HEAD:src` for a tree
+  or `HEAD:` for the root tree. Paths start at the checkout root unless they start with `./` or `../`.
 - Revisions: a full or short id, a ref, `HEAD`, `@`, with `~<n>`, `^<n>`, `^{commit}`, `^{tree}`, `^{blob}`, `^{tag}`, `^{object}` and `^{}`
   behind it. An annotated tag gives its own id; `v1^{}` gives the commit.
 - `--short` gives 7 digits, more in a repository with 16,384 packed objects or more, and more where another object starts with the same
@@ -90,7 +102,7 @@ counts for what follows it. It works in checkouts, their subfolders, linked work
 - **The exit codes are Git's**: 128 with Git's words where Git gives up (no repository, no such revision, no commit yet, no
   checkout), and 1 without a word for `--verify --quiet`. In a repository without a commit, `--abbrev-ref HEAD` prints `HEAD` and ends
   with 128.
-- **Exit code 2 means: ask Git.** Ranges, `<rev>:<path>`, `@{u}`, `@{<n>}`, `^{/text}`, patterns, `--`, an ambiguous short id and every other flag end
+- **Exit code 2 means: ask Git.** Ranges, `:path`, `@{<n>}`, `^{/text}`, patterns, `--`, an ambiguous short id and every other flag end
   with it, and nothing is on standard output. In the Git folder of a linked worktree (`.git/worktrees/<name>`), it is exit code 4.
 - `GIT_CEILING_DIRECTORIES` counts here. The other commands do not read it.
 
@@ -232,6 +244,7 @@ All functions say `needs { std.sys.Fs } fails { bgit.GitError }`, unless a line 
 | `init(path, InitOptions { bare, branch, user }) -> Initialized` | make a repository, or find it there: `gitdir`, `top`, `bare`, `branch`, `fresh` |
 | `r.resolve(rev) -> Oid`, `r.head() -> Head`, `r.refs(folder) -> Vec<Named>` | a commit; the branch and its commit; refs with their ids, and what annotated tags lead to |
 | `r.object(rev) -> Option<Found>`, `r.short_id(oid, least) -> str` | any object as `rev-parse` names it, a tag by its own id; its first digits |
+| `r.log_ids(log) -> Vec<str>` | unique short ids in log order, using the store opened by `r.log` |
 | `r.ref_names(name) -> Vec<str>`, `r.short_ref(full, strict) -> str`, `r.whereabouts(path) -> Where` | full and short ref names; where a folder lies in the repository |
 | `r.log(LogOptions { tip, base, paths, limit }) -> Log` | commits, the newest first |
 | `r.merge_bases(a, b) -> Vec<Oid>`, `r.merge_base(a, b) -> Option<Oid>`, `r.ahead_behind(a, b) -> (u64, u64)` | common ancestors and distances |
@@ -305,7 +318,7 @@ does that; it writes a new file and renames it. Loose objects and packs may have
   both sides moved a file.
 - **For what reads, only the repository's own configuration counts.** Global and system files are not read; `settings` adds the
   user's `git/ignore` and `git/attributes`. Conflicts always have the `merge` style. `init`, `add`, `commit` and `rev-parse` (for
-  `core.abbrev` and `core.warnAmbiguousRefs`) read the user's and the system's files too (`/etc/gitconfig`, or `GIT_CONFIG_SYSTEM`), with their includes.
+  `core.abbrev`, `core.hooksPath` and `core.warnAmbiguousRefs`) read the user's and the system's files too (`/etc/gitconfig`, or `GIT_CONFIG_SYSTEM`), with their includes.
 - **Settings that bgit does not follow are errors, never guesses.** With one of these in the repository's configuration, `status`,
   `diff`, `diff-stat`, `changed-files`, `merge-tree` and `show <rev>` fail with `Unsupported` (exit code 4): `include.path` and
   `includeIf`, `core.excludesFile`, `core.attributesFile`, `core.symlinks=false`, and `diff.algorithm` set to `patience` or
@@ -433,7 +446,7 @@ No check fails for being slow. A child that hangs for two minutes is stopped.
 | 8 | 50,000 packed refs, read once |
 | 9 | Criss-cross merges: both merge bases, Git's trees, the conflict kinds, nothing written |
 | 10 | Names in another case and untracked folders, including distinct `Lib`, `LIB` and `lib` on case-sensitive disks |
-| 11 | 18 odd states and random histories: the same answers as Git, byte for byte |
+| 11 | 18 odd states, skewed dates, tied merge bases from seed 253 round 16, and random histories compared with Git |
 | 12 | Unrelated histories: refused as Git refuses them, merged like Git with `--allow-unrelated-histories` |
 | 13 | `conflict-marker-size`: 17 rules, valid and odd, give Git's trees |
 | 14 | Changed files with a backslash in the name: Git's diffs; only fenced names and second hard links are withheld |
@@ -446,7 +459,7 @@ No check fails for being slow. A child that hangs for two minutes is stopped.
 | 21 | 62 refusals check the exit code, the reason and that no byte changed |
 | 22 | No hook, filter, editor or signer runs, each commit says so, and nothing reaches a remote |
 | 23 | Times, device, inode, owner and size in the index are the ones that Git writes |
-| 24 | Help for every command, text and JSON parity for `log --limit` and `diff --stat`, exit 2 and a working example for bad arguments |
+| 24 | Help, short status flags, log limits and one-line output, diff stats and names, JSON parity and error hints |
 | 25 | `commit` in an unfinished `git merge`, 35 kinds and random ones, also in linked worktrees and with `-F`: Git's parents, trees, messages and logs, nothing left of the merge, and `git fsck --full --strict` on both sides |
 | 26 | Telemetry on and off: the same answers and exit codes, one line for each call without a word of the user, none when it is off, and a log that cannot be written changes nothing |
 | 27 | `rev-parse` in 18 folders (subfolders, worktrees, bare, detached, no commit, submodule): Git's output, messages and exit codes, also with 17,000 packed objects and with settings. `init`: every file, folder and mode as Git leaves them, again in the same place, with `git fsck --full --strict`, `add` and `commit`; eight at once; refusals change nothing |

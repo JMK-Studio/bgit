@@ -58,8 +58,12 @@ The public API and every difference from Git stand in [README.md](README.md). Ch
   from Git's configuration; bgit never makes one up. Do not add a way to push or to move a ref by force.
 - **Every wrong word on the command line ends with exit code 2**, names the word and shows a command that works. A new flag stands in
   `COMMANDS` (`cli/args.blood`) with its help. Never ignore a flag.
-- Keep `log -n`, `--limit N` and `--limit=N` on one count and duplicate check. Route `diff --stat` to `diff-stat`
-  after flag validation. Check 24 compares both forms in text and JSON.
+- In 2.5.4, keep `log -N`, `-n N`, `--limit N` and `--limit=N` on one count and duplicate check. Route `diff --stat` to
+  `diff-stat` and `--name-only` to `changed-files`. Check 24 covers these, `log --oneline`, the status aliases and error hints.
+- Check 11 always covers seed 253 round 16. Use corrected dates for merge bases only if all layers have GDA2.
+  Compare each candidate with the remaining bases by reachability. Keep the date slack for ahead and behind counts.
+- Only walks open and verify the commit-graph. Object queries must still invalidate stale replacement refs.
+  Map pack indexes larger than 64 KiB. Check 10 includes decomposed kana and Hangul.
 - **`commit` finishes a merge natively (since 2.5.1).** The parents are HEAD, then `MERGE_HEAD` in its order, less the ones that another
   parent reaches (`reduce_heads`; `MERGE_MODE=no-ff` keeps all). The merge state lies in the worktree's own Git folder
   (`place.gitdir`), never in `place.common`. Clear it only after the branch has moved, `MERGE_HEAD` first. Without `-m` or `-F`,
@@ -67,9 +71,12 @@ The public API and every difference from Git stand in [README.md](README.md). Ch
   any line of `MERGE_HEAD` that does not lead to a commit. A cherry-pick or revert is still finished with Git.
 - **`init` never writes over anything (since 2.5.2).** `HEAD` and `config` go through their lock files with a second look under the lock, and
   `HEAD` comes last. An empty `HEAD` counts as missing. Refuse a setting that would make another repository before the first folder is made.
+  If another init creates the target between lookups, accept the directory and keep refusing a dangling link.
 - **`rev-parse` ends as Git does (since 2.5.2)**: 128 with Git's words, 1 for `--verify --quiet`. Exit code 2 is only for what bgit does not
   read, and then standard output is empty, because a shim asks Git next. `Args.steps` keeps the order of flags and revisions: each flag
   counts for what follows it. Never answer from another HEAD than the one of the folder.
+  Check 27 compares `--path-format=absolute`, repeatable `--git-path <path>` (including hook settings), `--show-prefix`,
+  `--show-cdup`, `--is-inside-git-dir`, upstream refs and tree paths with Git.
 - **Telemetry stays in `main`.** Only `bgit.cli` depends on `btelemetry`, never the library. `main` starts one span and finishes it on
   its one way out. `label` (`cli/args.blood`) gives a word of `COMMANDS`, `help`, `version` or nothing: never pass on a word of the
   user. It changes no answer and no exit code, and `--help` does not speak of it. The torture children run with
@@ -88,6 +95,7 @@ blood check && blood lint && blood test
 (cd cli && blood lint)
 blood build --release -o ./bgit
 ./bgit torture-check --all
+./bgit torture-check --only 11 --seed 253 --rounds 20
 ./bgit torture-check --only 11 --seed 7 --rounds 20
 ./bgit torture-check --only 17 --seed 7 --rounds 20
 ./bgit torture-check --only 25 --seed 7 --rounds 20

@@ -39,13 +39,20 @@ pub fn close(move r: Repo) {
 
 /// Before each question: see what has changed on the disk since the last one.
 fn begin(mut r: Repo) needs { std.sys.Fs } fails { GitError } {
+    let swapped = objects(mut r)?
+    r.graph.open(r.place.common, swapped)?
+}
+
+/// Object-only queries need the replacement map but no commit-graph checksum.
+fn objects(mut r: Repo) -> bool needs { std.sys.Fs } fails { GitError } {
     r.conf = bgit.config.load(r.place.gitdir, r.place.common)?
     let _ = r.store.scan()?
     let swaps: Map<bgit.util.Oid, bgit.util.Oid> = Map.new()
     for n in r.refs.all("refs/replace")? { if bgit.util.oid_hex(bgit.util.base(n.name), 0) is .Some(o) { swaps.insert(o, n.oid) } }
     let swapped = swaps.len() > 0 || r.store.swaps.len() > 0
     r.store.swaps = move swaps
-    r.graph.open(r.place.common, swapped)?
+    if swapped { let fresh = bgit.graph.graph(); let old = std.mem.replace(mut r.graph, move fresh); bgit.graph.close(move old) }
+    swapped
 }
 
 fn checkout(r: Repo) fails { GitError } { if r.place.top.len() == 0 { fail bad_args("a bare repository has no checkout") } }

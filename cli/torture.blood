@@ -449,6 +449,8 @@ git checkout -q main; git merge -q o1 >/dev/null || :; echo 3 > f; git commit -q
 // ---- 10: names in another case --------------------------------------------------------------------------------------------
 
 fn cases(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { bgit.cli.lab.Broken } {
+    let _ = bgit.cli.lab.sh(l, "git init -q -b main names; cd names; mkdir 'か\u{3099}' 'ハ\u{309A}' '\u{1100}\u{1161}\u{11A8}'; for d in *; do echo a > \"$$d/f\"; done", [])?
+    bgit.cli.lab.same(l, "names", "git status --porcelain --branch --no-renames -uall", ["status", "-uall"])?
     let folds = bgit.cli.lab.sh(l, r#"touch probe; if [ -e PROBE ]; then echo yes; else echo no; fi"#, [])?.trim() == "yes"
     let _ = bgit.cli.lab.sh(l, r#"git init -q -b main c; cd c; mkdir -p Src/Deep docs Lib; echo 1 > Src/Main.txt; echo 2 > Src/Deep/x; echo 3 > docs/a; echo 4 > README; echo 5 > Lib/z; echo '*.LOG' > .gitignore; echo 'Build/' >> .gitignore; git add .; git commit -qm c
 mv Src src2; mv src2 src; mv README tmp; mv tmp readme; mkdir -p src/deep/New SRC/other new/Folder/x empty/in build Tools/.hidden; echo u > src/deep/New/f; echo u > SRC/other/g; echo u > new/Folder/x/y; echo l > a.log; echo l > src/B.Log; echo b > build/o; echo t > Tools/.hidden/t; echo more >> docs/a
@@ -630,6 +632,24 @@ fn odd_states(l: bgit.cli.lab.Lab) -> u64 needs { std.sys.Env, std.sys.Fs, std.s
 
 fn parity(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { bgit.cli.lab.Broken } {
     let asked = odd_states(l)?
+    // Seed 253, round 16, b11 vs b20: two bases tie by wall time, but their corrected dates differ.
+    if l.seed != 253 || l.rounds <= 16 {
+        let regression = std.rand.seeded(253 * 1000003 + 16)
+        let (count, _) = round(l, "tied", mut regression, 24)?
+        asked += count
+    }
+    // The second parent of D is already reachable through C, behind a very old B.
+    let _ = bgit.cli.lab.sh(l, r#"git init -q -b main skew; cd skew
+t=$(git mktree </dev/null)
+make() { stamp=$1; shift; GIT_COMMITTER_DATE="1700000$stamp +0000" git commit-tree "$t" -m "$stamp" "$@"; }
+a=$(make 500); b=$(make 100 -p "$a"); c=$(make 600 -p "$b"); d=$(make 700 -p "$c" -p "$a")
+git update-ref refs/heads/main "$c"; git update-ref refs/heads/peer "$d"; git branch --set-upstream-to=peer main >/dev/null"#, [])?
+    for packed in [false, true] {
+        if packed { let _ = bgit.cli.lab.sh(l, "git -C skew commit-graph write --reachable", [])? }
+        bgit.cli.lab.same(l, "skew", "git status --porcelain --branch --no-renames", ["status"])?
+        bgit.cli.lab.same(l, "skew", "git merge-base --all main peer", ["merge-base", "--all", "main", "peer"])?
+        asked += 2
+    }
     let conflicts: u64 = 0
     for i in 0..l.rounds {
         let r = std.rand.seeded(l.seed * 1000003 + i)

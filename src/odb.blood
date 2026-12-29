@@ -15,7 +15,7 @@ const CHAIN_MAX: u64 = 4096
 /// Each of the two generations of a cache holds this many bytes.
 const CACHE_BYTES: u64 = 16777216
 /// An index up to this size is read, a larger one is mapped.
-const READ_MAX: u64 = 8388608
+const READ_MAX: u64 = 65536
 const NONE: u64 = std.u64.MAX
 pub const EMPTY_TREE: bgit.util.Oid = bgit.util.Oid { a: 0x4b825dc642cb6eb9, b: 0xa060e54bf8d69288, c: 0xfbee4904 }
 pub const EMPTY_BLOB: bgit.util.Oid = bgit.util.Oid { a: 0xe69de29bb2d1d643, b: 0x4b8b29ae775ad8c2, c: 0xe48c5391 }

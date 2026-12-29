@@ -167,6 +167,8 @@ pub fn stat_json(d: bgit.DiffStat, mut w: bgit.json.Writer) {
     w.close('}')
 }
 
+pub fn names_text(list: Vec<bgit.Changed>, mut out: std.bytes.Bytes) { for c in list { line_path(mut out, c.path) } }
+
 pub fn changed_text(list: Vec<bgit.Changed>, mut out: std.bytes.Bytes) { for c in list { out.push_str(c.status); out.push_byte('\t'); line_path(mut out, c.path) } }
 
 pub fn changed_json(list: Vec<bgit.Changed>, mut w: bgit.json.Writer) {

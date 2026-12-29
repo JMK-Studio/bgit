@@ -7,16 +7,19 @@ pub const NONE: u32 = 4294967295
 const NO_PARENT: u32 = 0x70000000
 const FILE_MAX: u64 = 4294967296
 
-linear struct Layer { map: std.ReadMap, count: u64, base: u64, fan: u64, ids: u64, data: u64, edges: u64, edges_end: u64 }
+@derive(Copy)
+struct Dates { offsets: u64, overflow: u64, end: u64 }
+
+linear struct Layer { map: std.ReadMap, count: u64, base: u64, fan: u64, ids: u64, data: u64, edges: u64, edges_end: u64, dates: Dates }
 
 pub linear struct CommitGraph { layers: Vec<Layer>, sigs: Vec<Option<bgit.disk.Sig>>, common: str }
 
-pub struct Entry { pub tree: bgit.util.Oid, pub date: u64, pub parents: Vec<u32> }
+pub struct Entry { pub tree: bgit.util.Oid, pub date: u64, pub corrected: u64, pub parents: Vec<u32> }
 
 pub fn commit_graph() -> CommitGraph { CommitGraph { layers: Vec.new_linear<Layer>(), sigs: [], common: "" } }
 
 fn close_layer(move l: Layer) {
-    let Layer { map, count: _, base: _, fan: _, ids: _, data: _, edges: _, edges_end: _ } = move l
+    let Layer { map, count: _, base: _, fan: _, ids: _, data: _, edges: _, edges_end: _, dates: _ } = move l
     bgit.odb.shut(move map)
 }
 
@@ -33,8 +36,7 @@ pub fn close(move g: CommitGraph) {
 
 pub fn CommitGraph.is_empty(g: CommitGraph) -> bool { g.layers.is_empty_linear() }
 
-@derive(Copy)
-struct Shape { count: u64, fan: u64, ids: u64, data: u64, edges: u64, edges_end: u64 }
+struct Shape { count: u64, fan: u64, ids: u64, data: u64, edges: u64, edges_end: u64, dates: Dates }
 
 /// Where the parts of one file stand; none when it is damaged, for another hash, or not number `depth` of its chain.
 fn shape(b: [u8], depth: u64) -> Option<Shape> {
@@ -42,7 +44,8 @@ fn shape(b: [u8], depth: u64) -> Option<Shape> {
     let chunks = b[6].to_u64()
     let end = b.len() - 20
     if 8 + (chunks + 1) * 12 > end || !bgit.util.sealed(b) { return .None }
-    let s = Shape { count: 0, fan: 0, ids: 0, data: 0, edges: 0, edges_end: 0 }
+    let s = Shape { count: 0, fan: 0, ids: 0, data: 0, edges: 0, edges_end: 0, dates: Dates { offsets: 0, overflow: 0, end: 0 } }
+    let offsets_len: u64 = 0
     let ids_len: u64 = 0
     let data_len: u64 = 0
     for i in 0..chunks {
@@ -53,6 +56,8 @@ fn shape(b: [u8], depth: u64) -> Option<Shape> {
         if bgit.util.at(b, at, "OIDF") { if to - from != 1024 { return .None }; s.fan = from }
         else if bgit.util.at(b, at, "OIDL") { s.ids = from; ids_len = to - from }
         else if bgit.util.at(b, at, "CDAT") { s.data = from; data_len = to - from }
+        else if bgit.util.at(b, at, "GDA2") { s.dates.offsets = from; offsets_len = to - from }
+        else if bgit.util.at(b, at, "GDO2") { s.dates.overflow = from; s.dates.end = to }
         else if bgit.util.at(b, at, "EDGE") { s.edges = from; s.edges_end = to }
     }
     if s.fan == 0 || s.ids == 0 || s.data == 0 { return .None }
@@ -64,6 +69,7 @@ fn shape(b: [u8], depth: u64) -> Option<Shape> {
     }
     s.count = before.to_u64()
     if ids_len != s.count * 20 || data_len != s.count * 36 { return .None }
+    if s.dates.offsets != 0 && offsets_len != s.count * 4 { return .None }
     .Some(s)
 }
 
@@ -75,7 +81,7 @@ fn add(mut g: CommitGraph, path: str) -> bool needs { std.sys.Fs } fails { bgit.
     let at = shape(map.view_of(), depth)
     let .Some(s) = at else { bgit.odb.shut(move map); return false }
     let base: u64 = if depth == 0 { 0 } else { g.layers.view_linear()[depth - 1].base + g.layers.view_linear()[depth - 1].count }
-    g.layers.push_linear(Layer { map: move map, count: s.count, base, fan: s.fan, ids: s.ids, data: s.data, edges: s.edges, edges_end: s.edges_end })
+    g.layers.push_linear(Layer { map: move map, count: s.count, base, fan: s.fan, ids: s.ids, data: s.data, edges: s.edges, edges_end: s.edges_end, dates: s.dates })
     true
 }
 
@@ -136,6 +142,25 @@ pub fn CommitGraph.oid(g: CommitGraph, pos: u32) -> Option<bgit.util.Oid> {
     .Some(bgit.util.oid_raw(bytes_of(g.layers, i), l.ids + (pos.to_u64() - l.base) * 20))
 }
 
+/// Mixed chains use commit dates throughout. Unfiled commits sort ahead of a complete generation index.
+pub fn CommitGraph.has_dates(g: CommitGraph) -> bool {
+    for l in g.layers.view_linear() { if l.dates.offsets == 0 { return false } }
+    !g.is_empty()
+}
+
+fn corrected_date(b: [u8], dates: Dates, index: u64, date: u64) -> Option<u64> {
+    if dates.offsets == 0 { return .Some(0) }
+    let raw = std.bytes.load_u32_be(b, dates.offsets + index * 4)
+    let delta = raw.to_u64()
+    if raw & 0x80000000 != 0 {
+        let at = dates.overflow + (raw & 0x7fffffff).to_u64() * 8
+        if dates.overflow == 0 || at + 8 > dates.end { return .None }
+        delta = std.bytes.load_u64_be(b, at)
+    }
+    if delta > std.u64.MAX - date { return .None }
+    .Some(date + delta)
+}
+
 /// The fields of the commit at a position; none when the file contradicts itself.
 pub fn CommitGraph.entry(g: CommitGraph, pos: u32) -> Option<Entry> {
     let .Some(i) = layer_of(g, pos) else { return .None }
@@ -158,7 +183,22 @@ pub fn CommitGraph.entry(g: CommitGraph, pos: u32) -> Option<Entry> {
             e += 4
         }
     } else if second != NO_PARENT { parents.push(second) }
-    .Some(Entry { tree: bgit.util.oid_raw(b, at), date, parents })
+    let .Some(corrected) = corrected_date(b, l.dates, pos.to_u64() - l.base, date) else { return .None }
+    .Some(Entry { tree: bgit.util.oid_raw(b, at), date, corrected, parents })
+}
+
+test "corrected dates read overflow entries only within GDO2" {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(0)
+    b.push_u32_be(7)
+    b.push_u32_be(0x80000000)
+    b.push_u32_be(0x80000001)
+    b.push_u64_be(4294967296)
+    let dates = Dates { offsets: 4, overflow: 16, end: 24 }
+    assert (corrected_date(b, dates, 0, 10) ?? 0) == 17
+    assert (corrected_date(b, dates, 1, 10) ?? 0) == 4294967306
+    assert corrected_date(b, dates, 2, 10) is .None
+    assert corrected_date(b, dates, 1, std.u64.MAX) is .None
 }
 
 test "a damaged commit-graph counts as absent" {

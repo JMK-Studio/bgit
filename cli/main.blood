@@ -53,7 +53,11 @@ fn answer(mut r: bgit.Repo, a: Args) -> Output needs { std.sys.Fs } fails { bgit
             } else { o.tip = a.words[1].clone() }
         }
         let l = r.log(o)?
-        if a.json { bgit.render.log_json(l, mut w) } else { bgit.render.log_text(l, mut out) }
+        if a.json { bgit.render.log_json(l, mut w) }
+        else if a.oneline {
+            let ids = r.log_ids(l)?
+            for i in 0..ids.len() { out.push_str("${ids[i]} ${l.commits[i].subject}\n") }
+        } else { bgit.render.log_text(l, mut out) }
     } else if cmd == "show" {
         words(a, 0, 1)?
         let what: str = if a.words.len() > 1 { a.words[1].clone() } else { "HEAD" }
@@ -73,7 +77,9 @@ fn answer(mut r: bgit.Repo, a: Args) -> Output needs { std.sys.Fs } fails { bgit
         if a.json { bgit.render.stat_json(d, mut w) } else { bgit.render.stat_text(d, mut out) }
     } else if cmd == "changed-files" {
         let list = r.changed_files(range(a)?, a.paths)?
-        if a.json { bgit.render.changed_json(list, mut w) } else { bgit.render.changed_text(list, mut out) }
+        if a.json { bgit.render.changed_json(list, mut w) }
+        else if a.names { bgit.render.names_text(list, mut out) }
+        else { bgit.render.changed_text(list, mut out) }
     } else if cmd == "refs" {
         words(a, 0, 1)?
         let list = r.refs(if a.words.len() > 1 { a.words[1] } else { "refs" })?
@@ -295,9 +301,42 @@ fn act(a: Args, from: u64) -> Output needs { std.sys.Clock, std.sys.Env, std.sys
     }
 }
 
+/// Keep a suggested path one shell argument, even when it contains spaces or quotes.
+fn shell_word(s: str) -> str {
+    let b: [u8] = s
+    for c in b {
+        if !(bgit.util.is_digit(c) || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '/' || c == '.' || c == '-' || c == '_') {
+            return "'${s.replace("'", "'\\''")}'"
+        }
+    }
+    s.clone()
+}
+
+fn next_command(list: Vec<str>, message: str) -> str needs { std.sys.Fs } {
+    let cmd = named(list)
+    if cmd == "rev-parse" {
+        if message.contains("--git-path") { return "git rev-parse --git-path HEAD" }
+        if message.contains("has a form") || message.contains("has no flag") || message.contains("--path-format") { return "git rev-parse --help" }
+    }
+    if message.ends_with(" names no commit") && (cmd == "diff" || cmd == "log" || cmd == "changed-files" || cmd == "diff-stat") {
+        let a = parse(list) catch { bgit.GitError { .. } => return example(cmd) }
+        let r = opened(a, "") catch { bgit.GitError { .. } => return example(cmd) }
+        defer bgit.close(move r)
+        for word in a.words[1..] {
+            if message != "$word names no commit" || word.starts_with("/") || r.place.top == "" { continue }
+            let path = bgit.util.norm(word)
+            if path == ".." || path.starts_with("../") || bgit.disk.look("${r.place.top}/$path") is .None { continue }
+            let dir = if a.dir == "." { "" } else { " -C ${shell_word(a.dir)}" }
+            let flags = if a.names { " --name-only" } else if cmd == "diff" && a.words[0] == "diff-stat" { " --stat" } else { "" }
+            return "bgit$dir $cmd$flags -- ${shell_word(path)}"
+        }
+    }
+    example(cmd)
+}
+
 /// How a failure ends: the message, and for a wrong command line one that works.
-fn failed(list: Vec<str>, code: bgit.Code, message: str) -> (Output, str) {
-    let said = if exit_code(code) == 2 { "$message. Try: ${example(named(list))}" } else { message.clone() }
+fn failed(list: Vec<str>, code: bgit.Code, message: str) -> (Output, str) needs { std.sys.Fs } {
+    let said = if exit_code(code) == 2 { "$message. Try: ${next_command(list, message)}" } else { message.clone() }
     let out = Output { text: std.bytes.Bytes.new(), code: exit_code(code) }
     if list.contains("--json") {
         let w = bgit.json.writer()

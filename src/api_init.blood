@@ -55,7 +55,8 @@ fn site(path: str) -> str needs { std.sys.Fs } fails { GitError } {
     match bgit.disk.see(at) {
         .Here(st) => if !(st.kind is .Dir) { fail bad_args("$path is a file, not a folder") }
         .Lost => fail io("$path cannot be read")
-        .Gone => if bgit.disk.look(path) is .Some(_) { fail bad_args("$path is a link that leads nowhere") }
+        // A concurrent init may have created the directory between the two lookups.
+        .Gone => if bgit.disk.look(path) is .Some(st) { if !(st.kind is .Dir) { fail bad_args("$path is a link that leads nowhere") } }
     }
     at
 }

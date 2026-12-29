@@ -3,12 +3,12 @@ namespace bgit.cli
 // What stands on the command line, and the help. Each command has its own flags: a flag that it does not know, one that is
 // given twice, and a missing value are errors that name the flag. A flag that is quietly ignored would be a wrong answer.
 
-pub const VERSION: str = "2.5.3"
+pub const VERSION: str = "2.5.4"
 
 const USAGE: str = "Use this instead of git for init, status, add, commit, log, show, diff, refs, rev-parse, merge-base and merge-tree.
 Example: bgit add src/app.blood && bgit commit -m \"Fix the parser\" --json
 
-bgit 2.5.3 reads and writes the repository itself. It never starts git, a hook or a filter, and it cannot push.
+bgit 2.5.4 reads and writes the repository itself. It never starts git, a hook or a filter, and it cannot push.
 Commit hooks are skipped. Run their checks yourself.
 
 Usage: bgit [-C <dir>] [--json] [--no-fence] <command> [arguments] [-- <path>...]
@@ -17,9 +17,9 @@ Usage: bgit [-C <dir>] [--json] [--no-fence] <command> [arguments] [-- <path>...
   status         what is staged, changed and untracked
   add            stage files: bgit add <path>... | -A | -u
   commit         commit what is staged, or finish a merge: bgit commit -m <message>
-  log            commits, the newest first: bgit log --limit 20 main..topic
+  log            commits, the newest first: bgit log --oneline -20 main..topic
   show           a commit with its patch, or one file: bgit show HEAD:src/app.blood
-  diff           the patch; diff --stat (diff-stat) counts lines, changed-files names files
+  diff           the patch; diff --stat (diff-stat) counts lines, --name-only lists paths (changed-files)
   refs           branches and tags with their ids
   rev-parse      where the repository is, and the id of a revision: bgit rev-parse HEAD
   merge-base     the common ancestor of two commits
@@ -44,17 +44,18 @@ repository that does not exist; 3 refused (the fence, nothing staged, paths in d
 also 128, where git rev-parse ends with 128
 "
 
-const COMMON: str = "Also: -C <dir>, --json, --no-fence, --help. A flag may stand once.\n"
+const COMMON: str = "Also: -C <dir>, --json, --no-fence, --help. Give each flag once unless marked repeatable.\n"
 
 /// The commands with their own flags, an example that works, and their help. A flag with `=` takes a value.
 struct Command { name: str, flags: str, example: str, help: str }
 
 const COMMANDS: [Command; 15] = [
-    Command { name: "status", flags: "-uno -unormal -uall --untracked-files", example: "bgit status --json", help: "bgit status [-uno|-unormal|-uall] [-- <path>...]
+    Command { name: "status", flags: "-uno -unormal -uall --untracked-files --short --porcelain", example: "bgit status --json", help: "bgit status [-uno|-unormal|-uall] [-- <path>...]
 
 The branch, its upstream, and what is staged, changed and untracked; the text is that of
 git status --porcelain --branch --no-renames. Paths are relative to the top of the repository.
 
+  -s, --short, --porcelain   the default format, including the branch line
   -uno       leave untracked files out
   -unormal   name a new folder once (the default)
   -uall      name every file in it (long: --untracked-files=no|normal|all)
@@ -119,11 +120,12 @@ HEAD.lock or a branch lock is held, MERGE_HEAD or a staged blob is invalid, a me
 setting is unsupported
 Example: bgit commit -m \"Fix the parser\" -m \"It dropped the last token.\" --json
 " },
-    Command { name: "log", flags: "--limit=", example: "bgit log -n 20", help: "bgit log [-n <count>|--limit <count>] [<rev>|<base>..<tip>] [-- <path>...]
+    Command { name: "log", flags: "--limit= --oneline", example: "bgit log -n 20", help: "bgit log [--oneline] [-<n>|-n <count>|--limit <count>] [<rev>|<base>..<tip>] [-- <path>...]
 
 Commits, the newest first: id, date, author and subject with tabs between them.
 
-  -n <count>, --limit <count>, --limit=<count>   maximum commits (default 50)
+  --oneline   short id and subject (JSON keeps all fields)
+  -<n>, -n <count>, --limit <count>, --limit=<count>   maximum commits (default 50)
 
 JSON: tip, base, commits[{sha,parents[],author,email,date,subject}], count, truncated
 Example: bgit log -n 20 main..topic -- src
@@ -136,12 +138,13 @@ JSON of a commit: sha, tree, parents[], author, email, date, committer, committe
 JSON of a file: path, oid, executable, symlink, size, encoding (utf-8 or base64), content
 Example: bgit show HEAD~2:README.md
 " },
-    Command { name: "diff", flags: "--cached --stat", example: "bgit diff --cached", help: "bgit diff [--stat] [--cached] [<rev>|<a> <b>|<a>..<b>|<a>...<b>] [-- <path>...]
+    Command { name: "diff", flags: "--cached --stat --name-only", example: "bgit diff --cached", help: "bgit diff [--stat|--name-only] [--cached] [<rev>|<a> <b>|<a>..<b>|<a>...<b>] [-- <path>...]
 
 The patch between the index and the checkout, or between what you name. diff-stat counts the lines of the
 same comparison and changed-files names its files.
 
   --cached, --staged   HEAD against the index: what bgit commit would commit
+  --name-only          paths only (JSON as in bgit changed-files)
   --stat               added and deleted lines per file, exactly as bgit diff-stat (also with --json)
 
 JSON: encoding, content (the patch), withheld[{path,why}]. For --stat see bgit diff-stat --help.
@@ -212,11 +215,16 @@ folder; 3 --bare on the Git folder of a checkout, or a link in the place of a fo
 config.lock is held, or a setting that bgit does not follow
 Example: bgit init -b main app --json
 " },
-    Command { name: "rev-parse", flags: "--show-toplevel --git-dir --absolute-git-dir --git-common-dir --is-inside-work-tree --is-bare-repository --abbrev-ref --symbolic-full-name --short --verify --quiet", example: "bgit rev-parse HEAD", help: "bgit rev-parse [<flag>...] [<rev>...]
+    Command { name: "rev-parse", flags: "--path-format --git-path= --show-prefix --show-cdup --is-inside-git-dir --show-toplevel --git-dir --absolute-git-dir --git-common-dir --is-inside-work-tree --is-bare-repository --abbrev-ref --symbolic-full-name --short --verify --quiet", example: "bgit rev-parse HEAD", help: "bgit rev-parse [<flag>...] [<rev>...]
 
 Where the repository is, and the ids of revisions: one line for each flag and revision, in their order. Text,
 messages and exit codes are those of git rev-parse.
 
+  --path-format=absolute   print subsequent Git directories and Git paths as absolute paths
+  --git-path <path>        locate a Git file, respecting worktrees and core.hooksPath (may repeat)
+  --show-prefix            path from the top of the checkout to this folder
+  --show-cdup              path back to the top of the checkout
+  --is-inside-git-dir      true inside the Git directory
   --show-toplevel          the top of the checkout
   --git-dir                the Git folder: .git at the top, else absolute
   --absolute-git-dir       the Git folder, always absolute
@@ -230,8 +238,8 @@ messages and exit codes are those of git rev-parse.
   -q, --quiet              with --verify: exit 1 without a word when there is none
 
 A revision is an id, a ref, HEAD or @, with ~<n>, ^<n>, ^{commit}, ^{tree}, ^{blob}, ^{tag} or ^{} behind it. A tag
-gives its own id; v1^{} gives what it leads to. Not here (exit 2, nothing printed): ranges, <rev>:<path>,
-@{u} and @{<n>}, --, and every other flag of git rev-parse.
+gives its own id and v1^{} gives what it leads to. Use @{u} for the current upstream and <rev>:<path>
+for a tree or blob (HEAD:src/app.blood). Use git rev-parse for ranges, @{<n>}, -- and other flags.
 
 JSON: results[{arg,value}], count. value is null where git prints nothing.
 Exit codes: 0 done; 1 --verify --quiet found nothing; 2 a flag or a form that bgit does not read; 3 refused;
@@ -269,18 +277,28 @@ pub fn label(list: Vec<str>) -> str {
 }
 
 /// A command line that works, for the message of a failure.
-pub fn example(cmd: str) -> str { if command(cmd) is .Some(c) { c.example.clone() } else { "bgit status" } }
+pub fn example(cmd: str) -> str {
+    if command(cmd) is .Some(c) { return c.example.clone() }
+    match cmd {
+        "ls-files" | "branch" | "remote" | "tag" => "git $cmd",
+        "worktree" => "bsap list .",
+        "cat-file" | "rev-list" | "ls-tree" | "describe" | "blame" | "config" | "fetch" | "pull" | "push" | "switch" | "checkout" | "merge" | "rebase" | "reset" | "restore" | "stash" | "update-ref" => "git $cmd --help",
+        _ => "bgit --help",
+    }
+}
 
 /// The help of one command, or of all when there is no such command.
 pub fn help(cmd: str) -> str { if command(cmd) is .Some(c) { "${c.help}$COMMON" } else { USAGE } }
 
-pub struct Args { dir: str, json: bool, fence: bool, cached: bool, all: bool, unrelated: bool, untracked: bgit.Untracked, limit: u64, only: u64, seed: u64, rounds: u64, words: Vec<str>, paths: Vec<str>,
+pub struct Args { oneline: bool = false, names: bool = false, dir: str, json: bool, fence: bool, cached: bool, all: bool, unrelated: bool, untracked: bgit.Untracked, limit: u64, only: u64, seed: u64, rounds: u64, words: Vec<str>, paths: Vec<str>,
     update: bool, force: bool, dry: bool, verbose: bool, quiet: bool, bare: bool, amend: bool, no_edit: bool, allow_empty: bool, unsigned: bool, messages: Vec<str>, file: Option<str>, author: Option<str>, date: Option<str>, branch: Option<str>, configs: Vec<str>,
     /// For `rev-parse`: its flags and revisions in the order of the line, because each flag counts for what follows it.
     steps: Vec<str> }
 
 /// The long name of a flag that the command takes, and the value that stands in the same word.
 fn known(cmd: str, w: str) -> (str, Option<str>) {
+    if cmd == "status" && w == "-s" { return ("--short", .None) }
+    if cmd == "log" && w.len() > 1 && w.starts_with("-") && bgit.util.is_digit(w.byte(1)) { return ("--limit", .Some(w[1..].clone())) }
     if cmd == "log" && w == "-n" { return ("--limit", .None) }
     if cmd == "add" { match w { "-A" => return ("--all", .None), "-u" => return ("--update", .None), "-f" => return ("--force", .None), "-n" => return ("--dry-run", .None), "-v" => return ("--verbose", .None), _ => {} } }
     if cmd == "commit" {
@@ -353,18 +371,25 @@ fn parse_flags(list: Vec<str>, lock_fence: bool) -> Args fails { bgit.GitError }
         let plain = flag == "--json" || flag == "--no-fence" || own.contains(" $flag ")
         if !takes && !plain { fail bgit.bad_args(if c is .None { "there is no flag $w" } else { "$cmd has no flag $w" }) }
         let one: str = if flag.starts_with("-u") { "--untracked-files" } else { flag.clone() }
-        if !seen.insert(one) && flag != "--message" && flag != "-c" { fail bgit.bad_args("the flag $w stands there twice") }
+        if !seen.insert(one) && flag != "--message" && flag != "-c" && flag != "--git-path" { fail bgit.bad_args("the flag $w stands there twice") }
         let value: str = ""
         if takes {
             if inside is .Some(v) { value = v.clone() }
             else { if i >= list.len() { fail bgit.bad_args("$w needs a value") }; value = list[i].clone(); i += 1 }
-        } else if !(inside is .None) && flag != "--untracked-files" && flag != "--short" { fail bgit.bad_args("$flag takes no value") }
+        } else if !(inside is .None) && flag != "--untracked-files" && !(cmd == "rev-parse" && (flag == "--short" || flag == "--path-format")) { fail bgit.bad_args("$flag takes no value") }
         match flag {
             "-C" => { if value.len() == 0 { fail bgit.bad_args("-C needs a folder") }; a.dir = value }
             "--json" => { a.json = true }
             "--bare" => { a.bare = true }
             "--initial-branch" => { a.branch = .Some(value) }
             "-c" => a.configs.push(value)
+            "--path-format" => { if (inside ?? "") != "absolute" { fail bgit.bad_args("$w needs --path-format=absolute") } }
+            "--git-path" => {
+                if inside.is_some() { fail bgit.bad_args("give the path after --git-path in a separate word") }
+                a.steps.push("--git-path=$value")
+            }
+            "--oneline" => { a.oneline = true }
+            "--name-only" => { a.names = true }
             "--short" => { if inside is .Some(v) { if bgit.util.decimal(v) is .None { fail bgit.bad_args("--short needs a number, not \"$v\"") } } }
             "--no-fence" => {
                 if lock_fence { fail bgit.refused("--no-fence is disabled because BGIT_LOCK_FENCE=1") }
@@ -406,6 +431,10 @@ fn parse_flags(list: Vec<str>, lock_fence: bool) -> Args fails { bgit.GitError }
     if a.messages.len() > 0 && !(a.file is .None) { fail bgit.bad_args("-m and -F exclude each other: give the message once") }
     let paths = " status add log diff diff-stat changed-files ".contains(" $cmd ")
     if a.paths.len() > 0 && !paths { fail bgit.bad_args("$cmd takes no paths behind -- (\"${a.paths[0]}\")") }
+    if a.names {
+        if seen.contains("--stat") { fail bgit.bad_args("--name-only and --stat exclude each other") }
+        a.words[0] = "changed-files"
+    }
     if cmd == "diff" && seen.contains("--stat") { a.words[0] = "diff-stat" }
     a
 }
@@ -462,6 +491,18 @@ test "log limits and diff stats share their original commands" {
     }
 }
 
+test "compact output flags and ordered paths" {
+    let l = parse(["log", "-12", "--oneline"])?
+    assert l.oneline && l.limit == 12 && refusal(["log", "-2", "-n", "3"]).contains("-n")
+    for flag in ["-s", "--short", "--porcelain"] { assert parse(["status", flag.clone()])?.words == ["status"] }
+    assert refusal(["status", "--short=2"]).contains("--short")
+    assert refusal(["diff", "--name-only", "--stat"]).contains("--name-only")
+    let d = parse(["diff", "--cached", "--name-only", "--", "f"])?
+    assert d.names && d.cached && d.words == ["changed-files"] && d.paths == ["f"]
+    let p = parse(["rev-parse", "--git-path", "HEAD", "--path-format=absolute", "--git-path", "objects"])?
+    assert p.steps == ["--git-path=HEAD", "--path-format=absolute", "--git-path=objects"] && p.words == ["rev-parse"]
+}
+
 test "init and rev-parse keep their words" {
     let a = parse(["-c", "init.defaultBranch=x", "init", "-c", "a.b=c=d", "-btrunk", "--bare", "-q", "dir"])?
     assert a.words == ["init", "dir"] && a.configs == ["init.defaultBranch=x", "a.b=c=d"] && (a.branch ?? "") == "trunk" && a.bare && a.quiet
@@ -469,7 +510,7 @@ test "init and rev-parse keep their words" {
     let b = parse(["rev-parse", "HEAD", "--short=9", "--json", "-q", "x", "--abbrev-ref"])?
     assert b.words == ["rev-parse", "HEAD", "x"] && b.steps == ["HEAD", "--short=9", "--quiet", "x", "--abbrev-ref"] && b.json
     for (line, flag) in [("init -b", "-b"), ("init -b a -b c", "-b"), ("init --bare --bare", "--bare"), ("init --bare=1", "--bare"), ("init --template=x", "--template"), ("init --shared", "--shared"), ("init x -- y", "--"), ("init -c", "-c"), ("status -c a.b=c", "-c"),
-        ("rev-parse --short=x HEAD", "--short"), ("rev-parse --short= HEAD", "--short"), ("rev-parse --short --short HEAD", "--short"), ("rev-parse --abbrev-ref=loose HEAD", "--abbrev-ref"), ("rev-parse --show-prefix", "--show-prefix"), ("rev-parse --git-path x", "--git-path"),
+        ("rev-parse --short=x HEAD", "--short"), ("rev-parse --short= HEAD", "--short"), ("rev-parse --short --short HEAD", "--short"), ("rev-parse --abbrev-ref=loose HEAD", "--abbrev-ref"), ("rev-parse --path-format=bad", "--path-format"), ("rev-parse --git-path", "--git-path"),
         ("rev-parse HEAD --", "--"), ("rev-parse --all", "--all")] {
         let said = refusal([x.clone() for x in line.split(" ")])
         assert said.contains(flag) && said != "another code"

@@ -183,7 +183,7 @@ test "MemFs: what revisions name" {
         for (rev, want) in [("HEAD", two.clone()), ("@", two.clone()), ("main", two.clone()), ("heads/main", two.clone()), ("HEAD~1", one.clone()), ("@^", one.clone()), ("v1~0", two.clone()), ("v1", tag.clone()), ("v1^{}", two.clone()), ("v1^{tag}", tag.clone()),
             ("v1^{object}", tag.clone()), ("v1^{tree}", tree.clone()), ("v1^{commit}~1^{commit}", one.clone()), ("HEAD~2", "none"), ("HEAD^2", "none"), ("HEAD~99999999999", "none"), ("HEAD^{blob}", "none"), ("HEAD^{x}", "none"), ("", "none"), ("~1", "none"), ("nope", "none"),
             ("COMMIT_EDITMSG", "none"), ("other", "$one?"), (two[..9].clone(), two.clone()), ("${tag[..8]}^{commit}", two.clone()), ("0123456789012345678901234567890123456789", "0123456789012345678901234567890123456789"), ("0123456789012345678901234567890123456789^{}", "none"),
-            ("HEAD:f", "bad_args"), ("@{u}", "bad_args"), ("a..b", "bad_args"), ("x-1-g$one", "bad_args")] {
+            ("HEAD:f", bgit.util.object_id("blob", "two\n").hex()), ("v1:", tree.clone()), ("HEAD:missing", "none"), ("@{u}", "not_found"), ("a..b", "bad_args"), ("x-1-g$one", "bad_args")] {
             let got = found(mut r, rev)
             assert got == want
         }
@@ -195,6 +195,23 @@ test "MemFs: what revisions name" {
         let near = "${two[..9]}${if two[9..10] == "0" { "1" } else { "0" }}${two[10..]}"
         std.sys.write_text("/r/.git/objects/${near[..2]}/${near[2..]}", "x")?
         assert r.short_id(o, .None)? == two[..10] && found(mut r, two[..9].clone()) == "bad_args"
+    }
+}
+
+test "MemFs: object-only lookups invalidate parents when replacement refs disappear" {
+    provide { std.sys.MemFs } {
+        made()?
+        let one = put("main", "one\n", "")?
+        let two = put("main", "two\n", one)?
+        let r = open("/r", Options {})?
+        defer close(move r)
+        assert found(mut r, "HEAD^") == one
+        std.sys.Fs.make_dir_all("/r/.git/refs/replace")?
+        std.sys.write_text("/r/.git/refs/replace/$two", "$one\n")?
+        assert found(mut r, "HEAD^") == "none"
+        std.sys.Fs.remove("/r/.git/refs/replace/$two")?
+        assert found(mut r, "HEAD:f") == bgit.util.object_id("blob", "two\n").hex()
+        assert found(mut r, "HEAD^") == one
     }
 }
 

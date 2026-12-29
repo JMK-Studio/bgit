@@ -18,5 +18,7 @@
    `--verify --quiet`); exit code 2 with nothing on standard output means that the caller has to ask Git. `init` never writes over
    what is there. Check 27 compares both with Git.
 9. `main` records each call with `btelemetry`. Pass it only the names that `label` gives, and keep it out of the library and of `--help`.
-10. Since `2.5.3`, `log --limit N` and `log --limit=N` share the single `-n N` count. `diff --stat` uses `diff-stat`
-    for both text and JSON. Keep these aliases in check 24.
+10. In `2.5.4`, `log -N`, `-n N` and both `--limit` forms share a count. Keep `--oneline`, short status flags,
+    `diff --stat`, `diff --name-only` and command hints in check 24. Compact text keeps the original JSON fields.
+11. Keep seed 253 round 16 and skewed dates in check 11. Check 10 covers kana and Hangul. Compare upstream and tree ids,
+    prefix, cdup, Git directory detection, absolute paths and worktree-specific `--git-path` output with Git in check 27.

@@ -405,7 +405,9 @@ fn hooks_and_remotes(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Pr
     // Nothing that looks like a push exists, and nothing reached the other repository.
     for line in ["push", "push --force", "commit --push -m x", "commit --force -m x", "commit -f -m x", "commit --force-with-lease -m x", "add --push a", "fetch", "update-ref refs/heads/main HEAD~1"] {
         let (code, out, wrong) = bgit.cli.lab.tool(l, "w", line.split(" "))?
-        need(code == 2 && out == "" && wrong.contains("Try: bgit "), "`$line` ends with $code: $out$wrong")?
+        let cmd = line.split(" ")[0].clone()
+        let hint = if cmd == "commit" || cmd == "add" { "Try: bgit $cmd " } else { "Try: git $cmd --help" }
+        need(code == 2 && out == "" && wrong.contains(hint), "`$line` ends with $code: $out$wrong")?
     }
     need(bgit.cli.lab.sums(l, "up")? == remote, "the other repository changed")?
     // The control: these hooks do run, and stop the commit, when Git makes it.
@@ -432,6 +434,10 @@ fn read_aliases(l: bgit.cli.lab.Lab) -> u64 needs { std.sys.Env, std.sys.Process
     let _ = bgit.cli.lab.sh(l, "cd w; echo app >> src/app.blood; git commit -qam app; echo a > staged; git add staged; git commit -qm staged; echo b >> staged; git add staged; echo y >> src/app.blood", [])?
     let asked: u64 = 0
     for (alias, original, git) in [
+        ("status -s", "status", "git status --porcelain --branch --no-renames"),
+        ("status --short", "status", "git status --porcelain --branch --no-renames"),
+        ("status --porcelain", "status", "git status --porcelain --branch --no-renames"),
+        ("log -5", "log -n 5", "git log -n 5 --format='%H%x09%aI%x09%an%x09%s'"),
         ("log --limit 5", "log -n 5", "git log -n 5 --format='%H%x09%aI%x09%an%x09%s'"),
         ("log --limit=5", "log -n 5", "git log -n 5 --format='%H%x09%aI%x09%an%x09%s'"),
         ("diff --stat", "diff-stat", "git diff --no-renames --numstat"),
@@ -447,6 +453,20 @@ fn read_aliases(l: bgit.cli.lab.Lab) -> u64 needs { std.sys.Env, std.sys.Process
             need(if json { out.starts_with("{") } else { out == expected }, "`$alias` gave the wrong output (json=$json)")?
             asked += 2
         }
+    }
+    for (line, original) in [("log --oneline -3", "log -n 3"), ("diff --name-only", "changed-files"), ("diff --name-only --cached", "changed-files --cached"), ("diff --name-only HEAD~2 HEAD -- src", "changed-files HEAD~2 HEAD -- src")] {
+        let expected = bgit.cli.lab.sh(l, "cd w; git $line", [])?
+        let (code, out, err) = bgit.cli.lab.tool(l, "w", line.split(" "))?
+        need(code == 0 && err == "" && out != "" && out == expected, "wrong compact output for $line: $out$err")?
+        let (jc, json, _) = bgit.cli.lab.tool(l, "w", "--json $line".split(" "))?
+        let (oc, full, _) = bgit.cli.lab.tool(l, "w", "--json $original".split(" "))?
+        need(jc == 0 && oc == 0 && json == full, "$line changed JSON fields")?
+        asked += 2
+    }
+    for (line, hint) in [("ls-files", "git ls-files"), ("rev-parse --git-path", "git rev-parse --git-path HEAD"), ("diff src/app.blood", "bgit diff -- src/app.blood")] {
+        let (code, out, err) = bgit.cli.lab.tool(l, "w", line.split(" "))?
+        need(code == 2 && out == "" && err.contains("Try: $hint"), "wrong hint for $line: $err")?
+        asked += 1
     }
     asked
 }
@@ -473,7 +493,7 @@ fn command_line(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Process
             let (code, out, wrong) = bgit.cli.lab.tool(l, "w", line.split(" "))?
             // With --json the error stands in the answer.
             let said = "$out$wrong"
-            need(code == 2 && said.contains(flag) && said.contains("Try: bgit $c"), "`$line` ends with $code: $said")?
+            need(code == 2 && said.contains(flag) && said.contains(if line == "rev-parse --bogus" { "Try: git rev-parse --help" } else { "Try: bgit $c" }), "`$line` ends with $code: $said")?
             asked += 1
         }
     }
@@ -483,7 +503,7 @@ fn command_line(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Process
     for (line, part) in [("status --help --bogus", "--bogus"), ("--version --bogus", "--bogus"), ("status --help -h", "-h"), ("--version -V", "-V"), ("help add extra", "extra"), ("torture-check extra", "extra"), ("refs typo", "typo"), ("diff HEAD HEAD extra", "extra"),
         ("status --untracked-files=typo", "typo"), ("-C README.md status", "README.md"), ("status -- nosuch", "nosuch"), ("log nosuch", "nosuch"), ("log -- nosuch", "nosuch"), ("log main..nosuch", "nosuch"), ("show nosuch", "nosuch"), ("show HEAD:nosuch", "nosuch"), ("diff nosuch", "nosuch"), ("diff -- nosuch", "nosuch"), ("diff-stat HEAD -- nosuch", "nosuch"),
         ("changed-files nosuch HEAD", "nosuch"), ("refs refs/nosuch", "nosuch"), ("merge-base main nosuch", "nosuch"), ("merge-base main", "merge-base"), ("merge-tree main", "merge-tree"), ("merge-tree nosuch main", "nosuch"), ("add nosuch", "nosuch"), ("add", "nothing is named"),
-        ("commit", "-m"), ("commit -F", "-F"), ("commit -F nosuch", "nosuch"), ("commit -F src", "src"), ("commit -m x -F README.md", "-F"), ("init a b", "b"), ("init -b a..b x", "a..b"), ("init README.md", "README.md"), ("init --shared x", "--shared"), ("rev-parse HEAD:x", "HEAD:x"), ("rev-parse --show-prefix", "--show-prefix"), ("nosuch", "nosuch"), ("status extra", "extra"), ("log -n x", "x"), ("log -n", "-n"), ("status -uno -uall", "-uall"), ("diff --cached --staged", "--staged"), ("add -A --all", "--all"), ("commit --amend --amend -m x", "--amend"), ("-C nosuch status", "nosuch"),
+        ("commit", "-m"), ("commit -F", "-F"), ("commit -F nosuch", "nosuch"), ("commit -F src", "src"), ("commit -m x -F README.md", "-F"), ("init a b", "b"), ("init -b a..b x", "a..b"), ("init README.md", "README.md"), ("init --shared x", "--shared"), ("rev-parse --short=x HEAD", "--short"), ("diff --stat --name-only", "--name-only"), ("nosuch", "nosuch"), ("status extra", "extra"), ("log -n x", "x"), ("log -n", "-n"), ("status -uno -uall", "-uall"), ("diff --cached --staged", "--staged"), ("add -A --all", "--all"), ("commit --amend --amend -m x", "--amend"), ("-C nosuch status", "nosuch"),
         ("log --limit", "--limit"), ("log --limit=", "--limit"), ("log --limit bad", "bad"), ("log --limit=-1", "--limit"), ("log -n 5 --limit=5", "--limit"), ("log --limit 5 -n 5", "-n"),
         ("diff --stat --stat", "--stat"), ("diff --stat=1", "--stat"), ("diff-stat --stat", "--stat"), ("diff --stat --cached HEAD", "--cached"),
         ("torture-check --only 99", "checks"), ("help nosuch", "nosuch"), ("", "no command"), ("call log", "call")] {

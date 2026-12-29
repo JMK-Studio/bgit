@@ -21,6 +21,15 @@ q; q ''; q 'a b'
 while IFS= read -r line; do q $line; done <<'END'
 --show-toplevel --git-dir --absolute-git-dir --git-common-dir --is-inside-work-tree --is-bare-repository
 --is-bare-repository --is-inside-work-tree
+--show-prefix --show-cdup --is-inside-git-dir
+--path-format=absolute --git-dir --git-common-dir --git-path HEAD
+--git-path index --git-path objects/pack --git-path refs/heads/main --git-path logs/HEAD --git-path hooks/pre-commit
+--git-path config --git-path config.worktree --git-path refs/bisect/good --git-path info/sparse-checkout
+--git-path HEAD --path-format=absolute --git-path HEAD
+--verify HEAD:a
+--verify -q HEAD:missing
+@{u}
+--verify -q @{u}
 --git-dir
 --git-common-dir HEAD
 HEAD main nope a
@@ -78,6 +87,20 @@ fn at_question(a: str, b: str) -> str {
     last
 }
 
+/// Compare both streams separately when Git writes a revision before reporting an error.
+const REVISIONS: str = r#"T=$1; cd n
+q() { echo "== $*"; c=0; "$T" rev-parse "$@" >../out 2>../err || c=$?; cat ../out; echo "= $c"; cat ../err; }
+q HEAD:a HEAD:d HEAD:d/ HEAD: ann:d/f HEAD~1:a
+q --short HEAD:a; q --symbolic-full-name HEAD:a; q HEAD:missing; q bad:a
+git config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+git config branch.main.remote origin; git config branch.main.merge refs/heads/main
+q '@{u}'; q --abbrev-ref '@{u}'; q --symbolic-full-name '@{u}'; q --short '@{u}'; q '@{u}:a'
+git config branch.main.merge refs/heads/gone; q '@{u}'; q --verify -q '@{u}'
+git config --unset branch.main.merge; git config --unset branch.main.remote; git config --unset remote.origin.fetch
+cd d; q HEAD:./f HEAD:../a HEAD:./; q HEAD:f
+for hooks in custom ./custom d/hooks "$PWD/hooks"; do git config core.hooksPath "$hooks"; q --git-path hooks --git-path hooks/pre-commit --path-format=absolute --git-path hooks/pre-commit; done
+git config --unset core.hooksPath"#
+
 /// 17,000 packed objects ask for 8 digits; short ids collide, also between packs and loose objects, and with a multi-pack-index.
 const CROWD: str = r#"git init -q -b main big; cd big; { i=0; while [ $i -lt 170 ]; do j=0; while [ $j -lt 100 ]; do echo blob; s="$i-$j"; echo "data ${#s}"; echo "$s"; j=$((j+1)); done; i=$((i+1)); done; } | git fast-import --quiet
 git commit -q --allow-empty -m 1; echo loose > a; git add a; git commit -qm 2; i=0; while [ $i -lt 40 ]; do echo "l$i"; i=$((i+1)); done > l; split -l 1 l l_; git add .; git commit -qm 3; git cat-file --batch-all-objects --batch-check='%(objectname)' > ../ids"#
@@ -112,13 +135,14 @@ test "$(cat race/$r.* | grep -c '^Initialized')" -le 1; for i in 1 2 3 4 5 6 7 8
 fn plumbing(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Process } fails { bgit.cli.lab.Broken } {
     let _ = bgit.cli.lab.sh(l, PLACES, [])?
     let asked = asked_same(l, ASK, "rev-parse")? + asked_same(l, TUNED, "rev-parse with settings")?
+    asked += asked_same(l, REVISIONS, "tree paths, upstream and hooks")?
     let _ = bgit.cli.lab.sh(l, CROWD, [])?
     asked += asked_same(l, DIGITS, "short ids")?
     let _ = bgit.cli.lab.sh(l, "git -C big repack -q -d; git -C big multi-pack-index write 2>/dev/null", [])?
     asked += asked_same(l, DIGITS, "short ids with a multi-pack-index")?
     // What bgit does not read ends with 2 and prints nothing, so that the caller can ask git.
     let left: u64 = 0
-    for line in ["HEAD:a", "@{u}", "HEAD@{1}", "main..topic", "^HEAD", "HEAD^@", "HEAD^{/x}", "HEAD --", "--show-prefix", "--show-cdup", "--git-path x", "--all", "--short=x HEAD", "--abbrev-ref=loose HEAD", "--path-format=absolute --git-dir", "HEAD HEAD:a", "ann-0-g0123456", "a --git-dir", "*"] {
+    for line in [":a", "@{2}", "HEAD@{1}", "main..topic", "^HEAD", "HEAD^@", "HEAD^{/x}", "HEAD --", "--git-path=HEAD", "--all", "--short=x HEAD", "--abbrev-ref=loose HEAD", "--path-format=relative --git-dir", "HEAD :a", "ann-0-g0123456", "a --git-dir", "*"] {
         let all: Vec<str> = ["rev-parse"]
         for w in line.split(" ") { all.push(w.clone()) }
         let (code, out, wrong) = bgit.cli.lab.tool(l, "n", all)?

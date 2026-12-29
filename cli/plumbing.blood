@@ -51,7 +51,7 @@ enum Value { Text { s: str }, Truth { v: bool }, Nothing }
 struct Answer { arg: str, value: Value }
 
 /// What `rev-parse` has read of its line so far.
-struct Parse { answers: Vec<Answer>, warnings: Vec<str>, verify: bool, quiet: bool, abbrev: bool, symbolic: bool, digits: Option<Option<u64>>, revs: Vec<(str, bgit.Found)>, files: bool }
+struct Parse { absolute: bool = false, answers: Vec<Answer>, warnings: Vec<str>, verify: bool, quiet: bool, abbrev: bool, symbolic: bool, digits: Option<Option<u64>>, revs: Vec<(str, bgit.Found)>, files: bool }
 
 fn Parse.say(mut p: Parse, arg: str, s: str) { p.answers.push(Answer { arg: arg.clone(), value: .Text(s.clone()) }) }
 
@@ -136,9 +136,61 @@ fn shown(mut r: bgit.Repo, mut p: Parse, word: str, f: bgit.Found) needs { std.s
     p.say(word, r.short_id(f.oid, least)?)
 }
 
+/// Git names a subfolder with a final slash, and prints one ../ per component going back.
+fn directions(at: bgit.Where, here: str) -> (str, str) {
+    let .Some(top) = at.top else { return ("", "") }
+    if top == here { return ("", "") }
+    let below: str = here[if top == "/" { 1 } else { top.len() + 1 }..].clone()
+    let up: str = ""
+    for _ in below.split("/") { up.push("../") }
+    ("$below/", up)
+}
+
+/// Shared paths of a linked worktree, with the per-worktree exceptions inside shared folders.
+fn shared_path(path: str) -> bool {
+    let name: str = if path.ends_with(".lock") { path[..path.len() - 5].clone() } else { path.clone() }
+    if name == "logs/HEAD" || name == "info/sparse-checkout" { return false }
+    for local in ["refs/bisect", "refs/worktree", "refs/rewritten"] {
+        if bgit.util.inside(name, local) || bgit.util.inside(name, "logs/$local") { return false }
+    }
+    for dir in ["branches", "common", "hooks", "info", "logs", "objects", "refs", "remotes", "rr-cache", "svn", "worktrees"] {
+        if bgit.util.inside(name, dir) { return true }
+    }
+    name == "config" || name == "gc.pid" || name == "packed-refs" || name == "shallow"
+}
+
+fn git_path(r: bgit.Repo, at: bgit.Where, here: str, up: str, path: str, absolute: bool) -> str needs { std.sys.Env, std.sys.Fs } fails { bgit.GitError } {
+    let folder = if r.place.gitdir != r.place.common && shared_path(path) { r.place.common.clone() }
+        else if at.inside && !at.common_dir.starts_with("/") { at.common_dir.clone() }
+        else { at.git_dir.clone() }
+    let value = if folder == "." { path.clone() } else { "$folder/$path" }
+    if bgit.util.inside(path, "hooks") {
+        parameters()?
+        let u = user()?
+        if r.setting(u, "core.hookspath")? is .Some(setting) {
+            let hooks = bgit.ident.path_of(u, setting)
+            value = "$hooks${path[5..]}"
+            if value.starts_with("./") { value = value[2..].clone() }
+            if !value.starts_with("/") {
+                let (prefix, _) = directions(at, here)
+                let from = prefix.split("/")
+                let to = value.split("/")
+                let i: u64 = 0
+                while i < from.len() && from[i] != "" && i < to.len() && from[i] == to[i] { i += 1 }
+                let rest: str = up[i * 3..].clone()
+                value = "$rest${std.text.join(to.slice(i, to.len()), "/")}"
+                if value == "" { value = "./" }
+            }
+        }
+    }
+    if !absolute { return value }
+    bgit.util.norm(if value.starts_with("/") { value } else { "$here/$value" })
+}
+
 /// One flag; what git dies of, when it does.
-fn flagged(r: bgit.Repo, a: Args, mut p: Parse, w: str) -> str needs { std.sys.Fs } fails { bgit.GitError } {
+fn flagged(r: bgit.Repo, a: Args, mut p: Parse, w: str) -> str needs { std.sys.Env, std.sys.Fs } fails { bgit.GitError } {
     match w {
+        "--path-format=absolute" => { p.absolute = true },
         "--verify" => { p.verify = true },
         "--quiet" => { p.quiet = true },
         "--abbrev-ref" => { p.abbrev = true },
@@ -151,17 +203,42 @@ fn flagged(r: bgit.Repo, a: Args, mut p: Parse, w: str) -> str needs { std.sys.F
                 return ""
             }
             let at = r.whereabouts(a.dir)?
+            let here = bgit.disk.followed(a.dir)
+            let (prefix, up) = directions(at, here)
+            if w.starts_with("--git-path=") {
+                let path: str = w[11..].clone()
+                p.say("--git-path $path", git_path(r, at, here, up, path, p.absolute)?)
+                return ""
+            }
             match w {
+                "--show-prefix" => p.say(w, prefix),
+                "--show-cdup" => { if at.inside { p.say(w, up) } else { p.answers.push(Answer { arg: w.clone(), value: .Nothing }) } },
+                "--is-inside-git-dir" => p.answers.push(Answer { arg: w.clone(), value: .Truth(bgit.util.inside(here, at.gitdir)) }),
                 "--show-toplevel" => { let .Some(top) = at.top else { return NO_TOP }; p.say(w, top) },
-                "--git-dir" => p.say(w, at.git_dir),
+                "--git-dir" => p.say(w, if p.absolute { at.gitdir } else { at.git_dir }),
                 "--absolute-git-dir" => p.say(w, at.gitdir),
-                "--git-common-dir" => p.say(w, at.common_dir),
+                "--git-common-dir" => p.say(w, if p.absolute { r.place.common } else { at.common_dir }),
                 "--is-inside-work-tree" => p.answers.push(Answer { arg: w.clone(), value: .Truth(at.inside) }),
                 _ => p.answers.push(Answer { arg: w.clone(), value: .Truth(at.bare) }),
             }
         },
     }
     ""
+}
+
+/// Diagnose a failed tree lookup after --verify has had its chance to suppress the diagnostic.
+fn missing_path(mut r: bgit.Repo, here: str, word: str) -> str needs { std.sys.Fs } fails { bgit.GitError } {
+    let cut = word.find(":") ?? word.len()
+    let name: str = word[..cut].clone()
+    let path: str = word[cut + 1..].clone()
+    if r.object(name)? is .None { return "invalid object name '$name'." }
+    let root = if r.place.top == "" { here } else { r.place.top }
+    if !bgit.util.inside(bgit.util.norm(path), "..") && bgit.disk.look("$root/$path") is .Some(_) { return "path '$path' exists on disk, but not in '$name'" }
+    let (prefix, _) = directions(r.whereabouts(here)?, here)
+    if prefix != "" && r.object("$name:$prefix$path")? is .Some(_) {
+        return "path '$prefix$path' exists, but not '$path'\nhint: Did you mean '$name:$prefix$path' aka '$name:./$path'?"
+    }
+    "path '$path' does not exist in '$name'"
 }
 
 fn rev_parse(a: Args) -> Output needs { std.sys.Env, std.sys.Fs } fails { bgit.GitError } {
@@ -191,7 +268,27 @@ fn rev_parse(a: Args) -> Output needs { std.sys.Env, std.sys.Fs } fails { bgit.G
             if !there { return told(a, p, "$w: no such path in the working tree.\nUse 'git <command> -- <path>...' to specify paths that do not exist locally.", 128) }
             continue
         }
-        if r.object(w)? is .Some(f) {
+        let query = w.clone()
+        let cut = w.find(":") ?? w.len()
+        if cut < w.len() {
+            let path: str = w[cut + 1..].clone()
+            if path.starts_with("./") || path.starts_with("../") {
+                let at = r.whereabouts(here)?
+                if !at.inside { return told(a, p, "relative path syntax can't be used outside working tree", 128) }
+                let (prefix, _) = directions(at, here)
+                let relative = bgit.util.norm("$prefix$path")
+                if relative == ".." || relative.starts_with("../") { return told(a, p, "'$path' is outside repository at '${r.place.top}'", 128) }
+                query = "${w[..cut]}:${if relative == "." { "" } else { relative }}"
+            }
+        }
+        let found: Option<bgit.Found> = r.object(query) catch {
+            bgit.GitError { code, message } => {
+                if code != .NotFound { fail bgit.GitError { code, message } }
+                if !p.quiet { return told(a, p, message, 128) }
+                .None
+            }
+        }
+        if found is .Some(f) {
             if f.doubtful is .Some(name) { if !p.quiet && wary(r)? { p.warnings.push("warning: refname '$name' is ambiguous.") } }
             if p.verify { p.revs.push((w.clone(), f)) } else { shown(mut r, mut p, w, f)? }
             continue
@@ -199,6 +296,7 @@ fn rev_parse(a: Args) -> Output needs { std.sys.Env, std.sys.Fs } fails { bgit.G
         if p.verify { return told(a, p, NOT_ONE, if p.quiet { 1 } else { 128 }) }
         // Not a revision, but it may be a file: then git prints its name, and all that follow have to be files.
         p.say(w, w)
+        if !there && query.contains(":") { return told(a, p, missing_path(mut r, here, query)?, 128) }
         if !there { return told(a, p, "ambiguous argument '$w': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'", 128) }
         p.files = true
     }

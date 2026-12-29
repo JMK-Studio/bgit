@@ -303,7 +303,7 @@ fn hunt(mut t: Tree, mut h: Hunt, ix: bgit.index.Index, dir: str, lo: u64, hi: u
         if e.kind is .Other { continue }
         let leaf = e.name.clone()
         if t.conf.unicode && !std.bytes.is_ascii(leaf) {
-            let .Some(one) = bgit.nfc.compose(leaf) else { fail bgit.unsupported("a file name in the checkout is decomposed Unicode outside the Latin letters") }
+            let .Some(one) = bgit.nfc.compose(leaf) else { fail bgit.unsupported("a file name needs Unicode composition outside the supported Latin, kana and Hangul forms") }
             leaf = one
         }
         let path = bgit.util.join(dir, leaf)
