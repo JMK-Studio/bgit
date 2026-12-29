@@ -306,7 +306,7 @@ fn failed(list: Vec<str>, code: bgit.Code, message: str) -> (Output, str) {
 pub fn run(list: Vec<str>) -> (Output, str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, bgit.System } {
     let from = std.perf.now_ns()
     try {
-        let a = parse(list)?
+        let a = parse_cli(list)?
         if a.words.len() == 0 { fail bgit.bad_args("there is no command; bgit --help names them") }
         (act(a, from)?, "")
     } catch { bgit.GitError { code, message } => failed(list, code, message) }
@@ -318,7 +318,7 @@ pub fn main() -> u8 {
         let span = btelemetry.begin("bgit", label(list))
         let (out, wrong) = if named(list) == "torture-check" {
             try {
-                let a = parse(list)?
+                let a = parse_cli(list)?
                 if a.words[0] == "torture-check" { words(a, 0, 0)?; (bgit.cli.torture.run(a)?, "") }
                 else { (act(a, std.perf.now_ns())?, "") }
             } catch { bgit.GitError { code, message } => failed(list, code, message) }

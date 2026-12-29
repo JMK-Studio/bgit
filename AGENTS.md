@@ -48,6 +48,7 @@ The public API and every difference from Git stand in [README.md](README.md). Ch
 - Every file of the Git folder is opened through `bgit.disk`, and every file of the checkout through `bsafe.pinned`. One exception:
   a name with a backslash, which `bsafe` does not open, is read by `bgit.disk.checkout_read` after the fence has judged the name.
 - Whatever gives file content away or stages it asks `barred` first.
+- Both CLI entry paths use `parse_cli`. With `BGIT_LOCK_FENCE=1`, refuse the `--no-fence` flag before dispatch (exit 3).
 - **A write is all or nothing.** Take the lock, ask everything that could refuse, write every file under another name, `settle`
   (sync all, then rename the objects), `land` the lock last. A failure calls `abandon` and `drop`. A lock that exists is an error:
   never wait for it and never remove it. Verify changed blobs before building a commit. Lock the worktree's HEAD as well as

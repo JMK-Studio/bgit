@@ -18,6 +18,10 @@ blood build --release -o ./bgit
 
 Every command takes `-C <dir>`, `--json`, `--no-fence` and `--help`. Paths stand behind `--`; `add` also takes them without it.
 
+Set `BGIT_LOCK_FENCE=1` in the environment to disable `--no-fence` for every CLI command. The flag then returns
+`refused` (exit 3) before bgit opens a repository or reads a commit message. With the variable unset or set to
+`0`, the flag works as usual. The setting applies only to the CLI.
+
 | Command | Answers like |
 |---|---|
 | `status [-uno\|-unormal\|-uall]` | `git status --porcelain --branch --no-renames` |
@@ -55,7 +59,7 @@ quoted patterns, `.gitignore`, the executable bit, symbolic links, line ends and
 fails, nothing is staged and no object stays behind.
 
 - A secret file, or one with a second hard link, is refused when you name it (exit code 3). When a folder, a pattern, `-A` or `-u`
-  meets it, it is left out and listed as `withheld`. `--no-fence` stages it.
+  meets it, it is left out and listed as `withheld`. With the fence unlocked, `--no-fence` stages it.
 - No filter runs. A file with a `filter` attribute, such as Git LFS, is refused or withheld in the same way (exit code 4).
 
 ### `commit`
@@ -70,7 +74,7 @@ fails, nothing is staged and no object stays behind.
   to `-C`, links are followed, and `commit.cleanup` counts as with Git. `-F` stands once and not together with `-m`. Those two, a
   file that cannot be read and an empty message end with exit code 2. The text goes into the repository, so the fence counts as it
   does for `add`: a file that looks like a secret, a link to one and a second hard link are refused (exit code 3) without
-  `--no-fence`. A message that is not UTF-8 is `unsupported` (exit code 4).
+  `--no-fence`. The lock also applies to `-F`. A message that is not UTF-8 is `unsupported` (exit code 4).
 - **There is no push**, so there is no force-push.
 - An empty commit needs `--allow-empty`. Paths in dispute and an unfinished cherry-pick or revert always stop a commit (exit code 3).
   Use `bgit add` to stage a resolution. It uses binary search to find the affected stages even in a large merge.
@@ -234,8 +238,8 @@ reads them until the next merge of the same `Repo`. Two merge bases or more are 
 - Any object whose SHA-1 is not its id, and any broken delta, pack, index or tree. A broken commit-graph or multi-pack-index
   counts as absent, because both only save time.
 - The content of secret files (the names in `bsafe`: environment files, keys, credentials) and of files with a second hard link.
-  `status` and `changed-files` name such a file. `diff` lists it under `withheld`. `show` refuses it. `--no-fence` or
-  `fence: .None` opens the fence.
+  `status` and `changed-files` name such a file. `diff` lists it under `withheld`. `show` refuses it. Unless `BGIT_LOCK_FENCE=1`, `--no-fence`
+  opens the fence. Library callers can use `fence: .None`.
 - A merge of two commits without a common ancestor (`refused`, exit code 3; Git ends with 128).
   `merge-tree --allow-unrelated-histories` and `merge_tree_unrelated` merge them over an empty tree.
 - To write through a link: a folder of objects, refs or logs that is a link, a log with a second hard link, a path of `add` behind

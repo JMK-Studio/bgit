@@ -259,6 +259,19 @@ sort -u ../codes | tr '\n' ' '"#, [])?
 // ---- 20: the fence of add ---------------------------------------------------------------------------------------------------------------
 
 fn fenced_add(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Process } fails { bgit.cli.lab.Broken } {
+    let _ = bgit.cli.lab.sh(l, r#"git init -q -b main locked; cd locked
+echo base > tracked; git add tracked; git commit -qm base
+echo fixture > .env; echo message > secret.key"#, [])?
+    for args in ["add .env", "commit -F secret.key", "show HEAD:tracked", "diff"] {
+        if args.starts_with("commit") {
+            let _ = bgit.cli.lab.sh(l, "cd locked; echo change >> tracked; git add tracked", [])?
+        }
+        let snapshot = bgit.cli.lab.sums(l, "locked")?
+        let (rc, text, err) = bgit.cli.lab.shell(l, r#"cd locked; BGIT_LOCK_FENCE=1 "$BGIT" --no-fence "$@""#, args.split(" "))?
+        need(rc == 3 && text == "" && err.trim() == "bgit: refused: --no-fence is disabled because BGIT_LOCK_FENCE=1", "locked $args returned $rc or unexpected output")?
+        need(bgit.cli.lab.sums(l, "locked")? == snapshot, "locked $args changed the repository")?
+    }
+    let _ = bgit.cli.lab.sh(l, r#"cd locked; BGIT_LOCK_FENCE=0 "$BGIT" --no-fence add .env; git ls-files --error-unmatch .env; git fsck --full --strict"#, [])?
     let _ = bgit.cli.lab.sh(l, r#"mkdir out; echo SECRET > out/s; git init -q -b main w; cd w; mkdir d; echo 1 > a; echo SECRET-old > old.pem; git add .; git commit -qm a
 for f in .env d/.env.local id_rsa d/key.pem credentials.json; do echo SECRET > "$f"; done; ln ../out/s hard; echo x >> a; echo n > n; echo SECRET-new >> old.pem; ln -s ../out/s link"#, [])?
     let secrets: Vec<str> = [".env", "d/.env.local", "id_rsa", "d/key.pem", "hard", "old.pem"]
@@ -280,7 +293,7 @@ for f in .env d/.env.local id_rsa d/key.pem credentials.json; do echo SECRET > "
     for s in secrets { need(json.contains("\"path\":\"$s\""), "$s is not among the withheld: $json")? }
     let (code, _, wrong) = bgit.cli.lab.tool(l, "w", ["--no-fence", "add", ".env", "hard"])?
     need(code == 0 && bgit.cli.lab.sh(l, "cd w; git show :.env", [])? == "SECRET\n", "--no-fence add .env ends with $code: $wrong")?
-    "${secrets.len()} secrets refused by name with nothing staged, left out by folder and pattern, and in no object; --no-fence takes them"
+    "${secrets.len()} secrets refused by name with nothing staged, left out by folder and pattern, and in no object; BGIT_LOCK_FENCE=1 refused add, commit -F, show and diff with exit 3 and no changes"
 }
 
 // ---- 21: refusals -------------------------------------------------------------------------------------------------------------------------

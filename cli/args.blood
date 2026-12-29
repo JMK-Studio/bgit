@@ -30,6 +30,7 @@ Usage: bgit [-C <dir>] [--json] [--no-fence] <command> [arguments] [-- <path>...
   -C <dir>     work on the repository around <dir>
   --json       one JSON object on standard output, also for an error: {\"error\":{\"code\",\"message\"}}
   --no-fence   also read or stage files that look like secrets (.env, keys, credentials)
+  BGIT_LOCK_FENCE=1 disables --no-fence on every command (exit 3).
 
 Worktrees: use bsap, not git worktree. bsap create <repo> <dest> --branch <name>; bsap list <repo>;
 bsap remove <worktree>. bgit works inside the worktrees that bsap or git made.
@@ -257,7 +258,16 @@ pub fn named(list: Vec<str>) -> str {
 
 fn number(value: str, flag: str) -> u64 fails { bgit.GitError } { bgit.util.decimal(value) ?? fail bgit.bad_args("$flag needs a number, not \"$value\"") }
 
+// Both CLI entry paths use the environment. The in-process fixture parser stays deterministic.
+fn parse_cli(list: Vec<str>) -> Args needs { std.sys.Env } fails { bgit.GitError } {
+    parse_flags(list, (std.sys.Env.var("BGIT_LOCK_FENCE") ?? "") == "1")?
+}
+
 pub fn parse(list: Vec<str>) -> Args fails { bgit.GitError } {
+    parse_flags(list, false)?
+}
+
+fn parse_flags(list: Vec<str>, lock_fence: bool) -> Args fails { bgit.GitError } {
     let a = Args { dir: ".", json: false, fence: true, cached: false, all: false, unrelated: false, untracked: .Folders, limit: 50, only: 0, seed: 1, rounds: 4, words: [], paths: [],
         update: false, force: false, dry: false, verbose: false, quiet: false, amend: false, no_edit: false, allow_empty: false, unsigned: false, messages: [], file: .None, author: .None, date: .None }
     let cmd = named(list)
@@ -290,7 +300,10 @@ pub fn parse(list: Vec<str>) -> Args fails { bgit.GitError } {
         match flag {
             "-C" => { if value.len() == 0 { fail bgit.bad_args("-C needs a folder") }; a.dir = value }
             "--json" => { a.json = true }
-            "--no-fence" => { a.fence = false }
+            "--no-fence" => {
+                if lock_fence { fail bgit.refused("--no-fence is disabled because BGIT_LOCK_FENCE=1") }
+                a.fence = false
+            }
             "--cached" => { a.cached = true }
             "--all" => { a.all = true }
             "--allow-unrelated-histories" => { a.unrelated = true }
@@ -330,6 +343,18 @@ pub fn parse(list: Vec<str>) -> Args fails { bgit.GitError } {
 }
 
 priv fn refusal(list: Vec<str>) -> str { try { let _ = parse(list)?; "" } catch { bgit.GitError { code, message } => if code == .BadArgs { message } else { "another code" } } }
+
+test "a locked fence rejects the flag before dispatch and preserves literal arguments" {
+    for line in ["--no-fence add .env", "--no-fence commit -F secret.key", "show --no-fence HEAD:file", "diff --no-fence", "torture-check --no-fence"] {
+        let args = line.split(" ")
+        assert try { let _ = parse_flags(args, true)?; false } catch {
+            bgit.GitError { code, message } => exit_code(code) == 3 && message == "--no-fence is disabled because BGIT_LOCK_FENCE=1"
+        }
+        assert !parse_flags(args, false)?.fence
+    }
+    assert parse_flags(["add", "--", "--no-fence"], true)?.fence
+    assert parse_flags(["commit", "-m", "--no-fence"], true)?.fence
+}
 
 test "each command has its own flags" {
     let a = parse(["-C", "x", "--json", "log", "-n", "5", "main", "--", "p"])?
