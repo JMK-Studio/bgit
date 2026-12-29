@@ -93,8 +93,11 @@ counts for what follows it. It works in checkouts, their subfolders, linked work
   `--is-inside-git-dir`, `--show-prefix`, `--show-cdup`, `--abbrev-ref`, `--symbolic-full-name`, `--short`, `--short=<n>`, `--verify`, `-q`.
 - `--path-format=absolute` applies to the Git directories and paths that follow. Repeat `--git-path <path>` to locate several
   files. In linked worktrees, `index` and `logs/HEAD` are local and `objects` is shared. Hook paths honor `core.hooksPath`.
+  Absolute paths resolve links through the last existing component, even when the hook is missing. In the Git directory
+  itself, `--git-path ''` prints `./`. With absolute formatting there, the empty path gives exit 128.
 - `@{u}` or `@{upstream}` names the current branch's upstream. Use `HEAD:src/app.blood` for a blob id, `HEAD:src` for a tree
-  or `HEAD:` for the root tree. Paths start at the checkout root unless they start with `./` or `../`.
+  or `HEAD:` for the root tree. Paths start at the checkout root unless they start with `./` or `../`. A final slash requires a tree.
+  A range can start with a tree path, so bgit leaves ambiguous double dots such as `HEAD:..HEAD` and `HEAD:a..b` to Git.
 - Revisions: a full or short id, a ref, `HEAD`, `@`, with `~<n>`, `^<n>`, `^{commit}`, `^{tree}`, `^{blob}`, `^{tag}`, `^{object}` and `^{}`
   behind it. An annotated tag gives its own id; `v1^{}` gives the commit.
 - `--short` gives 7 digits, more in a repository with 16,384 packed objects or more, and more where another object starts with the same

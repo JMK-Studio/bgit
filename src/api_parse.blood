@@ -44,12 +44,17 @@ pub fn Repo.whereabouts(r: Repo, path: str) -> Where needs { std.sys.Fs } fails 
     Where { top: .Some(p.top.clone()), gitdir: p.gitdir.clone(), git_dir: own, common_dir: "$up.git", inside: true, bare: false }
 }
 
-/// Only the part before the first colon is revision syntax. A path may itself contain a colon or pattern characters.
+/// A range can start with a tree path. Leave ambiguous double dots to Git, except for parent steps in a relative path.
 pub fn readable(rev: str) fails { GitError } {
     let no = bad_args("\"$rev\" has a form that bgit does not read (ranges, index entries, reflogs and patterns are git's)")
     let cut = rev.find(":") ?? rev.len()
     if cut > 1024 || (cut == 0 && rev.len() > 0) || rev.starts_with("^") || rev.starts_with("-") { fail no }
     let name: str = rev[..cut].clone()
+    if cut < rev.len() && rev[cut + 1..].contains("..") {
+        let path: str = rev[cut + 1..].clone()
+        if !path.starts_with("./") && !path.starts_with("../") { fail no }
+        for part in path.split("/") { if part != ".." && part.contains("..") { fail no } }
+    }
     if name == "@{u}" || name == "@{upstream}" { return }
     for part in ["..", "@{", "^@", "^!", "^-", "^{/", "*", "?", "[", "\\"] { if name.contains(part) { fail no } }
 }

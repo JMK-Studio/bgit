@@ -159,6 +159,19 @@ fn shared_path(path: str) -> bool {
     name == "config" || name == "gc.pid" || name == "packed-refs" || name == "shallow"
 }
 
+/// A hook need not exist. Resolve the longest existing prefix before normalizing the remaining components.
+fn absolute_path(path: str) -> str needs { std.sys.Fs } {
+    let end = path.len()
+    while end > 0 {
+        let prefix: str = path[..end].clone()
+        let real = std.sys.Fs.resolve(prefix) catch {
+            std.sys.IoError { .. } => { end = bgit.util.dir(prefix).len(); continue }
+        }
+        return bgit.util.norm("$real${path[end..]}")
+    }
+    bgit.util.norm(path)
+}
+
 fn git_path(r: bgit.Repo, at: bgit.Where, here: str, up: str, path: str, absolute: bool) -> str needs { std.sys.Env, std.sys.Fs } fails { bgit.GitError } {
     let folder = if r.place.gitdir != r.place.common && shared_path(path) { r.place.common.clone() }
         else if at.inside && !at.common_dir.starts_with("/") { at.common_dir.clone() }
@@ -183,8 +196,8 @@ fn git_path(r: bgit.Repo, at: bgit.Where, here: str, up: str, path: str, absolut
             }
         }
     }
-    if !absolute { return value }
-    bgit.util.norm(if value.starts_with("/") { value } else { "$here/$value" })
+    if !absolute { return if value == "" { "./" } else { value } }
+    absolute_path(if value.starts_with("/") { value } else { "$here/$value" })
 }
 
 /// One flag; what git dies of, when it does.
@@ -207,6 +220,7 @@ fn flagged(r: bgit.Repo, a: Args, mut p: Parse, w: str) -> str needs { std.sys.E
             let (prefix, up) = directions(at, here)
             if w.starts_with("--git-path=") {
                 let path: str = w[11..].clone()
+                if p.absolute && path == "" && at.git_dir == "." { return "The empty string is not a valid path" }
                 p.say("--git-path $path", git_path(r, at, here, up, path, p.absolute)?)
                 return ""
             }
@@ -278,6 +292,8 @@ fn rev_parse(a: Args) -> Output needs { std.sys.Env, std.sys.Fs } fails { bgit.G
                 let (prefix, _) = directions(at, here)
                 let relative = bgit.util.norm("$prefix$path")
                 if relative == ".." || relative.starts_with("../") { return told(a, p, "'$path' is outside repository at '${r.place.top}'", 128) }
+                // A trailing slash requires a tree. The empty path already names the root tree.
+                if relative != "." && path.ends_with("/") { relative.push("/") }
                 query = "${w[..cut]}:${if relative == "." { "" } else { relative }}"
             }
         }
