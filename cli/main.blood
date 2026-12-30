@@ -8,6 +8,8 @@ pub struct Output {
     pub code: u8
     /// What goes to standard error beside an answer: a warning, or the words with which git gives up.
     pub note: str = ""
+    /// The question was fine and the answer is no: an absent setting, for example. Telemetry must not count it as an error.
+    pub missed: bool = false
 }
 
 /// The two sides that `diff` and its like compare.
@@ -95,7 +97,8 @@ fn answer(mut r: bgit.Repo, a: Args, style: StatusStyle) -> Output needs { std.s
     let cmd = a.words[0].clone()
     if cmd == "branch" {
         words(a, 0, 0)?
-        if !a.has("--show-current") { fail bgit.bad_args("branch needs --show-current") }
+        if !a.has("--show-current") { fail bgit.bad_args("branch needs --show-current or --prune-merged") }
+        if a.dry || !(a.base is .None) { fail bgit.bad_args("--base and --dry-run go with --prune-merged") }
         let branch = r.current_branch()?
         if a.json {
             w.open('{'); w.key("branch")
@@ -141,38 +144,17 @@ fn answer(mut r: bgit.Repo, a: Args, style: StatusStyle) -> Output needs { std.s
             else { bgit.render.status_lines(s, f, mut out) }
         }
     } else if cmd == "log" {
-        words(a, 0, 2)?
-        let o = bgit.LogOptions { paths: a.paths.clone(), limit: a.limit }
-        match range(a)? {
-            .Since { rev } => { o.tip = rev }
-            .Between { from, to } => {
-                o.tip = to
-                if a.words.len() == 3 { o.second = .Some(from) } else { o.base = .Some(from) }
-            }
-            .Fork { from, to } => { o.tip = to; o.second = .Some(from); o.symmetric = true }
-            _ => {}
-        }
-        let l = r.log(o)?
-        if a.json { bgit.render.log_json(l, mut w) }
-        else if a.oneline {
-            let ids = r.log_ids(l)?
-            for i in 0..ids.len() { out.push_str("${ids[i]} ${l.commits[i].subject}\n") }
-        } else if style.cli || a.format is .Some(_) {
-            let ids = r.log_ids(l)?
-            for i in 0..l.commits.len() {
-                let c = l.commits[i]
-                if i > 0 && a.format is .None { out.push_byte('\n') }
-                bgit.render.pretty(c.oid, ids[i], c.parents, r.commit_text(c.oid)?, a.format, mut out)?
-            }
-        } else { bgit.render.log_text(l, mut out) }
+        log(mut r, a, style.cli, mut w, mut out)?
     } else if cmd == "show" {
         words(a, 0, 1)?
         let what: str = if a.words.len() > 1 { a.words[1].clone() } else { "HEAD" }
         let at = what.find(":") ?? what.len()
         if at < what.len() {
             let f = r.show_file(if at == 0 { "HEAD" } else { what[..at].clone() }, what[at + 1..].clone())?
+            if a.output is .Some(to) { return save(mut r, a, f, to)? }
             if a.json { bgit.render.file_json(f, mut w) } else { out.push_bytes(f.data) }
         } else {
+            if a.has("--output") || a.has("--force") || a.has("--allow-outside") { fail bgit.bad_args("-o, --force and --allow-outside go with one file: bgit show <rev>:<path> -o <file>") }
             let s = r.show_paths(what, a.paths, a.json && !a.has("--no-patch"))?
             if a.json {
                 let single = bgit.Range.Single { rev: s.oid.hex() }
@@ -188,7 +170,10 @@ fn answer(mut r: bgit.Repo, a: Args, style: StatusStyle) -> Output needs { std.s
         if a.json {
             w.open('{'); w.kb("clean", code == 0); w.kv("diagnostics", bgit.util.text(issues)); w.close('}')
         } else { out = move issues }
-    } else if cmd == "diff" {
+    } else if cmd == "diff" && (a.has("--hunk-index") || a.has("--by-symbol")) { return hunk_page(mut r, a)? }
+    else if cmd == "lane-diff" { return lane_diff(mut r, a)? }
+    else if cmd == "trial-merge" { return trial_merge(mut r, a)? }
+    else if cmd == "diff" {
         let d = r.patch_for(range(a)?, a.paths, style.cli && !a.json && !a.has("--full-index"))?
         if a.json { bgit.render.diff_json(d, mut w) } else { bgit.render.diff_text(d, mut out) }
     } else if cmd == "diff-stat" {
@@ -212,16 +197,21 @@ fn answer(mut r: bgit.Repo, a: Args, style: StatusStyle) -> Output needs { std.s
             if a.all { fail bgit.bad_args("--is-ancestor and --all exclude each other") }
             let yes = r.is_ancestor(a.words[1], a.words[2])?
             if a.json { w.open('{'); w.kb("is_ancestor", yes); w.close('}'); w.b.push_byte('\n') }
-            return Output { text: std.mem.take(mut w.b), code: if yes { 0 } else { 1 } }
+            return Output { text: std.mem.take(mut w.b), code: if yes { 0 } else { 1 }, missed: !yes }
         }
         let list = r.merge_bases(a.words[1], a.words[2])?
         if list.len() == 0 { code = 1 }
-        if a.json { bgit.render.bases_json(list, mut w) } else { if !a.all && list.len() > 1 { list.truncate(1) }; bgit.render.bases_text(list, mut out) }
+        if a.json { bgit.render.bases_json(list, mut w); w.b.push_byte(10); return Output { text: std.mem.take(mut w.b), code, missed: code == 1 } }
+        if !a.all && list.len() > 1 { list.truncate(1) }
+        bgit.render.bases_text(list, mut out)
+        return Output { text: out, code, missed: code == 1 }
     } else if cmd == "merge-tree" {
         words(a, 2, 3)?
         let m = if a.words.len() == 4 { r.merge_tree_over(a.words[1], a.words[2], a.words[3])? } else if a.unrelated { r.merge_tree_unrelated(a.words[1], a.words[2])? } else { r.merge_tree(a.words[1], a.words[2])? }
         if !m.is_clean() { code = 1 }
-        if a.json { bgit.render.merge_json(m, mut w) } else { bgit.render.merge_text(m, mut out) }
+        if a.json { bgit.render.merge_json(m, mut w); w.b.push_byte(10); return Output { text: std.mem.take(mut w.b), code, missed: code == 1 } }
+        bgit.render.merge_text(m, mut out)
+        return Output { text: out, code, missed: code == 1 }
     } else { fail bgit.bad_args("there is no command $cmd; see bgit --help") }
     if a.json { w.b.push_byte('\n'); return Output { text: std.mem.take(mut w.b), code } }
     Output { text: out, code }
@@ -267,9 +257,11 @@ fn checked(input: Args, settings: str) -> Output needs { std.sys.Env, std.sys.Fs
     if " diff diff-stat changed-files log show status ".contains(" ${a.words[0]} ") {
         select_paths(mut r, mut a)?
     }
+    if a.words[0] == "lane-diff" { a.separated = true; select_paths(mut r, mut a)? }
     if a.words[0] == "status" {
         for p in a.paths { if r.absent(p, [])? { fail bgit.not_found("$p names no file or folder here") } }
     }
+    if a.words[0] == "log" { check_deep(r, a)? }
     // The whole checkout is about to be compared.
     if a.paths.len() == 0 && (a.words[0] == "status" || (!a.cached && a.words.len() < 3 && !a.words[a.words.len() - 1].contains("..") && " diff diff-stat changed-files ".contains(" ${a.words[0]} "))) { r.look_ahead()? }
     let style = if a.words[0] == "status" { status_style(r, a)? }
@@ -452,6 +444,10 @@ fn act(a: Args, from: u64) -> Output needs { std.sys.Clock, std.sys.Env, std.sys
         },
         "add" => add(a, from)?,
         "commit" => commit(a, from)?,
+        "amend" => amend(a)?,
+        "reset" => reset(a)?,
+        "stash" => stash(a)?,
+        "branch" if a.has("--prune-merged") => prune(a)?,
         "init" => init(a, from)?,
         "rev-parse" => rev_parse(a)?,
         "call" => call(a)?,
@@ -524,6 +520,7 @@ pub fn main() -> u8 {
             out.code
         } catch { std.sys.IoError { path: _, kind } => if kind is .BrokenPipe { out.code } else { 4 } }
         // The one way out. It says nothing and cannot fail, so the answer and the exit code stay what they are.
+        if out.missed && code == out.code { btelemetry.set_outcome(mut span, .ExpectedMiss) }
         btelemetry.finish(span, code)
         code
     }

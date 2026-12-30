@@ -1,7 +1,7 @@
 namespace bgit.write
 
 // What bgit writes to a repository goes through here (`init` makes its two small text files itself): lock files that become the file they guard, loose objects,
-// and lines of a reflog. Each file is made under a name of its own (O_EXCL) and renamed into place, so a reader sees the old
+// lines of a reflog, and the files that `stash` and `show -o` put into the checkout. Each file is made under a name of its own (O_EXCL) and renamed into place, so a reader sees the old
 // content or the new one and never a part. No link is followed. Nothing here starts a program: neither git, nor a hook, nor
 // a filter.
 
@@ -15,6 +15,9 @@ fn create(path: str, mode: u32) -> std.os.Fd needs { std.sys.Fs } fails { std.sy
 
 /// Remove a file that bgit made itself. That it is gone already is no failure.
 pub fn discard(path: str) needs { std.sys.Fs } { try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { path: _, kind: _ } => return } }
+
+/// Remove a folder when nothing is in it. Says whether it is gone.
+pub fn hollow(path: str) -> bool needs { std.sys.Fs } { if !bgit.disk.is_dir(path) { return false }; try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { path: _, kind: _ } => false } }
 
 /// Make the folders of `rel` below `root`, one by one. A link or a file in the place of a folder is refused.
 pub fn folders(root: str, rel: str, what: str) needs { std.sys.Fs } fails { bgit.GitError } {
@@ -64,6 +67,29 @@ pub fn Lock.fill(l: Lock, b: [u8]) needs { std.sys.Fs } fails { bgit.GitError } 
 /// Replace the file and give the lock back. When this fails, the old file stands and the lock is still held.
 pub fn Lock.land(l: Lock) needs { std.sys.Fs } fails { bgit.GitError } { std.sys.Fs.rename("${l.path}.lock", l.path) catch { std.sys.IoError { path: _, kind } => fail wrote(l.what, kind) } }
 
+
+// ---- files of the checkout ---------------------------------------------------------------------------------------------------
+
+/// Whether a file may stand where a new one goes.
+@derive(Copy, Eq)
+pub enum Room { Empty, Taken }
+
+/// Write a file outside the Git folder. With `Taken` it takes the place of what is there, in one step; with `Empty` nothing may
+/// be there. The content goes to the disk before the new name, so a crash leaves no empty file, and `stash pop` drops nothing too
+/// early. The caller has judged the way to it.
+pub fn place(path: str, b: [u8], executable: bool, room: Room) needs { std.sys.Fs } fails { bgit.GitError } {
+    let replace = room == .Taken
+    let mode: u32 = if executable { 511 } else { PLAIN }
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    let to = if replace { "${bgit.util.dir(path)}/.bgit_tmp_${pid}_$nonce" } else { path.clone() }
+    let fd = create(to, mode) catch { std.sys.IoError { path: _, kind } => { if kind is .Exists { fail bgit.refused("$path exists already") }; fail wrote(path, kind) } }
+    try {
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, b)?
+        std.sys.Fs.sync(fd, .Ordered)?
+    } catch { std.sys.IoError { path: _, kind } => { discard(to); fail wrote(path, kind) } }
+    if replace { std.sys.Fs.rename(to, path) catch { std.sys.IoError { path: _, kind } => { discard(to); fail wrote(path, kind) } } }
+}
 
 // ---- loose objects ----------------------------------------------------------------------------------------------------------
 
@@ -190,8 +216,10 @@ pub fn logged(base: str, name: str, make: bool) -> bool needs { std.sys.Fs } fai
     true
 }
 
-/// Append `line` to the log of the ref `name`, for which `logged` was true.
+/// Append `line` to the log of the ref `name`, for which `logged` was true. `.Append` would make a new file for its owner alone to
+/// write; Git leaves that to the umask.
 pub fn log(base: str, name: str, line: str) needs { std.sys.Fs } fails { bgit.GitError } {
+    try { std.sys.Fs.close_quiet(create("$base/logs/$name", PLAIN)?) } catch { std.sys.IoError { path: _, kind } => if !(kind is .Exists) { fail wrote("a reflog", kind) } }
     try {
         let fd = std.sys.Fs.open("$base/logs/$name", .Append)?
         defer std.sys.Fs.close_quiet(move fd)

@@ -295,7 +295,7 @@ fn config(a: Args) -> Output needs { std.sys.Env, std.sys.Fs } fails { bgit.GitE
         w.close(']')
         w.kn("count", shown.len())
         w.close('}')
-        return Output { text: ended(mut w), code }
+        return Output { text: ended(mut w), code, missed: code == 1 }
     }
     let nul = a.has("--null")
     let out = std.bytes.Bytes.new()
@@ -307,7 +307,7 @@ fn config(a: Args) -> Output needs { std.sys.Env, std.sys.Fs } fails { bgit.GitE
         if !bare { out.push_str(v) }
         out.push_byte(if nul { 0 } else { '\n' })
     }
-    Output { text: out, code }
+    Output { text: out, code, missed: code == 1 }
 }
 
 /// What a JSON writer has, with its line end.

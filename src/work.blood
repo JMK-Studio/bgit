@@ -322,7 +322,8 @@ fn empty(o: bgit.util.Oid) -> bool { o.a == 0xe69de29bb2d1d643 && o.b == 0x4b8b2
 /// The names of the index without regard to case, as the checkout of a file system that ignores case needs them.
 struct Folded { files: Set<str>, dirs: Set<str> }
 
-pub struct Hunt { rules: bgit.ignore.Rules, spec: bgit.spec.Spec, out: Vec<str>, folded: Option<Folded>, whole: bool, force: bool, skipped: u64 = 0 }
+/// `only`: look for the files that the rules ignore, as `git ls-files -o -i` does; `inside`: the folder at hand is ignored itself.
+pub struct Hunt { rules: bgit.ignore.Rules, spec: bgit.spec.Spec, out: Vec<str>, folded: Option<Folded>, whole: bool, force: bool, skipped: u64 = 0, only: bool = false, inside: bool = false }
 
 /// Whether the ignore rules leave `path` out. With `force` none does.
 fn Hunt.skips(mut h: Hunt, path: str, dir: bool) -> bool fails { bgit.GitError } {
@@ -330,6 +331,9 @@ fn Hunt.skips(mut h: Hunt, path: str, dir: bool) -> bool fails { bgit.GitError }
     h.skipped += 1
     true
 }
+
+/// Whether a file does not belong into the answer.
+fn Hunt.leaves(mut h: Hunt, path: str) -> bool fails { bgit.GitError } { if h.only { !h.inside && !h.rules.ignores(path, false)? } else { h.skips(path, false)? } }
 
 fn folded(ix: bgit.index.Index) -> Folded {
     let f = Folded { files: Set.new(), dirs: Set.new() }
@@ -395,7 +399,7 @@ fn hunt(mut t: Tree, mut h: Hunt, ix: bgit.index.Index, dir: str, lo: u64, hi: u
     }
     if list.invalid.len() > 0 { fail bgit.unsupported("a file name in the checkout is not UTF-8") }
     let own = false
-    for e in list.entries { if e.name == ".gitignore" { own = h.rules.enter(t.top, dir)? } }
+    if !h.inside { for e in list.entries { if e.name == ".gitignore" { own = h.rules.enter(t.top, dir)? } } }
     let found = false
     for e in list.entries {
         if e.name == ".git" || (t.conf.icase && std.text.ascii_lower_str(e.name) == ".git") { continue }
@@ -407,42 +411,41 @@ fn hunt(mut t: Tree, mut h: Hunt, ix: bgit.index.Index, dir: str, lo: u64, hi: u
         }
         let path = bgit.util.join(dir, leaf)
         if !(e.kind is .Dir) {
-            if ix.within(path, lo, hi) || !h.spec.covers(path) || h.skips(path, false)? || has_file(mut h, ix, t.conf.icase, path) { continue }
+            if ix.within(path, lo, hi) || !h.spec.covers(path) || h.leaves(path)? || has_file(mut h, ix, t.conf.icase, path) { continue }
             found = true
             if probe { break }
             h.out.push(path)
             continue
         }
-        if !h.spec.enters(path) || h.skips(path, true)? { continue }
-        let span = ix.span(path, lo, hi)
-        if span.0 < span.1 || has_dir(mut h, ix, t.conf.icase, path) {
-            if hunt(mut t, mut h, ix, path, span.0, span.1, probe, depth + 1)? { found = true }
-            if probe && found { break }
-            continue
-        }
-        // A submodule is an entry of its own.
-        let leads = h.spec.leads(path)
-        if ix.within(path, lo, hi) {
-            // A folder in the place of a tracked file: Git names its files only when it names every file.
-            if !(h.whole || leads) || linked(ix, path) { continue }
-        }
-        if nested("$abs/${e.name}")? {
-            if leads { continue }
-            found = true
-            if probe { break }
-            h.out.push("$path/")
-            continue
-        }
-        if h.whole || leads {
-            if hunt(mut t, mut h, ix, path, span.0, span.0, probe, depth + 1)? { found = true }
-        } else if hunt(mut t, mut h, ix, path, span.0, span.0, true, depth + 1)? {
-            found = true
-            if !probe { h.out.push("$path/") }
-        }
+        if !h.spec.enters(path) || (!h.only && h.skips(path, true)?) { continue }
+        // What lies in an ignored folder is ignored, whatever the rules say of it.
+        let dark = h.only && !h.inside && h.rules.ignores(path, true)?
+        if dark { h.inside = true }
+        if folder(mut t, mut h, ix, "$abs/${e.name}", path, lo, hi, probe, depth)? { found = true }
+        if dark { h.inside = false }
         if probe && found { break }
     }
     if own { h.rules.leave() }
     found
+}
+
+/// `hunt` for the folder `path`, which stands at `abs` on the disk: treat_directory.
+fn folder(mut t: Tree, mut h: Hunt, ix: bgit.index.Index, abs: str, path: str, lo: u64, hi: u64, probe: bool, depth: u64) -> bool needs { std.sys.Fs } fails { bgit.GitError } {
+    let span = ix.span(path, lo, hi)
+    if span.0 < span.1 || has_dir(mut h, ix, t.conf.icase, path) { return hunt(mut t, mut h, ix, path, span.0, span.1, probe, depth + 1)? }
+    // A submodule is an entry of its own.
+    let leads = h.spec.leads(path)
+    // A folder in the place of a tracked file: Git names its files only when it names every file.
+    if ix.within(path, lo, hi) && (!(h.whole || leads) || linked(ix, path)) { return false }
+    if nested(abs)? {
+        if leads || (h.only && !h.inside) { return false }
+        if !probe { h.out.push("$path/") }
+        return true
+    }
+    if h.whole || leads { return hunt(mut t, mut h, ix, path, span.0, span.0, probe, depth + 1)? }
+    if !hunt(mut t, mut h, ix, path, span.0, span.0, true, depth + 1)? { return false }
+    if !probe { h.out.push("$path/") }
+    true
 }
 
 /// Which untracked files `untracked` names.

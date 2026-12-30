@@ -1,0 +1,249 @@
+namespace bgit.cli
+
+// `diff --hunk-index` and `--by-symbol` with their pages, `lane-diff`, `trial-merge`, and `show -o`.
+
+/// A row of a page: the file, and its hunk; none for a file without hunks.
+@derive(Copy)
+struct Place { file: u64, hunk: Option<u64> }
+
+/// Every row in its order. By symbol, the hunks of one symbol stand together, in the order of its first one.
+fn places(x: bgit.HunkIndex, by_symbol: bool) -> Vec<Place> {
+    let out: Vec<Place> = []
+    for i in 0..x.files.len() {
+        let list: view Vec<bgit.HunkRow> = x.files[i].hunks
+        if list.len() == 0 { out.push(Place { file: i, hunk: .None }); continue }
+        if !by_symbol { for k in 0..list.len() { out.push(Place { file: i, hunk: .Some(k) }) }; continue }
+        let done: Set<str> = Set.new()
+        for h in list {
+            if !done.insert(h.symbol.clone()) { continue }
+            for k in 0..list.len() { if list[k].symbol == h.symbol { out.push(Place { file: i, hunk: .Some(k) }) } }
+        }
+    }
+    out
+}
+
+fn hunk_json(h: bgit.HunkRow, mut w: bgit.json.Writer) {
+    w.open('{')
+    w.kv("id", h.id)
+    named_or_null(mut w, "symbol", h.symbol)
+    named_or_null(mut w, "kind", h.kind)
+    w.kn("old_start", h.old_start); w.kn("old_lines", h.old_lines); w.kn("new_start", h.new_start); w.kn("new_lines", h.new_lines)
+    w.kn("added", h.added); w.kn("deleted", h.deleted)
+    w.kv("anchor", h.anchor)
+    w.close('}')
+}
+
+fn named_or_null(mut w: bgit.json.Writer, key: str, v: str) { w.key(key); if v == "" { w.null() } else { w.str(v) } }
+
+fn hunk_text(path: str, h: bgit.HunkRow, mut out: std.bytes.Bytes) {
+    out.push_str("${h.id}\t")
+    bgit.util.push_quoted(mut out, path)
+    out.push_str(":${h.new_start}\t+${h.added} -${h.deleted}\t${if h.symbol == "" { "-" } else { "${h.kind} ${h.symbol}" }}\n")
+}
+
+/// `diff --hunk-index` and `diff --by-symbol`. A cursor belongs to one question, and holds as long as the answer is the same.
+fn hunk_page(mut r: bgit.Repo, a: Args) -> Output needs { std.sys.Fs } fails { bgit.GitError } {
+    let by_symbol = a.has("--by-symbol")
+    let x = r.hunks(range(a)?, a.paths)?
+    let rows = places(x, by_symbol)
+    let parts: Vec<str> = ["bgit diff", if by_symbol { "symbols" } else { "hunks" }, if a.cached { "index" } else { "" }, r.place.gitdir.clone()]
+    for v in a.words { parts.push(v.clone()) }
+    parts.push("--")
+    for p in a.paths { parts.push(p.clone()) }
+    let (scope, print) = (bsafe.handle.scope_hash(parts), x.fingerprint())
+    let from: u64 = 0
+    let limit = a.limit
+    if a.cursor is .Some(c) {
+        match bsafe.handle.decode_and_revalidate_cursor(c, scope, print) {
+            .Ok(tok) => { from = std.num.min(tok.offset, rows.len()); if !a.has("--limit") { limit = tok.limit } }
+            .Err(why) => fail bgit.bad_args(match why {
+                .StaleTree => "the comparison has changed since this cursor was given: start again without --cursor"
+                .ScopeMismatch => "this cursor belongs to another question: give the same revisions, flags and paths"
+                _ => "--cursor is not one that bgit gave"
+            })
+        }
+    }
+    if limit == 0 { fail bgit.bad_args("--limit needs 1 or more") }
+    let to = std.num.min(from + std.num.min(limit, rows.len()), rows.len())
+    let next: Option<str> = if to < rows.len() { .Some(bsafe.handle.encode_cursor(bsafe.handle.CursorToken.new(scope, print, to, limit, "hunk"))) } else { .None }
+    let page = rows[from..to].to_vec()
+    if a.json {
+        let w = bgit.json.writer()
+        w.open('{')
+        w.key(if by_symbol { "symbols" } else { "files" })
+        w.open('[')
+        let i: u64 = 0
+        while i < page.len() {
+            let f: view bgit.FileHunks = x.files[page[i].file]
+            let name: str = if page[i].hunk is .Some(k) { f.hunks[k].symbol.clone() } else { "" }
+            // The rows that stand in one object.
+            let end = i + 1
+            while end < page.len() && page[end].file == page[i].file && (!by_symbol || (if page[end].hunk is .Some(k) { f.hunks[k].symbol == name } else { false })) { end += 1 }
+            let list: Vec<bgit.HunkRow> = []
+            for p in page.view_of()[i..end] { if p.hunk is .Some(k) { list.push(f.hunks[k].clone()) } }
+            w.open('{')
+            w.kv("path", f.path)
+            if by_symbol {
+                named_or_null(mut w, "symbol", name)
+                named_or_null(mut w, "kind", if list.len() > 0 { list[0].kind } else { "" })
+                let (added, deleted): (u64, u64) = (0, 0)
+                for h in list { added += h.added; deleted += h.deleted }
+                w.kn("added", added)
+                w.kn("deleted", deleted)
+            } else { w.kv("status", f.status) }
+            if f.binary { w.kb("binary", true) }
+            w.key("hunks"); w.open('[')
+            for h in list { hunk_json(h, mut w) }
+            w.close(']')
+            w.close('}')
+            i = end
+        }
+        w.close(']')
+        w.kn("count", page.len())
+        w.kn("total", rows.len())
+        w.kn("offset", from)
+        w.key("next_cursor")
+        if next is .Some(c) { w.str(c) } else { w.null() }
+        bgit.render.withheld_json(x.withheld, mut w)
+        w.close('}')
+        return Output { text: ended(mut w), code: 0 }
+    }
+    let out = std.bytes.Bytes.new()
+    for p in page {
+        let f: view bgit.FileHunks = x.files[p.file]
+        if p.hunk is .Some(k) { hunk_text(f.path, f.hunks[k], mut out) }
+        else { out.push_str("-\t"); bgit.util.push_quoted(mut out, f.path); out.push_str("\t${if f.binary { "binary" } else { "no lines" }}\t-\n") }
+    }
+    bgit.render.withheld_text(x.withheld, mut out)
+    if next is .Some(c) { out.push_str("# $from..$to of ${rows.len()}; next page: --cursor $c\n") }
+    Output { text: out, code: 0 }
+}
+
+/// A revision as it was given, and its id.
+fn rev_json(mut w: bgit.json.Writer, key: str, rev: str, sha: bgit.util.Oid) { w.key(key); w.open('{'); w.kv("rev", rev); w.kv("sha", sha.hex()); w.close('}') }
+
+fn plural(n: u64, one: str) -> str { "$n $one${if n == 1 { "" } else { "s" }}" }
+
+fn lane_diff(mut r: bgit.Repo, a: Args) -> Output needs { std.sys.Fs } fails { bgit.GitError } {
+    words(a, 2, 2)?
+    let l = r.lane(a.words[1], a.words[2], a.paths, a.limit)?
+    let (hunks, added, deleted) = l.index.totals()
+    let symbols: u64 = 0
+    for f in l.index.files { symbols += f.symbols.len() }
+    if a.json {
+        let w = bgit.json.writer()
+        w.open('{')
+        rev_json(mut w, "base", a.words[1], l.base)
+        rev_json(mut w, "head", a.words[2], l.head)
+        w.kv("merge_base", l.merge_base.hex())
+        w.kn("ahead", l.ahead)
+        w.kn("behind", l.behind)
+        w.key("commits"); w.open('[')
+        for c in l.log.commits { w.open('{'); w.kv("sha", c.oid.hex()); w.kv("author", c.author); w.kv("date", c.date); w.kv("subject", c.subject); w.close('}') }
+        w.close(']')
+        w.kb("commits_truncated", l.log.truncated)
+        w.key("files"); w.open('[')
+        for f in l.index.files {
+            w.open('{'); w.kv("path", f.path); w.kv("status", f.status)
+            if f.binary { w.kb("binary", true) }
+            w.kn("hunks", f.hunks.len()); w.kn("added", f.added); w.kn("deleted", f.deleted)
+            w.key("symbols"); w.open('[')
+            for s in f.symbols { w.open('{'); w.kv("name", s.name); w.kv("kind", s.kind); w.kv("change", s.change); w.close('}') }
+            w.close(']'); w.close('}')
+        }
+        w.close(']')
+        w.kn("count", l.index.files.len()); w.kn("hunks", hunks); w.kn("insertions", added); w.kn("deletions", deleted); w.kn("symbols", symbols)
+        bgit.render.withheld_json(l.index.withheld, mut w)
+        w.close('}')
+        return Output { text: ended(mut w), code: 0 }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("${a.words[2]} since ${a.words[1]} (${l.merge_base.hex()[..12]}): ${plural(l.ahead, "commit")} ahead, ${l.behind} behind\n")
+    for c in l.log.commits { out.push_str("  ${c.oid.hex()[..12]} ${c.subject}\n") }
+    if l.log.truncated { out.push_str("  ... more commits: --limit <n>\n") }
+    out.push_str("${plural(l.index.files.len(), "file")}, ${plural(hunks, "hunk")}, +$added -$deleted, ${plural(symbols, "symbol")}\n")
+    for f in l.index.files {
+        out.push_str("${f.status}\t"); bgit.util.push_quoted(mut out, f.path)
+        out.push_str(if f.binary { "\tbinary\n" } else { "\t${plural(f.hunks.len(), "hunk")}\t+${f.added} -${f.deleted}\n" })
+        for s in f.symbols { out.push_str("  ${s.change} ${s.kind} ${s.name}\n") }
+    }
+    bgit.render.withheld_text(l.index.withheld, mut out)
+    Output { text: out, code: 0 }
+}
+
+fn trial_merge(mut r: bgit.Repo, a: Args) -> Output needs { std.sys.Fs } fails { bgit.GitError } {
+    words(a, 2, 2)?
+    let t = r.trial_merge(a.words[1], a.words[2], a.unrelated)?
+    let clean = t.merge.is_clean()
+    let code: u8 = if clean { 0 } else { 1 }
+    if a.json {
+        let w = bgit.json.writer()
+        w.open('{')
+        w.kb("clean", clean)
+        rev_json(mut w, "ours", a.words[1], t.ours)
+        rev_json(mut w, "theirs", a.words[2], t.theirs)
+        w.key("merge_bases"); w.open('['); for o in t.merge.bases { w.str(o.hex()) }; w.close(']')
+        w.kv("tree", t.merge.tree.hex())
+        w.key("merged"); w.open('['); for p in t.merge.merged { w.str(p) }; w.close(']')
+        w.key("conflicts"); w.open('[')
+        for i in 0..t.merge.conflicts.len() {
+            let c: view bgit.merge_tree.Conflict = t.merge.conflicts[i]
+            w.open('{')
+            w.kv("kind", c.kind.slug()); w.kv("path", c.path)
+            for (key, e) in [("base", c.base), ("ours", c.ours), ("theirs", c.theirs)] { w.oid(key, if e.mode == 0 { .None } else { .Some(e.oid) }) }
+            w.kn("hunks", c.hunks)
+            w.key("moved_to"); w.open('['); for p in c.moved { w.str(p) }; w.close(']')
+            w.key("markers"); w.open('[')
+            for d in t.found[i] { w.open('{'); w.kn("line", d.line); w.kn("lines", d.lines); w.kv("text", d.text); w.close('}') }
+            w.close(']')
+            w.key("withheld"); if t.withheld[i] is .Some(why) { w.str(why) } else { w.null() }
+            w.close('}')
+        }
+        w.close(']')
+        w.kb("renames_detected", false)
+        w.close('}')
+        return Output { text: ended(mut w), code, missed: !clean }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(if clean { "clean ${t.merge.tree.hex()}\n" } else { "${plural(t.merge.conflicts.len(), "conflict")}\n" })
+    for i in 0..t.merge.conflicts.len() {
+        out.push_str("${t.merge.conflicts[i].kind.slug()}\t"); bgit.util.push_quoted(mut out, t.merge.conflicts[i].path); out.push_byte('\n')
+        for d in t.found[i] { out.push_str("line ${d.line}:\n${d.text}"); if !d.text.ends_with("\n") { out.push_byte('\n') } }
+        if t.withheld[i] is .Some(why) { bgit.render.withheld_text([bgit.Withheld { path: t.merge.conflicts[i].path.clone(), why: why.clone() }], mut out) }
+    }
+    Output { text: out, code, missed: !clean }
+}
+
+/// `show <rev>:<path> -o <file>`.
+fn save(mut r: bgit.Repo, a: Args, f: bgit.File, to: str) -> Output needs { std.sys.Fs } fails { bgit.GitError } {
+    let here = bgit.disk.followed(a.dir)
+    if !bgit.disk.is_dir(here) { here = bgit.util.dir(here).to_owned() }
+    let full = if to.starts_with("/") { to.clone() } else { "$here/$to" }
+    // An absolute path may lead to the checkout through a link, such as /tmp on macOS.
+    if to.starts_with("/") && r.place.top != "" && !bgit.util.inside(bgit.util.norm(to), r.place.top) {
+        let norm = bgit.util.norm(to)
+        let real = bgit.disk.followed(bgit.util.dir(norm).to_owned())
+        if bgit.util.inside(real, r.place.top) { full = "$real/${bgit.util.base(norm)}" }
+    }
+    if to.ends_with("/") { fail bgit.bad_args("-o needs the name of a file, not of a folder") }
+    let done = r.save(f.data, f.mode == bgit.tree.EXEC, full, bgit.SaveOptions { force: a.force, outside: a.has("--allow-outside") })?
+    let w = bgit.json.writer()
+    if a.json {
+        w.open('{')
+        w.kv("path", f.path); w.kv("oid", f.oid.hex()); w.kb("executable", f.mode == bgit.tree.EXEC); w.kb("symlink", f.mode == bgit.tree.LINK); w.kn("size", f.data.len())
+        w.kv("written", done.path); w.kb("replaced", done.replaced)
+        w.close('}')
+        return Output { text: ended(mut w), code: 0 }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("${if done.replaced { "replaced" } else { "wrote" }} ${done.path} (${f.data.len()} bytes)\n")
+    Output { text: out, code: 0 }
+}
+
+test "rows of a page" {
+    let hunk = bgit.HunkRow { id: "1", symbol: "a", kind: "function", old_start: 1, old_lines: 1, new_start: 1, new_lines: 1, added: 1, deleted: 1, anchor: "x" }
+    let other = hunk.clone()
+    other.symbol = "b"
+    let x = bgit.HunkIndex { files: [bgit.FileHunks { path: "p", status: "M", hunks: [hunk.clone(), other, hunk.clone()] }, bgit.FileHunks { path: "q", status: "M", binary: true }], withheld: [] }
+    assert [p.hunk ?? 9 for p in places(x, false)] == [0, 1, 2, 9] && [p.hunk ?? 9 for p in places(x, true)] == [0, 2, 1, 9]
+}

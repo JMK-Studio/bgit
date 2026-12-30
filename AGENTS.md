@@ -10,11 +10,11 @@ Before you write or edit Blood code, run `blood guide`, `blood guide std`, `bloo
 Two packages in one workspace:
 
 - `src/` is the library `bgit`. It has `caps: [.Fs, .Scheduler]`, starts nothing and provides nothing outside `test` blocks. Only `bgit.init`,
-  `Repo.add` and `Repo.commit` write.
+  `Repo.add`, `Repo.commit`, `Repo.save` and the local rewrites (`Repo.amend`, `reset_soft`, `prune_merged`, `stash_push`, `stash_apply`, `stash_drop`) write.
 - `cli/` is the program `bgit.cli`. `cli/main.blood` has the only `provide`: the host, `std.os.Libc` for the owner of a file and the
   telemetry log, threads (`std.tasks.PoolTasks`) for the syncs (`HostSystem`, a layer of `bgit.System`) and for `Repo.look_ahead`, and `btelemetry.TelemetrySys`.
   `cli/torture.blood`, `cli/torture_write.blood`, `cli/torture_merge.blood`, `cli/torture_telemetry.blood`,
-  `cli/torture_plumbing.blood`, `cli/torture_queries.blood`, `cli/torture_review.blood` and `cli/lab.blood` are the only files that start other programs.
+  `cli/torture_plumbing.blood`, `cli/torture_queries.blood`, `cli/torture_review.blood`, `cli/torture_v280.blood` and `cli/lab.blood` are the only files that start other programs.
 
 The public API and every difference from Git stand in [README.md](README.md). Change them together with the code.
 
@@ -28,7 +28,10 @@ The public API and every difference from Git stand in [README.md](README.md). Ch
 |---|---|
 | `api`, `api_write`, `render`, `json`, `bridge`, `error` | the public side; `api_write` has `add` and `commit` |
 | `api_init`, `api_parse` | making a repository; what `rev-parse` asks: where a folder lies, which object a revision names, short ids |
-| `api_query`, `blame`, `rename`, `mailmap` | refs, symbolic refs, tracked files and ancestry for scripts; who wrote a line, with Git's search for a renamed file |
+| `api_query`, `listing`, `blame`, `rename`, `mailmap` | refs, symbolic refs and ancestry for scripts; `ls-files`; who wrote a line, with Git's search for a renamed file |
+| `api_deep`, `ranges` | `log -S`, `--grep`, `--symbols` and `-L`; how a range of lines moves through a diff |
+| `api_hunks` | the hunk index with symbols, lanes and trial merges |
+| `api_rewrite`, `api_stash`, `api_save` | amend, soft reset and pruned branches; the stash; `show -o` |
 | `repo`, `disk`, `config` | finding the repository; reading its files without following links |
 | `odb`, `midx`, `cgraph` | objects, packs, multi-pack-index, commit-graph |
 | `refs`, `graph`, `commit`, `tree` | refs, history, merge bases, revisions |
@@ -38,7 +41,9 @@ The public API and every difference from Git stand in [README.md](README.md). Ch
 | `write`, `stage`, `record`, `ident` | locks, loose objects and logs; the next index file; trees and commits; who and when |
 | `unfinished` | the merge that `git merge` left open: `MERGE_HEAD`, `MERGE_MODE`, `MERGE_MSG`, and their end |
 | `cli/args`, `cli/message`, `cli/main`, `cli/plumbing` | flags, help and the names for telemetry; the message of `-m` and `-F`; the commands; `init` and `rev-parse` |
-| `cli/settings`, `cli/queries` | `config` and the search for the system's file; `symbolic-ref`, `for-each-ref`, `remote`, `ls-files` and `blame` |
+| `cli/settings`, `cli/queries` | `config` and the search for the system's file; `symbolic-ref`, `remote` and `blame` |
+| `cli/listing`, `cli/refs` | `ls-files`; `for-each-ref` with its formats and sort keys |
+| `cli/deep`, `cli/hunks`, `cli/rewrite` | deep `log`; hunk pages, `lane-diff`, `trial-merge` and `show -o`; the local rewrites |
 
 ## Rules for changes
 
@@ -58,6 +63,12 @@ The public API and every difference from Git stand in [README.md](README.md). Ch
   the shared branch when committing on a branch.
 - **bgit runs no hook and no filter, and cannot push.** `commit --help` and each commit say which hooks were skipped. The author comes
   from Git's configuration; bgit never makes one up. Do not add a way to push or to move a ref by force.
+- **Local rewrites are guarded, and can be undone (since 2.8.0).** `amend` refuses protected branches and commits that a remote has, unless
+  `--allow-local-rewrite` is there. `prune_merged` deletes only what the base reaches, and never a protected branch, the base or a branch in use. No rewrite touches
+  `refs/remotes`. Each has `--dry-run`, and its answer holds the old id and a `restore` command. `stash` writes its commit and its log before the first
+  file, merges in memory before `apply`, and never leaves conflict markers. What Git would convert on the way to the disk is `Unsupported`.
+- **A cursor names one state.** `diff --cursor` compares `HunkIndex.fingerprint` with the one in the cursor, and refuses a stale one (exit 2).
+- `-S`, `-L`, hunk rows and trial merges give content away, so they ask `barred` too and list what they left out.
 - **Every wrong word on the command line ends with exit code 2**, names the word and shows a command that works. A new flag stands in
   `COMMANDS` (`cli/args.blood`) with its help. Never ignore a flag.
 - Keep `log -N`, `-n N`, `--limit N` and `--limit=N` on one count and duplicate check. Keep `diff --stat` graphical.
@@ -103,8 +114,9 @@ The public API and every difference from Git stand in [README.md](README.md). Ch
   its one way out. `label` (`cli/args.blood`) gives a word of `COMMANDS`, `help`, `version` or nothing: never pass on a word of the
   user. It changes no answer and no exit code, and `--help` does not speak of it. The torture children run with
   `BLOODTOOLS_TELEMETRY=0`; check 26 turns it on.
+- An expected "no" is `btelemetry.Outcome.ExpectedMiss` with exit code 1 (`missed` in `cli/main.blood`). Check 26 reads the log.
 - An error message never holds file content.
-- No test has a tight time limit. A watchdog against a hang waits 5,000 ms or more.
+- No test has a tight time limit. A watchdog against a hang waits 5,000 ms or more. Check 35 alone limits a cold answer, to one second.
 - Fixtures never delete: each case gets a folder of its own, and the run removes its one temporary folder at the end, whether the
   checks pass or fail.
 - `git merge-tree --write-tree` writes objects. Outside a temporary repository, never run it without a scratch object folder
@@ -126,4 +138,5 @@ blood build --release -o ./bgit
 bsynth scan --repo . --json
 ```
 
-The gate is 0 lint findings, 34/34 checks and 0 hazards. Use a new seed each time you change an answer.
+The gate is 0 lint findings, 35/35 checks and 0 hazards. Use a new seed each time you change an answer. Put a stock Git first on `PATH`: a `git` shim that
+asks bgit would compare bgit with itself.

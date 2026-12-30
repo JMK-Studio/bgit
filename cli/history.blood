@@ -1,9 +1,12 @@
 namespace bgit.cli
 
-fn rooted(top: str, prefix: str, p: str) -> str fails { bgit.GitError } {
+/// A path of the command line, from the top of the checkout.
+fn rooted(top: str, prefix: str, p: str) -> str needs { std.sys.Fs } fails { bgit.GitError } {
     if p == "" || p.starts_with(":") { fail bgit.bad_args("expected a literal path: $p") }
     if p.starts_with("/") {
         let abs = bgit.util.norm(p)
+        // An absolute path may lead through a link, such as /tmp on macOS.
+        if !bgit.util.inside(abs, top) { abs = "${bgit.disk.followed(bgit.util.dir(abs).to_owned())}/${bgit.util.base(abs)}" }
         if !bgit.util.inside(abs, top) { fail bgit.bad_args("$p is outside the checkout") }
         if abs == top { return "." }
         return abs[top.len() + 1..].clone()
@@ -13,7 +16,8 @@ fn rooted(top: str, prefix: str, p: str) -> str fails { bgit.GitError } {
     path
 }
 
-/// Before --, an existing checkout name may also name a revision. Do not silently choose one.
+/// Before --, git takes a word for a revision or for a path: every path has to exist, no revision may also be one, and behind the
+/// first path all words are paths. Where a word can be both, bgit does not choose either.
 fn select_paths(mut r: bgit.Repo, mut a: Args) needs { std.sys.Fs } fails { bgit.GitError } {
     let top = r.place.top.clone()
     let prefix = if top == "" { "" } else { below(r, bgit.disk.followed(a.dir))? }
@@ -21,18 +25,18 @@ fn select_paths(mut r: bgit.Repo, mut a: Args) needs { std.sys.Fs } fails { bgit
         let at = a.words.len()
         for i in 1..a.words.len() {
             let word = a.words[i].clone()
-            if word.contains(":") { continue }
-            let p = rooted(top, prefix, word)?
-            if bgit.disk.look("$top/$p") is .None { continue }
-            let rev = try { let _ = r.resolve(word)?; true } catch {
-                bgit.GitError { code, message } => {
-                    if code != .NotFound { fail bgit.GitError { code, message } }
-                    false
-                }
-            }
+            // `..` and `../a` are paths, though they look like a range with nothing before it.
+            let up = word == ".." || word.starts_with("../") || word.contains("/../")
+            if !up && word.starts_with(":") { continue }
+            let p = rooted(top, prefix, word) catch { bgit.GitError { code, message } => { if up || word.starts_with("/") { fail bgit.GitError { code, message } }; continue } }
+            if !stands(top, p, word) { continue }
+            let rev = !up && !word.starts_with("/") && names_rev(mut r, word)?
             if rev { fail bgit.bad_args("'$word' is both a revision and a filename. Put -- before the path or after the revision") }
             at = i
             break
+        }
+        for i in at..a.words.len() {
+            if !stands(top, rooted(top, prefix, a.words[i])?, a.words[i]) { fail bgit.not_found("${a.words[i]}: no such path in the checkout. Put -- before paths that do not exist here") }
         }
         if at < a.words.len() { a.paths = a.words[at..].to_vec(); a.words.truncate(at) }
     }
@@ -47,6 +51,16 @@ fn select_paths(mut r: bgit.Repo, mut a: Args) needs { std.sys.Fs } fails { bgit
             let p = word[cut + 1..].clone()
             if p.starts_with("./") || p.starts_with("../") { a.words[i] = "${word[..cut]}:${rooted(top, prefix, p)?}" }
         }
+    }
+}
+
+/// Whether the checkout has `path`, which the caller wrote as `word`: a slash at the end asks for a folder.
+fn stands(top: str, path: str, word: str) -> bool needs { std.sys.Fs } { if word.ends_with("/") { bgit.disk.is_dir("$top/$path") } else { !(bgit.disk.look("$top/$path") is .None) } }
+
+/// Whether a word that is also the name of a file names an object.
+fn names_rev(mut r: bgit.Repo, word: str) -> bool needs { std.sys.Fs } fails { bgit.GitError } {
+    try { if word.contains(":") { !(r.object(word)? is .None) } else { let _ = r.resolve(word)?; true } } catch {
+        bgit.GitError { code, message } => { if code != .NotFound { fail bgit.GitError { code, message } }; false }
     }
 }
 

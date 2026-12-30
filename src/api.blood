@@ -1,8 +1,9 @@
 namespace bgit
 
 // The library: open a repository, ask, close it. A `Repo` that stays open answers the next question from what it has read,
-// and looks first whether a file has changed. No program is started: the package has `caps: [.Fs]`. What stands in this file
-// writes nothing; the two questions that write, `add` and `commit`, are in `api_write.blood`, and `init` is in `api_init.blood`.
+// and looks first whether a file has changed. No program is started: the package has `caps: [.Fs, .Scheduler]`. What stands in this
+// file writes nothing. `add` and `commit` are in `api_write.blood`, `init` in `api_init.blood`, and the other writes in
+// `api_rewrite.blood`, `api_stash.blood` and `api_save.blood`.
 
 pub struct Options {
     /// The folder with the user's `git/ignore` and `git/attributes`: `XDG_CONFIG_HOME` or ~/.config. "" leaves them out.
@@ -129,34 +130,48 @@ pub struct LogOptions {
     pub limit: u64 = 50
 }
 
-pub struct LogEntry { pub oid: bgit.util.Oid, pub parents: Vec<bgit.util.Oid>, pub author: str, pub email: str, pub date: str, pub subject: str }
+pub struct LogEntry { pub oid: bgit.util.Oid, pub parents: Vec<bgit.util.Oid>, pub author: str, pub email: str, pub date: str, pub subject: str,
+    /// Of `log_lines`: the path of the file in this commit, and the patch of the lines.
+    pub path: str = "", pub patch: Option<std.bytes.Bytes> = .None }
 
-pub struct Log { pub tip: bgit.util.Oid, pub base: Option<bgit.util.Oid>, pub commits: Vec<LogEntry>, pub truncated: bool }
+pub struct Log { pub tip: bgit.util.Oid, pub base: Option<bgit.util.Oid>, pub commits: Vec<LogEntry>, pub truncated: bool,
+    /// Of `log_where`: the files that the fence kept from the search.
+    pub withheld: Vec<Withheld> = [] }
 
-/// `git log`, the newest commit first.
-pub fn Repo.log(mut r: Repo, o: LogOptions) -> Log needs { std.sys.Fs } fails { GitError } {
+/// The commits of a log: the tip, the base, and the ids of the first `most`.
+fn walked(mut r: Repo, o: LogOptions, most: u64) -> (bgit.util.Oid, Option<bgit.util.Oid>, Vec<bgit.util.Oid>) needs { std.sys.Fs } fails { GitError } {
     begin(mut r)?
     let spec = bgit.spec.from_paths(o.paths)?
     // A blob or tree is valid input to git log but contributes no commits to the walk.
     if o.tip.contains(":") && o.base is .None && o.second is .None {
         let .Some(object) = r.object(o.tip)? else { fail not_found("${o.tip} names no object") }
-        return Log { tip: object.oid, base: .None, commits: [], truncated: false }
+        return (object.oid, .None, [])
     }
     let tip = commit(mut r, o.tip)?
     let base: Option<bgit.util.Oid> = if o.base is .Some(rev) { .Some(commit(mut r, rev)?) } else { .None }
-    let most = if o.limit < std.u32.MAX.to_u64() { o.limit + 1 } else { o.limit }
     let found = if o.second is .Some(other) {
         let left = commit(mut r, other)?
         let exclude = if o.symmetric { r.graph.merge_bases(mut r.store, left, tip)? } else { Vec.new<bgit.util.Oid>() }
         r.graph.walk(mut r.store, tip, .Some(left), exclude, spec.paths, most)?
     } else { r.graph.log(mut r.store, tip, base, spec.paths, most)? }
+    (tip, base, found)
+}
+
+/// The commit `raw` as a line of a log.
+fn entry_of(oid: bgit.util.Oid, raw: [u8]) -> LogEntry fails { GitError } {
+    let c = bgit.commit.shown(raw)
+    LogEntry { oid, parents: bgit.graph.decode(raw)?.parents.clone(), author: c.author.name.clone(), email: c.author.email.clone(), date: c.author.date.clone(), subject: c.subject.clone() }
+}
+
+/// `git log`, the newest commit first.
+pub fn Repo.log(mut r: Repo, o: LogOptions) -> Log needs { std.sys.Fs } fails { GitError } {
+    let (tip, base, found) = walked(mut r, o, if o.limit < std.u32.MAX.to_u64() { o.limit + 1 } else { o.limit })?
     let commits: Vec<LogEntry> = []
     let b: Vec<u8> = []
     for oid in found {
         if commits.len() == o.limit { break }
         r.store.want(oid, bgit.odb.COMMIT, mut b)?
-        let c = bgit.commit.shown(b)
-        commits.push(LogEntry { oid, parents: bgit.graph.decode(b)?.parents.clone(), author: c.author.name.clone(), email: c.author.email.clone(), date: c.author.date.clone(), subject: c.subject.clone() })
+        commits.push(entry_of(oid, b)?)
     }
     Log { tip, base, commits, truncated: found.len() > o.limit }
 }

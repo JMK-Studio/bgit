@@ -1,6 +1,6 @@
 namespace bgit
 
-// The two questions that write: `add` puts files of the checkout into the index, `commit` makes a commit of the index. Both
+// Staging and committing: `add` puts files of the checkout into the index, `commit` makes a commit of the index. Both
 // work in this process alone. They start no git, no hook and no filter, and they know no remote: there is nothing here that
 // could push. Each holds `index.lock` from its first look at the index to its end, and a failure leaves the index, the refs
 // and the logs as they were.
@@ -300,6 +300,8 @@ pub struct CommitOptions {
     pub user: bgit.ident.User = bgit.ident.User {}
     /// Go on without a signature where commit.gpgSign asks for one. bgit cannot sign.
     pub unsigned: bool = false
+    /// Say what would happen, take no lock and write nothing. The id of the answer is zero then.
+    pub dry_run: bool = false
     /// Take the message that `git merge` left with its comment lines, as `git commit --no-edit` does. Without this they go, as
     /// when an editor is closed. bgit opens none.
     pub no_edit: bool = false
@@ -330,6 +332,7 @@ pub fn Repo.commit(mut r: Repo, o: CommitOptions) -> Committed needs { std.sys.F
     checkout(r)?
     r.conf = bgit.config.load(r.place.gitdir, r.place.common)?
     bgit.stage.writable(r.conf)?
+    if o.dry_run { return recorded(mut r, o)? }
     let lock = bgit.write.lock("${r.place.gitdir}/index", "index")?
     let out = try { recorded(mut r, o)? } catch { GitError { code, message } => { lock.drop(); fail GitError { code, message } } }
     lock.drop()
@@ -438,6 +441,7 @@ fn recorded(mut r: Repo, o: CommitOptions) -> Committed needs { std.sys.Fs, Syst
     }
     let kind: str = if o.amend { " (amend)" } else if merging { " (merge)" } else if parents.len() == 0 { " (initial)" } else { "" }
     let subject = bgit.record.subject(message)
+    if o.dry_run { return committed(r, o, list, list2, bgit.util.zero(), bgit.record.index_tree(r.index)?, branch, parents, subject, author, message) }
     let w = bgit.write.objects(r.place.common)?
     let (oid, tree) = try {
         let tree = if list2.len() == 0 && !(base is .None) { base ?? bgit.odb.EMPTY_TREE } else { bgit.record.tree(mut r.store, mut w, r.index, base, news, "", 0, r.index.rows.len(), 0)? ?? w.put("tree", b"")? }
@@ -446,7 +450,11 @@ fn recorded(mut r: Repo, o: CommitOptions) -> Committed needs { std.sys.Fs, Syst
         (oid, tree)
     } catch { GitError { code, message } => { w.abandon(); fail GitError { code, message } } }
     bgit.unfinished.clear(r.place.gitdir)
-    Committed { trailers: bgit.record.trailers(message), oid, tree, branch, parents, subject, author, files: [Filed { path: c.path.clone(), status: c.letter(), old: c.old.mode, new: c.new.mode } for c in list2], hooks: hooks(r, o, list) }
+    committed(r, o, list, list2, oid, tree, branch, parents, subject, author, message)
+}
+
+fn committed(r: Repo, o: CommitOptions, list: Vec<bgit.config.Entry>, changed: Vec<bgit.delta.Change>, oid: bgit.util.Oid, tree: bgit.util.Oid, branch: Option<str>, parents: Vec<bgit.util.Oid>, subject: str, author: str, message: str) -> Committed needs { std.sys.Fs } {
+    Committed { trailers: bgit.record.trailers(message), oid, tree, branch: branch.clone(), parents: parents.clone(), subject: subject.clone(), author: author.clone(), files: [Filed { path: c.path.clone(), status: c.letter(), old: c.old.mode, new: c.new.mode } for c in changed], hooks: hooks(r, o, list) }
 }
 
 fn either<T: std.Clone>(a: Option<T>, b: Option<T>) -> Option<T> { if a is .Some(x) { .Some(x.clone()) } else { b.clone() } }

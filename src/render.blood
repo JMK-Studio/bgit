@@ -127,17 +127,19 @@ pub fn log_json(l: bgit.Log, mut w: bgit.json.Writer) {
         w.kv("email", c.email)
         w.kv("date", c.date)
         w.kv("subject", c.subject)
+        if c.patch is .Some(p) { w.kv("path", c.path); w.kv("patch", bgit.util.text(p)) }
         w.close('}')
     }
     w.close(']')
     w.kn("count", l.commits.len())
     w.kb("truncated", l.truncated)
+    if l.withheld.len() > 0 { withheld_json(l.withheld, mut w) }
     w.close('}')
 }
 
-fn withheld_text(list: Vec<bgit.Withheld>, mut out: std.bytes.Bytes) { for x in list { out.push_str("# withheld (${x.why}): "); line_path(mut out, x.path) } }
+pub fn withheld_text(list: Vec<bgit.Withheld>, mut out: std.bytes.Bytes) { for x in list { out.push_str("# withheld (${x.why}): "); line_path(mut out, x.path) } }
 
-fn withheld_json(list: Vec<bgit.Withheld>, mut w: bgit.json.Writer) {
+pub fn withheld_json(list: Vec<bgit.Withheld>, mut w: bgit.json.Writer) {
     w.key("withheld")
     w.open('[')
     for x in list { w.open('{'); w.kv("path", x.path); w.kv("why", x.why); w.close('}') }

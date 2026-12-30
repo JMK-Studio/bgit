@@ -1,0 +1,199 @@
+namespace bgit.cli
+
+// `for-each-ref`: the refs in a format of the caller's own, byte for byte as git prints them. A field or a sort key that is not
+// here ends with exit code 2 and an empty standard output.
+
+/// A piece of a format: text as it is, or a field.
+enum Part { Text { s: std.bytes.Bytes }, Field { name: str } }
+
+const FIELDS: str = " refname refname:short objectname objectname:short objecttype upstream upstream:short upstream:track upstream:track,nobracket upstream:trackshort HEAD subject contents:subject authorname authoremail committername committeremail taggername taggeremail "
+/// Behind `committerdate`, `authordate`, `taggerdate` and `creatordate`; none is git's usual form.
+const DATES: str = " default iso iso8601 iso-strict iso8601-strict short unix raw "
+
+/// Whether bgit has the field, with what stands behind its colon.
+fn is_field(name: str) -> bool {
+    if name == "" || name.contains(" ") { return false }
+    if FIELDS.contains(" $name ") { return true }
+    let cut = name.find(":") ?? name.len()
+    let (word, form) = (name[..cut].clone(), if cut < name.len() { name[cut + 1..].clone() } else { "" })
+    if word == "committerdate" || word == "authordate" || word == "taggerdate" || word == "creatordate" { return cut == name.len() || (form != "" && DATES.contains(" $form ")) }
+    (word == "refname" || word == "upstream") && !(strip(form) is .None)
+}
+
+/// How many parts of a name `lstrip=2` takes away.
+fn strip(form: str) -> Option<u64> {
+    for lead in ["lstrip=", "strip="] { if form.starts_with(lead) { return bgit.util.decimal(form[lead.len()..]) } }
+    .None
+}
+
+/// `%(field)`, `%%` and `%41`. Any other percent sign is text, as in git.
+fn format(text: str) -> Vec<Part> fails { bgit.GitError } {
+    let b: [u8] = text
+    let out: Vec<Part> = []
+    let word = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != '%' { word.push_byte(b[i]); i += 1; continue }
+        if i + 1 < b.len() && b[i + 1] == '(' {
+            let end = bgit.util.find(b, i, ')')
+            let name = bgit.util.text(b[i + 2..std.num.max(end, i + 2)])
+            if end >= b.len() || !is_field(name) { fail bgit.bad_args("--format has a field that bgit does not know: %($name)") }
+            if word.len() > 0 { out.push(.Text(std.mem.take(mut word))) }
+            out.push(.Field(name))
+            i = end + 1
+            continue
+        }
+        if i + 1 < b.len() && b[i + 1] == '%' { word.push_byte('%'); i += 2; continue }
+        if i + 2 < b.len() && digit(b[i + 1]) < 16 && digit(b[i + 2]) < 16 { word.push_byte((digit(b[i + 1]) * 16 + digit(b[i + 2])).to_u8()); i += 3; continue }
+        word.push_byte('%')
+        i += 1
+    }
+    if word.len() > 0 { out.push(.Text(word)) }
+    out
+}
+
+/// Whether a field is asked for whose name starts with one of `leads`.
+fn asks(parts: Vec<Part>, leads: Vec<str>) -> bool { parts.any { p => if p is .Field { name } { leads.any { l => name.starts_with(l) } } else { false } } }
+
+/// The keys of --sort. The last one on the line counts most.
+fn sort_keys(given: Vec<str>) -> Vec<(bgit.RefKey, bool)> fails { bgit.GitError } {
+    let out: Vec<(bgit.RefKey, bool)> = []
+    for i in 0..given.len() {
+        let word = given[given.len() - 1 - i].clone()
+        let down = word.starts_with("-")
+        let key: bgit.RefKey = match if down { word[1..].clone() } else { word.clone() } {
+            "refname" => .Name
+            "objectname" => .Id
+            "authordate" => .Author
+            "committerdate" => .Committer
+            "taggerdate" => .Tagger
+            "creatordate" => .Creator
+            _ => fail bgit.bad_args("--sort takes refname, objectname, authordate, committerdate, taggerdate or creatordate, with - before it to turn it round, not \"$word\"")
+        }
+        out.push((key, down))
+    }
+    out
+}
+
+/// A date in the form that stands behind the colon.
+fn dated(p: bgit.commit.Person, form: str) -> str {
+    if p.date == "" { return "" }
+    match form {
+        "" | "default" => bgit.render.author_date(p)
+        "iso" | "iso8601" => spaced(p.date)
+        "iso-strict" | "iso8601-strict" => p.date.clone()
+        "short" => p.date[..10].clone()
+        "unix" => "${p.at}"
+        _ => { let line = spaced(p.date); "${p.at} ${line[20..]}" }
+    }
+}
+
+fn stripped(name: str, n: u64) -> str {
+    let from: u64 = 0
+    for _ in 0..n { from = bgit.util.find(name, from, '/') + 1; if from > name.len() { return "" } }
+    name[from..].clone()
+}
+
+/// `[ahead 1, behind 2]`, `[gone]`, or nothing.
+fn tracked(t: bgit.Track, brackets: bool) -> str {
+    let said: str = match t {
+        .None => ""
+        .Gone => "gone"
+        .Apart { ahead, behind } => if ahead > 0 && behind > 0 { "ahead $ahead, behind $behind" } else if ahead > 0 { "ahead $ahead" } else if behind > 0 { "behind $behind" } else { "" }
+    }
+    if brackets && said != "" { "[$said]" } else { said }
+}
+
+fn mail(p: bgit.commit.Person) -> str { if p.name == "" && p.email == "" && p.date == "" { "" } else { "<${p.email}>" } }
+
+/// The text of one field.
+fn field(x: bgit.RefRow, name: str) -> str {
+    let cut = name.find(":") ?? name.len()
+    let word: str = name[..cut].clone()
+    let form: str = if cut < name.len() { name[cut + 1..].clone() } else { "" }
+    if strip(form) is .Some(n) { return stripped(if word == "upstream" { x.upstream_full } else { x.name }, n) }
+    match name {
+        "refname" => x.name.clone()
+        "refname:short" => x.short.clone()
+        "objectname" => x.oid.hex()
+        "objectname:short" => x.id.clone()
+        "objecttype" => x.kind.clone()
+        "upstream" => x.upstream_full.clone()
+        "upstream:short" => x.upstream.clone()
+        "upstream:track" => tracked(x.track, true)
+        "upstream:track,nobracket" => tracked(x.track, false)
+        "upstream:trackshort" => match x.track { .None | .Gone => "", .Apart { ahead, behind } => if ahead > 0 && behind > 0 { "<>" } else if ahead > 0 { ">" } else if behind > 0 { "<" } else { "=" } }
+        "HEAD" => if x.current { "*" } else { " " }
+        "subject" | "contents:subject" => x.told.subject.clone()
+        "authorname" => x.told.author.name.clone()
+        "authoremail" => mail(x.told.author)
+        "committername" => x.told.committer.name.clone()
+        "committeremail" => mail(x.told.committer)
+        "taggername" => x.told.tagger.name.clone()
+        "taggeremail" => mail(x.told.tagger)
+        _ => match word { "authordate" => dated(x.told.author, form), "committerdate" => dated(x.told.committer, form), "taggerdate" => dated(x.told.tagger, form), _ => dated(x.told.creator(), form) }
+    }
+}
+
+fn for_each_ref(a: Args) -> Output needs { std.sys.Env, std.sys.Fs } fails { bgit.GitError } {
+    if a.json && !(a.format is .None) { fail bgit.bad_args("--format and --json exclude each other") }
+    let parts = format(a.format ?? "%(objectname) %(objecttype)%09%(refname)")?
+    let short = a.json || asks(parts, ["refname:short"])
+    let up = a.json || asks(parts, ["upstream"])
+    let id = !a.json && asks(parts, ["objectname:short"])
+    let kind = a.json || asks(parts, ["objecttype"])
+    let told = a.json || asks(parts, ["subject", "contents", "author", "committer", "tagger", "creator"])
+    let q = bgit.RefQuery { patterns: a.words[1..].to_vec(), limit: a.count, sort: sort_keys(a.sort)?, short, id, kind, told, upstream: up, track: asks(parts, ["upstream:track"]) }
+    let (r, _) = placed(a)?
+    defer bgit.close(move r)
+    if up { check_tracking(settled(r, "the upstream", { k => tracking_key(k) })?, r.conf.entries)? }
+    if short || up { q.strict = wary(r)? }
+    if id { q.least = digits(r)? }
+    let rows = r.ref_rows(q)?
+    if a.json {
+        let w = bgit.json.writer()
+        w.open('{')
+        w.key("refs")
+        w.open('[')
+        for x in rows {
+            w.open('{')
+            w.kv("refname", x.name); w.kv("short", x.short); w.kv("sha", x.oid.hex()); w.kv("type", x.kind)
+            w.key("upstream")
+            if x.upstream == "" { w.null() } else { w.str(x.upstream) }
+            w.kb("current", x.current); w.kv("subject", x.told.subject)
+            w.key("date")
+            if x.told.creator().date == "" { w.null() } else { w.str(x.told.creator().date) }
+            w.close('}')
+        }
+        w.close(']')
+        w.kn("count", rows.len())
+        w.close('}')
+        return Output { text: ended(mut w), code: 0 }
+    }
+    let out = std.bytes.Bytes.new()
+    for x in rows {
+        for p in parts { match p { .Text { s } => out.push_bytes(s), .Field { name } => out.push_str(field(x, name)) } }
+        out.push_byte('\n')
+    }
+    Output { text: out, code: 0 }
+}
+
+test "a format of for-each-ref" {
+    for (text, want) in [("%(refname)", "refname"), ("a%%b%41%zz%", "'a%bA%zz%'"), ("%(objectname) x%(refname:short)", "objectname|' x'|refname:short"), ("", ""), ("%(committerdate:iso8601)%(HEAD)", "committerdate:iso8601|HEAD"), ("%(refname:lstrip=2)", "refname:lstrip=2")] {
+        let said: Vec<str> = []
+        for p in format(text)? { match p { .Text { s } => said.push("'${bgit.util.text(s)}'"), .Field { name } => said.push(name.clone()) } }
+        assert std.text.join(said, "|") == want
+    }
+    for bad in ["%(", "%(refname", "%(tree)", "%()", "%(refname refname:short)", "%(refname:strip=-2)", "%(refname:strip=)", "%(if)", "%(committerdate:relative)", "%(committerdate:)", "%(subject:sanitize)", "%(objectname:lstrip=1)"] { assert try { let _ = format(bad)?; false } catch { bgit.GitError { code, .. } => code == .BadArgs } }
+}
+
+test "fields of a ref" {
+    let who = bgit.commit.Person { name: "C", email: "c@d", at: 1700000000, date: "2023-11-14T23:43:20+01:30" }
+    let x = bgit.RefRow { name: "refs/heads/a/b", oid: bgit.odb.EMPTY_TREE, upstream_full: "refs/remotes/o/a", track: .Apart { ahead: 1, behind: 2 }, told: bgit.Told { committer: who } }
+    for (name, want) in [("refname:lstrip=2", "a/b"), ("refname:strip=0", "refs/heads/a/b"), ("refname:lstrip=4", ""), ("refname:lstrip=9", ""), ("upstream:lstrip=1", "remotes/o/a"), ("upstream:track", "[ahead 1, behind 2]"), ("upstream:track,nobracket", "ahead 1, behind 2"), ("upstream:trackshort", "<>"),
+        ("HEAD", " "), ("committeremail", "<c@d>"), ("authoremail", ""), ("committerdate", "Tue Nov 14 23:43:20 2023 +0130"), ("committerdate:iso8601", "2023-11-14 23:43:20 +0130"), ("creatordate:unix", "1700000000"), ("committerdate:raw", "1700000000 +0130"), ("committerdate:short", "2023-11-14"), ("authordate", ""), ("taggerdate:unix", "")] {
+        assert is_field(name) && field(x, name) == want
+    }
+    assert sort_keys(["refname", "-committerdate"])? == [(bgit.RefKey.Committer, true), (bgit.RefKey.Name, false)]
+    assert try { let _ = sort_keys(["version:refname"])?; false } catch { bgit.GitError { code, .. } => code == .BadArgs }
+}

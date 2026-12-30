@@ -118,8 +118,9 @@ git config core.warnAmbiguousRefs false; q topic; q --abbrev-ref topic; q --symb
 git branch origin/main 2>/dev/null || :; q --abbrev-ref main origin/main; q refs/heads/origin/main; q --abbrev-ref refs/heads/origin/main refs/remotes/origin/main refs/heads/topic refs/tags/topic; git branch -q -D origin/main
 cd d; export GIT_CEILING_DIRECTORIES="$(cd ..; pwd)"; q HEAD; q --git-dir; export GIT_CEILING_DIRECTORIES="$PWD"; q --git-dir; export GIT_CEILING_DIRECTORIES="$(cd ../..; pwd)"; q --git-common-dir; cd ../..; mkdir -p n/plain; cd n/plain; export GIT_CEILING_DIRECTORIES=":$(cd ..; pwd)"; q --show-toplevel"#
 
-/// `$2` is the side, `g` or `b`. Each case prints what the program says and everything that it leaves.
-const MAKE: str = r#"export GIT_AUTHOR_DATE='1700000000 +0000' GIT_COMMITTER_DATE='1700000000 +0000'; T=$1; mkdir "i$2"; cd "i$2"; here=$PWD; git config -f cfg init.defaultBranch trunk; git config -f nologs core.logAllRefUpdates false; printf '[include]\n\tpath = cfg\n' > more; printf '[init]\n\tdefaultBranch = sys\n' > sys
+/// `$2` is the side, `g` or `b`. Each case prints what the program says and everything that it leaves. The umask lets the group
+/// write, so that a file which bgit makes with 0644 where git asks for 0666 shows.
+const MAKE: str = r#"umask 002; export GIT_AUTHOR_DATE='1700000000 +0000' GIT_COMMITTER_DATE='1700000000 +0000'; T=$1; mkdir "i$2"; cd "i$2"; here=$PWD; git config -f cfg init.defaultBranch trunk; git config -f nologs core.logAllRefUpdates false; printf '[include]\n\tpath = cfg\n' > more; printf '[init]\n\tdefaultBranch = sys\n' > sys
 q() { echo "== $*"; c=0; "$T" "$@" > out 2> err || c=$?; sed "s|$here|HERE|g" out; grep -v '^hint' err | sed "s|$here|HERE|g" || :; echo "= $c"; }
 see() { find "$1" ! -name '*.sample' ! -path '*/objects/??*' -o -name info -o -name pack | sort -u | while IFS= read -r f; do ls -ld "$f" | awk '{ print substr($1, 1, 10) }' | tr '\n' ' '; echo "$f"; done; g=$1; if [ -d "$1/.git" ]; then g=$1/.git; fi; for f in HEAD config description info/exclude; do echo "-- $f"; cat "$g/$f"; done; git -C "$1" fsck --full --strict 2>&1; }
 q init plain; see plain; q init -q -b topic quiet; see quiet; q init --initial-branch=a/b sub/deep/er; ls -ld sub sub/deep | cut -c1-10; see sub/deep/er; q init --bare bare.git; see bare.git; q init --bare -b main two.git; see two.git; mkdir here; cd here; q init; cd ..; see here; q -C here init in; see here/in; mkdir full; echo x > full/a; q init full; see full
@@ -155,7 +156,7 @@ fn plumbing(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Process } f
         need(code == 2 && out == "" && wrong.starts_with("bgit: bad_args: "), "bad handoff for $word: $code $out$wrong")?
         left += 1
     }
-    for line in [":a", "@{2}", "HEAD@{1}", "main..topic", "^HEAD", "HEAD^@", "HEAD^{/x}", "HEAD --", "--all", "--short=x HEAD", "--abbrev-ref=loose HEAD", "--path-format=relative --git-dir", "HEAD :a", "ann-0-g0123456", "a --git-dir", "*"] {
+    for line in [":a", "@{2}", "HEAD@{1}", "main..topic", "^HEAD", "HEAD^@", "HEAD^{/x}", "HEAD --", "--all", "--short=x HEAD", "--abbrev-ref=x HEAD", "--path-format=relative --git-dir", "HEAD :a", "ann-0-g0123456", "a --git-dir", "*"] {
         let all: Vec<str> = ["rev-parse"]
         for w in line.split(" ") { all.push(w.clone()) }
         let (code, out, wrong) = bgit.cli.lab.tool(l, "n", all)?

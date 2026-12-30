@@ -48,6 +48,8 @@ pub struct Says {
     /// `Some(true)`: git treats it as binary; `Some(false)`: as text; `None`: its content decides.
     pub binary: Option<bool>
     pub eol: bgit.config.Eol
+    /// What `eol=crlf` or `eol=lf` says of the line ends on the disk.
+    pub crlf: Option<bool> = .None
     pub ident: bool
     /// The name of a filter, or "".
     pub filter: str
@@ -202,7 +204,7 @@ pub fn Attrs.of(mut a: Attrs, conf: bgit.config.Conf, path: str) -> Says needs {
     if to[EOL] == VALUE && (values[EOL] == "lf" || values[EOL] == "crlf") && kind is .None { kind = .Some(.Text) }
     Says {
         binary: if to[DIFF] == NO { .Some(true) } else if to[DIFF] == YES { .Some(false) } else if to[DIFF] == VALUE { conf.driver_binary(values[DIFF]) } else { .None },
-        eol: kind ?? conf.eol, ident: to[IDENT] == YES, filter: if to[FILTER] == VALUE { values[FILTER].clone() } else { "" },
+        eol: kind ?? conf.eol, crlf: if to[EOL] == VALUE && values[EOL] == "crlf" { .Some(true) } else if to[EOL] == VALUE && values[EOL] == "lf" { .Some(false) } else { .None }, ident: to[IDENT] == YES, filter: if to[FILTER] == VALUE { values[FILTER].clone() } else { "" },
         encoded: to[ENCODING] == VALUE && std.text.ascii_lower_str(values[ENCODING]) != "utf-8",
         merge: if to[MERGE] == NO { .Binary } else if to[MERGE] != VALUE || values[MERGE] == "text" { .Text } else if values[MERGE] == "binary" { .Binary }
             else if values[MERGE] == "union" { .Union } else if conf.has("merge.${values[MERGE]}.driver") { .Driver } else { .Text },

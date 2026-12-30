@@ -1,0 +1,218 @@
+namespace bgit
+
+// `git log` with a question to the content: -S, --grep, -L, and the symbols that a commit touches. A file behind the fence is
+// not searched. It is named as withheld, because an answer about it would be one about its content.
+
+/// What a commit of `log_where` has to do. Everything that is given has to be true.
+pub struct LogFilter {
+    /// `-S`: it changes how often this text stands in a file.
+    pub pickaxe: Option<str> = .None
+    /// It changes a line of a symbol of this name: a function, a type and the like, plain or with the names around it.
+    pub symbol: Option<str> = .None
+}
+
+/// Of one commit: the files that differ from its first parent. None for a merge, which `git log` does not look into.
+fn own_changes(mut r: Repo, o: bgit.util.Oid, spec: bgit.spec.Spec) -> Option<Vec<bgit.delta.Change>> needs { std.sys.Fs } fails { GitError } {
+    let at = r.graph.at(mut r.store, o)?.to_u64()
+    let tree = r.graph.nodes[at].tree
+    if r.graph.nodes[at].parents.len() > 1 { return .None }
+    let from = if r.graph.nodes[at].parents.len() == 0 { bgit.odb.EMPTY_TREE } else { let p = r.graph.nodes[r.graph.nodes[at].parents[0].to_u64()].oid; r.graph.tree(mut r.store, p)? }
+    .Some(bgit.delta.between(mut r.store, from, tree, spec)?)
+}
+
+/// The content of one side of a change as a diff sees it.
+fn side_text(mut r: Repo, e: bgit.tree.Ent) -> Vec<u8> needs { std.sys.Fs } fails { GitError } {
+    let b: Vec<u8> = []
+    if e.mode == bgit.tree.GITLINK { b.push_bytes("Subproject commit ${e.oid.hex()}\n") } else if e.mode != 0 { r.store.want(e.oid, bgit.odb.BLOB, mut b)? }
+    b
+}
+
+/// A search over many commits: what it has counted, and the files that it may not read.
+struct Hunting { counts: Map<bgit.util.Oid, u64>, withheld: Map<str, str> }
+
+/// Whether the fence keeps a change from the search.
+fn Hunting.closed(mut h: Hunting, r: Repo, path: str) -> bool {
+    if h.withheld.contains(path) { return true }
+    let .Some(why) = barred(r, path) else { return false }
+    h.withheld.insert(path.clone(), why)
+    true
+}
+
+/// How often `text` stands in one side; the places do not overlap.
+fn Hunting.count(mut h: Hunting, mut r: Repo, e: bgit.tree.Ent, text: str) -> u64 needs { std.sys.Fs } fails { GitError } {
+    if e.mode == 0 { return 0 }
+    if h.counts.lookup(e.oid) is .Some(n) { return n }
+    let b = side_text(mut r, e)?
+    let n: u64 = 0
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find(b, at, b.len(), text)
+        if at >= b.len() { break }
+        n += 1
+        at += text.len()
+    }
+    h.counts.insert(e.oid, n)
+    n
+}
+
+/// Whether a commit changes how often `text` stands in a file (diffcore-pickaxe). A file that only has another name is the same
+/// file. Which of several new files was which of several old ones, bgit does not say; it asks for git then.
+fn picked(mut r: Repo, mut h: Hunting, list: Vec<bgit.delta.Change>, text: str) -> bool needs { std.sys.Fs } fails { GitError } {
+    let gone: Vec<(bgit.rename.Gone, u64)> = []
+    let new: Vec<(bgit.rename.Gone, u64)> = []
+    for c in list {
+        if h.closed(r, c.path) { continue }
+        let a = h.count(mut r, c.old, text)?
+        let b = h.count(mut r, c.new, text)?
+        if c.old.mode != 0 && c.new.mode != 0 { if a != b { return true }; continue }
+        if c.new.mode == 0 { gone.push((bgit.rename.Gone { path: c.path.clone(), ent: c.old }, a)) } else { new.push((bgit.rename.Gone { path: c.path.clone(), ent: c.new }, b)) }
+    }
+    // The same content under another name takes nothing away and brings nothing.
+    let i: u64 = 0
+    while i < new.len() {
+        let twin = gone.len()
+        for k in 0..gone.len() { if gone[k].0.ent.oid == new[i].0.ent.oid { twin = k; break } }
+        if twin < gone.len() { gone.swap(twin, gone.len() - 1); gone.truncate(gone.len() - 1); new.swap(i, new.len() - 1); new.truncate(new.len() - 1) } else { i += 1 }
+    }
+    if !(new.any { n => n.1 > 0 }) { return gone.any { g => g.1 > 0 } }
+    if !(gone.any { g => g.1 > 0 }) { return true }
+    // A new file and an old one with different counts are a change whether or not they are the same file.
+    for n in new { if n.1 > 0 && !(gone.any { g => g.1 == n.1 }) { return true } }
+    for g in gone { if g.1 > 0 && !(new.any { n => n.1 == g.1 }) { return true } }
+    if new.len() > 1 || gone.len() > 1 { fail unsupported("a commit gives several files new names and changes them, and only git knows which is which") }
+    let was = [bgit.rename.Gone { path: g.0.path.clone(), ent: g.0.ent } for g in gone]
+    bgit.rename.source(mut r.store, new[0].0.path, new[0].0.ent, was)? is .None
+}
+
+/// The lines, from 0, of every symbol of this name in a file. `owner.name` and `name` both name it.
+fn lines_of(path: str, b: [u8], name: str) -> Vec<bgit.ranges.Run> {
+    let .Some(f) = bsafe.index.extract_file_facts(path, b, b.len(), 0) else { return [] }
+    [bgit.ranges.Run { from: s.start_line - 1, to: s.end_line } for s in f.symbols if s.name == name || s.qualified_name == name || s.qualified_name.ends_with(".$name")]
+}
+
+/// Whether a commit changes a line of the symbol `name`.
+fn touches(mut r: Repo, mut h: Hunting, list: Vec<bgit.delta.Change>, name: str) -> bool needs { std.sys.Fs } fails { GitError } {
+    // The last part of the name stands in every file that has the symbol: that is a cheap question before the dear one.
+    let parts = name.split(".")
+    let leaf = parts[parts.len() - 1].clone()
+    for c in list {
+        if c.old.mode == bgit.tree.GITLINK || c.new.mode == bgit.tree.GITLINK || h.closed(r, c.path) { continue }
+        if h.count(mut r, c.old, leaf)? + h.count(mut r, c.new, leaf)? == 0 { continue }
+        let a = side_text(mut r, c.old)?
+        let b = side_text(mut r, c.new)?
+        if bgit.util.is_binary(a) || bgit.util.is_binary(b) { continue }
+        let (x, y) = (lines_of(c.path, a, name), lines_of(c.path, b, name))
+        if x.len() == 0 && y.len() == 0 { continue }
+        for d in bgit.xdiff.between(a, b, bgit.xdiff.starts(a), bgit.xdiff.starts(b), algorithm(r)) {
+            for s in x { if d.n1 > 0 && d.i1 < s.to && d.i1 + d.n1 > s.from { return true } }
+            for s in y { if d.n2 > 0 && d.i2 < s.to && d.i2 + d.n2 > s.from { return true } }
+        }
+    }
+    false
+}
+
+/// `git log` with `-S`, `--grep` and the like. `says` is asked for the message of each commit; the library knows no patterns.
+pub fn Repo.log_where(mut r: Repo, o: LogOptions, f: LogFilter, says: str -> bool) -> Log needs { std.sys.Fs } fails { GitError } {
+    let spec = bgit.spec.from_paths(o.paths)?
+    let (tip, base, all) = walked(mut r, o, std.u64.MAX)?
+    let out = Log { tip, base, commits: [], truncated: false }
+    let h = Hunting { counts: Map.new(), withheld: Map.new() }
+    let b: Vec<u8> = []
+    for oid in all {
+        r.store.want(oid, bgit.odb.COMMIT, mut b)?
+        if !says(bgit.commit.shown(b).message) { continue }
+        if !(f.pickaxe is .None) || !(f.symbol is .None) {
+            let .Some(list) = own_changes(mut r, oid, spec)? else { continue }
+            if f.pickaxe is .Some(text) { if !picked(mut r, mut h, list, text)? { continue } }
+            if f.symbol is .Some(name) { h.counts.clear(); if !touches(mut r, mut h, list, name)? { continue } }
+        }
+        if out.commits.len() == o.limit { out.truncated = true; break }
+        out.commits.push(entry_of(oid, b)?)
+    }
+    let held = std.mem.take(mut h.withheld).into_entries()
+    held.sort_by { x, y => std.text.cmp(x.0, y.0) }
+    out.withheld = [Withheld { path: w.0.clone(), why: w.1.clone() } for w in held]
+    out
+}
+
+// ---- the history of lines ------------------------------------------------------------------------------------------------------
+
+/// The file at `path` in a commit, or the one that Git takes for its former self, with its path there.
+fn former(mut r: Repo, commit: bgit.util.Oid, path: str, ent: bgit.tree.Ent, child: bgit.util.Oid) -> Option<(str, bgit.tree.Ent)> needs { std.sys.Fs } fails { GitError } {
+    let tree = r.graph.tree(mut r.store, commit)?
+    if bgit.tree.lookup(mut r.store, tree, path)? is .Some(e) { if e.mode & 61440 == ent.mode & 61440 { return .Some((path.clone(), e)) } }
+    let gone = bgit.blame.removed(mut r.graph, mut r.store, r.index, commit, child)?
+    let .Some(k) = bgit.rename.source(mut r.store, path, ent, gone)? else { return .None }
+    .Some((gone[k].path.clone(), gone[k].ent))
+}
+
+/// `git log -L <lines>:<path>`: the commits that changed these lines, each with their patch. `lines`: "10,20", "10,+5" and the
+/// like, in the file as `o.tip` has it. A merge in which every parent has other lines is git's to explain.
+pub fn Repo.log_lines(mut r: Repo, o: LogOptions, lines: str, path: str) -> Log needs { std.sys.Fs } fails { GitError } {
+    if o.paths.len() > 0 { fail bad_args("-L<range>:<file> cannot be used with pathspec") }
+    if !(o.second is .None) { fail bad_args("-L takes one revision or a range, not two revisions") }
+    begin(mut r)?
+    let at = one_path(path)?
+    let tip = commit(mut r, o.tip)?
+    let base: Option<bgit.util.Oid> = if o.base is .Some(rev) { .Some(commit(mut r, rev)?) } else { .None }
+    let out = Log { tip, base, commits: [], truncated: false }
+    let tree = r.graph.tree(mut r.store, tip)?
+    let ent = bgit.tree.lookup(mut r.store, tree, at)? ?? fail not_found("There is no path $at in the commit")
+    if !blob_kind(ent.mode) { fail bad_args("$at is no file in ${o.tip}") }
+    if barred(r, at) is .Some(why) { fail refused("behind the fence: $why") }
+    // What the base reaches is not shown.
+    let inside: Option<Set<bgit.util.Oid>> = .None
+    if base is .Some(_) { let some: Set<bgit.util.Oid> = Set.new(); for x in r.graph.log(mut r.store, tip, base, [], std.u64.MAX)? { some.insert(x) }; inside = .Some(some) }
+    let data = side_text(mut r, ent)?
+    let span = bgit.blame.span(lines, bgit.xdiff.starts(data).len() - 1) catch { GitError { code, message } => fail GitError { code, message: message.replace("the file has only", "file $at has only") } }
+    let runs: Vec<bgit.ranges.Run> = [bgit.ranges.Run { from: span.first - 1, to: span.last }]
+    let cur = tip
+    let raw: Vec<u8> = []
+    loop {
+        if inside is .Some(some) { if !some.contains(cur) { break } }
+        let node = r.graph.at(mut r.store, cur)?.to_u64()
+        let parents: Vec<bgit.util.Oid> = [r.graph.nodes[p.to_u64()].oid for p in r.graph.nodes[node].parents]
+        let none = bgit.tree.Ent { mode: 0, oid: bgit.util.zero() }
+        let next: Option<(bgit.util.Oid, str, bgit.tree.Ent, Vec<u8>, Vec<bgit.ranges.Run>)> = .None
+        for i in 0..std.num.max(parents.len(), 1) {
+            let was: Option<(str, bgit.tree.Ent)> = if parents.len() == 0 { .None } else { former(mut r, parents[i], at, ent, cur)? }
+            let (old_path, old) = was ?? (at.clone(), none)
+            if barred(r, old_path) is .Some(why) { fail refused("behind the fence: $why") }
+            let text = side_text(mut r, old)?
+            let script = bgit.xdiff.plain(text, data, bgit.xdiff.starts(text), bgit.xdiff.starts(data))
+            let hits = bgit.ranges.touched(runs, script)
+            if parents.len() > 1 {
+                // The parent that has the same lines is the one that they come from.
+                if hits.len() == 0 { next = .Some((parents[i], old_path, old, text, bgit.ranges.before(runs, script, hits))); break }
+                if i + 1 == parents.len() { fail unsupported("the merge ${cur.hex()[..12]} changes these lines itself, and only git shows that") }
+                continue
+            }
+            let back = bgit.ranges.before(runs, script, hits)
+            if hits.len() > 0 {
+                if out.commits.len() == o.limit { out.truncated = true; return out }
+                r.store.want(cur, bgit.odb.COMMIT, mut raw)?
+                let e = entry_of(cur, raw)?
+                let left = bgit.patch.Side { short: abbreviate(mut r, old.oid, .None)?, mode: old.mode, oid: old.oid, data: std.bytes.Bytes.from_vec(text.clone()) }
+                let right = bgit.patch.Side { short: abbreviate(mut r, ent.oid, .None)?, mode: ent.mode, oid: ent.oid, data: std.bytes.Bytes.from_vec(data.clone()) }
+                if old.mode == 0 { left.short = "0".repeat(right.short.len()) }
+                // Git takes as many equal lines around a change as the longest run has, and no fewer than usual. That decides which line heads a hunk.
+                let context = bgit.patch.CONTEXT
+                for x in runs { context = std.num.max(context, x.to - x.from) }
+                let all = bgit.xdiff.between(text, data, bgit.xdiff.starts(text), bgit.xdiff.starts(data), algorithm(r))
+                let p = std.bytes.Bytes.new()
+                bgit.patch.followed(mut p, old_path, at, left, right, runs, all, bgit.patch.split(text, bgit.xdiff.starts(text), all, context))
+                e.path = at.clone()
+                e.patch = .Some(p)
+                out.commits.push(e)
+            }
+            if parents.len() == 1 && old.mode != 0 && back.len() > 0 { next = .Some((parents[0], old_path, old, text, back)) }
+        }
+        let .Some((commit, old_path, old, text, back)) = next else { break }
+        cur = commit
+        at = old_path
+        ent = old
+        data = text
+        runs = back
+    }
+    out
+}

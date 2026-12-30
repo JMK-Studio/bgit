@@ -1,0 +1,62 @@
+namespace bgit
+
+// `git show <rev>:<path>` into a file. The place is judged before a byte is written: never the Git folder, never through a link,
+// not outside the checkout and not over a file that is there, unless the caller says so.
+
+@derive(Copy)
+pub struct SaveOptions {
+    /// Replace a regular file that is there.
+    pub force: bool = false
+    /// Also a place outside the checkout.
+    pub outside: bool = false
+}
+
+pub struct Saved { pub path: str, pub replaced: bool }
+
+/// Whether a part of the path is a Git folder, in any spelling that a file system without case takes for one.
+fn gitty(path: str) -> bool { path.split("/").any { p => std.text.ascii_lower_str(p) == ".git" } }
+
+/// Write `data` to the absolute path `to`. A file in the place of a folder, a link, and what the fence covers are `Refused`.
+pub fn Repo.save(r: Repo, data: [u8], executable: bool, to: str, o: SaveOptions) -> Saved needs { std.sys.Fs } fails { GitError } {
+    let full = bgit.util.norm(to)
+    if !full.starts_with("/") || full == "/" { fail bad_args("\"$to\" is no absolute path of a file") }
+    let top = r.place.top.clone()
+    if top != "" && bgit.util.inside(full, top) && full != top { if behind(top, full[top.len() + (if top == "/" { 0 } else { 1 })..].clone()) { fail refused("$full: it lies behind a symbolic link") } }
+    let folder = bgit.util.dir(full).to_owned()
+    if folder == "" { folder = "/" }
+    if !bgit.disk.is_dir(bgit.disk.followed(folder)) { fail not_found("there is no folder $folder") }
+    let real = bgit.disk.followed(folder)
+    let place: str = if real == "/" { "/${bgit.util.base(full)}" } else { "$real/${bgit.util.base(full)}" }
+    if gitty(place) || bgit.util.inside(place, r.place.gitdir) || bgit.util.inside(place, r.place.common) { fail refused("$full: bgit writes no file into a Git folder") }
+    let within = top != "" && bgit.util.inside(place, top)
+    if !within && !o.outside { fail refused("$full does not lie in the checkout (--allow-outside permits it)") }
+    let shown: str = if within { place[top.len() + (if top == "/" { 0 } else { 1 })..].clone() } else { place[1..].clone() }
+    if barred(r, shown) is .Some(why) { fail refused("$full: behind the fence: $why (--no-fence permits it)") }
+    let there = bgit.disk.look(place)
+    if there is .Some(st) {
+        if !(st.kind is .File) { fail refused("$full: a folder, a link or a device is there") }
+        if !o.force { fail refused("$full exists already (--force replaces it)") }
+    }
+    bgit.write.place(place, data, executable, if there is .None { .Empty } else { .Taken })?
+    Saved { path: place, replaced: !(there is .None) }
+}
+
+test "MemFs: where a file may go" {
+    provide { std.sys.MemFs } {
+        for d in ["/r/.git/objects/pack", "/r/.git/refs", "/r/d", "/out"] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.write_text("/r/.git/HEAD", "ref: refs/heads/main\n")?
+        std.sys.write_text("/r/old", "old")?
+        std.sys.Fs.symlink("/out", "/r/way")?
+        let r = open("/r", Options {})?
+        defer close(move r)
+        let got = r.save(b"new", false, "/r/d/../d/x", SaveOptions {})?
+        assert got.path == "/r/d/x" && !got.replaced && std.sys.Fs.read_text("/r/d/x")? == "new"
+        assert r.save(b"new", false, "/r/old", SaveOptions { force: true })?.replaced && std.sys.Fs.read_text("/r/old")? == "new"
+        assert r.save(b"new", false, "/out/y", SaveOptions { outside: true })?.path == "/out/y"
+        for (to, code) in [("/r/old", Code.Refused), ("/r/d", .Refused), ("/r/way", .Refused), ("/r/way/x", .Refused), ("/out/x", .Refused), ("/r/.env", .Refused), ("/r/.git/x", .Refused), ("/r/.GIT/hooks", .NotFound), ("/r/no/x", .NotFound), ("x", .BadArgs)] {
+            assert try { let _ = r.save(b"bad", false, to, SaveOptions {})?; false } catch { GitError { code: c, .. } => c == code }
+        }
+        for to in ["/r/.git/config", "/out/.env", "/r/way/x"] { assert try { let _ = r.save(b"bad", false, to, SaveOptions { force: true, outside: true })?; false } catch { GitError { code, .. } => code == .Refused } }
+        assert std.sys.Fs.list("/out")?.len() == 1 && std.sys.Fs.list("/r/d")?.len() == 1
+    }
+}

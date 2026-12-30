@@ -1,7 +1,7 @@
 namespace bgit.cli
 
-// The small questions that scripts ask git: symbolic-ref, for-each-ref, remote, ls-files and blame. The text is git's, byte for
-// byte. What bgit reads in another way than git ends with exit code 2 or 4 and an empty standard output, so that a caller can ask
+// The small questions that scripts ask git: symbolic-ref, remote and blame; refs.blood has for-each-ref and listing.blood has
+// ls-files. The text is git's, byte for byte. What bgit reads in another way than git ends with exit code 2 or 4 and an empty standard output, so that a caller can ask
 // git instead.
 
 /// The repository around -C, the folder of -C in it, and that folder from the top of the checkout ("" or "src/").
@@ -40,99 +40,13 @@ fn symbolic_ref(a: Args) -> Output needs { std.sys.Env, std.sys.Fs } fails { bgi
             }
             return plain("$text\n", 0)
         }
-        .Plain => { if a.quiet { return plain("", 1) }; "ref $name is not a symbolic ref" }
+        .Plain => { if a.quiet { return Output { text: std.bytes.Bytes.new(), code: 1, missed: true } }; "ref $name is not a symbolic ref" }
         .Bad => "No such ref: $name"
     }
     if !a.json { return Output { text: std.bytes.Bytes.new(), code: 128, note: "fatal: $dead" } }
     let w = bgit.json.writer()
     bgit.render.error_json(bgit.not_found(dead), mut w)
     Output { text: ended(mut w), code: 128 }
-}
-
-// ---- for-each-ref -----------------------------------------------------------------------------------------------------------------
-
-/// A piece of a format: text as it is, or a field.
-enum Part { Text { s: std.bytes.Bytes }, Field { name: str } }
-
-const FIELDS: str = " refname refname:short objectname objectname:short objecttype upstream:short "
-
-/// `%(field)`, `%%` and `%41`. Any other percent sign is text, as in git.
-fn format(text: str) -> Vec<Part> fails { bgit.GitError } {
-    let b: [u8] = text
-    let out: Vec<Part> = []
-    let word = std.bytes.Bytes.new()
-    let i: u64 = 0
-    while i < b.len() {
-        if b[i] != '%' { word.push_byte(b[i]); i += 1; continue }
-        if i + 1 < b.len() && b[i + 1] == '(' {
-            let end = bgit.util.find(b, i, ')')
-            let name = bgit.util.text(b[i + 2..std.num.max(end, i + 2)])
-            if end >= b.len() || name.contains(" ") || !FIELDS.contains(" $name ") { fail bgit.bad_args("--format has a field that bgit does not know: %($name)") }
-            if word.len() > 0 { out.push(.Text(std.mem.take(mut word))) }
-            out.push(.Field(name))
-            i = end + 1
-            continue
-        }
-        if i + 1 < b.len() && b[i + 1] == '%' { word.push_byte('%'); i += 2; continue }
-        if i + 2 < b.len() && digit(b[i + 1]) < 16 && digit(b[i + 2]) < 16 { word.push_byte((digit(b[i + 1]) * 16 + digit(b[i + 2])).to_u8()); i += 3; continue }
-        word.push_byte('%')
-        i += 1
-    }
-    if word.len() > 0 { out.push(.Text(word)) }
-    out
-}
-
-fn asks(parts: Vec<Part>, field: str) -> bool { parts.any { p => if p is .Field { name } { name == field } else { false } } }
-
-fn for_each_ref(a: Args) -> Output needs { std.sys.Env, std.sys.Fs } fails { bgit.GitError } {
-    if a.json && !(a.format is .None) { fail bgit.bad_args("--format and --json exclude each other") }
-    let parts = format(a.format ?? "%(objectname) %(objecttype)%09%(refname)")?
-    let short = a.json || asks(parts, "refname:short")
-    let up = a.json || asks(parts, "upstream:short")
-    let id = !a.json && asks(parts, "objectname:short")
-    let kind = a.json || asks(parts, "objecttype")
-    let (r, _) = placed(a)?
-    defer bgit.close(move r)
-    let q = bgit.RefQuery { patterns: a.words[1..].to_vec(), limit: a.count, descending: (a.sort ?? "") == "-refname", short, id, kind, upstream: up }
-    if up { check_tracking(settled(r, "the upstream", { k => tracking_key(k) })?, r.conf.entries)? }
-    if short || up { q.strict = wary(r)? }
-    if id { q.least = digits(r)? }
-    let rows = r.ref_rows(q)?
-    if a.json {
-        let w = bgit.json.writer()
-        w.open('{')
-        w.key("refs")
-        w.open('[')
-        for x in rows {
-            w.open('{')
-            w.kv("refname", x.name); w.kv("short", x.short); w.kv("sha", x.oid.hex()); w.kv("type", x.kind)
-            w.key("upstream")
-            if x.upstream == "" { w.null() } else { w.str(x.upstream) }
-            w.close('}')
-        }
-        w.close(']')
-        w.kn("count", rows.len())
-        w.close('}')
-        return Output { text: ended(mut w), code: 0 }
-    }
-    let out = std.bytes.Bytes.new()
-    for x in rows {
-        for p in parts {
-            match p {
-                .Text { s } => out.push_bytes(s)
-                .Field { name } => match name {
-                    "refname" => out.push_str(x.name)
-                    "refname:short" => out.push_str(x.short)
-                    "objectname" => x.oid.push_hex(mut out)
-                    "objectname:short" => out.push_str(x.id)
-                    "objecttype" => out.push_str(x.kind)
-                    _ => out.push_str(x.upstream)
-                }
-            }
-        }
-        out.push_byte('\n')
-    }
-    Output { text: out, code: 0 }
 }
 
 // ---- remote -----------------------------------------------------------------------------------------------------------------------
@@ -229,102 +143,6 @@ fn remote(a: Args) -> Output needs { std.sys.Env, std.sys.Fs } fails { bgit.GitE
         for u in if x.pushes.len() > 0 { x.pushes } else { x.urls } { out.push_str("${x.name}\t$u (push)\n") }
     }
     Output { text: out, code: 0 }
-}
-
-// ---- ls-files ---------------------------------------------------------------------------------------------------------------------
-
-/// A path of the command line, seen from the top of the checkout. `prefix`: the folder of -C with a slash, or "".
-fn pick(word: str, prefix: str, top: str) -> bgit.Pick needs { std.sys.Fs } fails { bgit.GitError } {
-    if word == "" || word.starts_with(":") { fail bgit.bad_args("bgit reads no empty path and no pathspec magic (\"$word\")") }
-    let b: [u8] = word
-    let star = b.len()
-    for i in 0..b.len() { if bgit.wild.special(b[i]) { star = i; break } }
-    let glob = star < b.len()
-    let ends = word.ends_with("/") || word == "." || word == ".." || word.ends_with("/.") || word.ends_with("/..")
-    if glob && ends { fail bgit.bad_args("bgit does not read a pattern with a slash at its end (\"$word\")") }
-    let full: str = if word.starts_with("/") { "" } else { prefix.clone() }
-    if word.starts_with("/") {
-        full = bgit.util.norm(word)
-        if !bgit.util.inside(full, top) { full = "${bgit.disk.followed(bgit.util.dir(full).to_owned())}/${bgit.util.base(full)}" }
-        if !bgit.util.inside(full, top) { fail bgit.bad_args("'$word' is outside repository at '$top'") }
-        if glob { fail bgit.bad_args("bgit does not read an absolute path with a pattern (\"$word\")") }
-        return bgit.Pick { text: if full.len() == top.len() { "" } else { full[(if top == "/" { 1 } else { top.len() + 1 })..].clone() }, folder: ends }
-    }
-    let text = bgit.util.norm("$full$word")
-    if text == ".." || text.starts_with("../") { fail bgit.bad_args("'$word' is outside repository at '$top'") }
-    if text == "." { text = "" }
-    if !glob { return bgit.Pick { text, folder: ends } }
-    // What is left of the folder of -C stands for itself, whatever signs it holds.
-    let own = prefix
-    let head = if bgit.util.dir(word[..star].clone()) == "" { "" } else { bgit.util.dir(word[..star].clone()).to_owned() }
-    let base = bgit.util.norm("$own$head")
-    let literal = if base == "." || base == "" { 0 } else { std.num.min(base.len() + 1, text.len()) }
-    if !text.starts_with(if literal == 0 { "" } else { base }) { fail bgit.bad_args("bgit does not read this pattern (\"$word\")") }
-    let t: [u8] = text
-    while literal < t.len() && !bgit.wild.special(t[literal]) { literal += 1 }
-    bgit.Pick { text, glob: true, literal }
-}
-
-/// A path from the top of the checkout, as it is seen from the folder `prefix`.
-fn seen_from(path: str, prefix: str) -> str {
-    if path == prefix && prefix != "" { return "./" }
-    let up: str = ""
-    let from: str = prefix.clone()
-    while from.len() > 0 && !path.starts_with(from) {
-        up.push("../")
-        let parent = bgit.util.dir(from[..from.len() - 1].clone()).to_owned()
-        from = if parent == "" { "" } else { "$parent/" }
-    }
-    "$up${path[from.len()..]}"
-}
-
-fn ls_files(a: Args) -> Output needs { std.sys.Env, std.sys.Fs } fails { bgit.GitError } {
-    for name in ["GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"] { if !(std.sys.Env.var(name) is .None) { fail bgit.unsupported("$name is set, and bgit does not follow it") } }
-    let (r, here) = placed(a)?
-    defer bgit.close(move r)
-    let prefix = below(r, here)?
-    let given = a.words[1..].to_vec()
-    for p in a.paths { given.push(p.clone()) }
-    let picks: Vec<bgit.Pick> = []
-    for w in given { picks.push(pick(w, prefix, r.place.top)?) }
-    if picks.len() == 0 && prefix != "" { picks.push(bgit.Pick { text: prefix[..prefix.len() - 1].clone(), folder: true }) }
-    let found = r.tracked(picks, a.has("--error-unmatch"))?
-    let missed = if a.has("--error-unmatch") { [given[i].clone() for i in 0..given.len() if !found.hits[i]] } else { [] }
-    let code: u8 = if missed.len() > 0 { 1 } else { 0 }
-    if a.json {
-        let w = bgit.json.writer()
-        w.open('{')
-        w.key("files")
-        w.open('[')
-        for p in found.files { w.str(seen_from(p, prefix)) }
-        w.close(']')
-        w.kn("count", found.files.len())
-        w.key("unmatched")
-        w.open('[')
-        for p in missed { w.str(p) }
-        w.close(']')
-        w.close('}')
-        return Output { text: ended(mut w), code }
-    }
-    let nul = a.has("--null")
-    let open = !nul && quotes_less(r)?
-    let out = std.bytes.Bytes.new()
-    for p in found.files {
-        let path = seen_from(p, prefix)
-        if nul { out.push_str(path); out.push_byte(0); continue }
-        if open { bgit.util.push_quoted_open(mut out, path) } else { bgit.util.push_quoted(mut out, path) }
-        out.push_byte('\n')
-    }
-    let note = std.text.join([for_missed(p) for p in missed], "\n")
-    Output { text: out, code, note: if missed.len() > 0 { "$note\nDid you forget to 'git add'?" } else { "" } }
-}
-
-fn for_missed(p: str) -> str { "error: pathspec '$p' did not match any file(s) known to git" }
-
-/// Whether core.quotePath is off, so that letters beyond ASCII stay as they are.
-fn quotes_less(r: bgit.Repo) -> bool needs { std.sys.Env, std.sys.Fs } fails { bgit.GitError } {
-    let .Some(v) = r.setting(user()?, "core.quotepath")? else { return false }
-    !bgit.config.truth(bgit.config.Entry { key: "core.quotePath", value: v, bare: false })?
 }
 
 // ---- blame ------------------------------------------------------------------------------------------------------------------------
@@ -460,29 +278,6 @@ fn blame_json(b: bgit.Blame, at: Vec<u64>) -> std.bytes.Bytes {
 test "blame leaves external mailmaps to Git" {
     assert bends_blame("mailmap.file") && bends_blame("mailmap.blob")
     assert !bends_blame("user.name")
-}
-
-test "a format of for-each-ref" {
-    for (text, want) in [("%(refname)", "refname"), ("a%%b%41%zz%", "'a%bA%zz%'"), ("%(objectname) x%(refname:short)", "objectname|' x'|refname:short"), ("", "")] {
-        let said: Vec<str> = []
-        for p in format(text)? { match p { .Text { s } => said.push("'${bgit.util.text(s)}'"), .Field { name } => said.push(name.clone()) } }
-        assert std.text.join(said, "|") == want
-    }
-    for bad in ["%(", "%(refname", "%(authorname)", "%()", "%(refname refname:short)", "%(refname:strip=2)", "%(if)"] { assert try { let _ = format(bad)?; false } catch { bgit.GitError { code, .. } => code == .BadArgs } }
-}
-
-test "paths from a folder" {
-    for (path, prefix, want) in [("new/", "new/", "./"), ("a/b", "", "a/b"), ("a/b", "a/", "b"), ("c", "a/", "../c"), ("a/c/d", "a/b/", "../c/d"), ("ab/c", "a/b/", "../../ab/c")] { assert seen_from(path, prefix) == want }
-}
-
-test "MemFs: what a path of ls-files picks" {
-    provide { std.sys.MemFs } {
-        for (word, prefix, text, folder, literal) in [("a", "", "a", false, 0u64), ("a/", "s/", "s/a", true, 0), (".", "s/", "s", true, 0), ("..", "s/", "", true, 0), ("*.c", "s/", "s/*.c", false, 2), ("../x*", "s/", "x*", false, 1), ("d/*", "[s]/", "[s]/d/*", false, 6), ("/top/q", "s/", "q", false, 0), ("*", "", "*", false, 0)] {
-            let p = pick(word, prefix, "/top")?
-            assert p.text == text && p.folder == folder && (!p.glob || p.literal == literal)
-        }
-        for bad in ["", ":x", ":(top)x", "../../x", "/other/x", "*/"] { assert try { let _ = pick(bad, "s/", "/top")?; false } catch { bgit.GitError { code, .. } => code == .BadArgs } }
-    }
 }
 
 test "remotes and dates" {

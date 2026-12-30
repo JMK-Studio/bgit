@@ -1,0 +1,263 @@
+namespace bgit
+
+// A comparison as a list of hunks, each with the function around it, for a reader who wants to pick before they read: `bgit diff
+// --hunk-index`, `--by-symbol` and `bgit lane-diff`. Names of symbols come from `bsafe.index`, which gives none of a file behind
+// the fence.
+
+/// One hunk, counted from 1 as in its `@@` line.
+pub struct HunkRow {
+    /// The same for as long as the changed lines are the same, wherever they stand in the file.
+    pub id: str
+    /// The innermost symbol around the first changed line that is in one, with the names around it, and its kind; "" when there is none.
+    pub symbol: str
+    pub kind: str
+    pub old_start: u64, pub old_lines: u64, pub new_start: u64, pub new_lines: u64
+    pub added: u64, pub deleted: u64
+    /// The first changed line that is not empty, cut to 120 bytes: a mark to find the place by in another version.
+    pub anchor: str
+}
+
+/// `change`: "added" when only the new side has the symbol, "deleted" when only the old one does, else "changed".
+pub struct SymbolChange { pub name: str, pub kind: str, pub change: str }
+
+pub struct FileHunks {
+    pub path: str
+    pub status: str
+    /// Binary files, submodules and files of which only the mode changed have no hunks.
+    pub binary: bool = false
+    pub hunks: Vec<HunkRow> = []
+    pub added: u64 = 0
+    pub deleted: u64 = 0
+    pub symbols: Vec<SymbolChange> = []
+}
+
+pub struct HunkIndex {
+    pub files: Vec<FileHunks>
+    pub withheld: Vec<Withheld>
+}
+
+/// How many hunks there are, and how many lines they add and delete.
+pub fn HunkIndex.totals(x: HunkIndex) -> (u64, u64, u64) {
+    let out: (u64, u64, u64) = (0, 0, 0)
+    for f in x.files { out = (out.0 + f.hunks.len(), out.1 + f.added, out.2 + f.deleted) }
+    out
+}
+
+/// What has to stay the same for a page of this index to follow another one.
+pub fn HunkIndex.fingerprint(x: HunkIndex) -> str {
+    let parts: Vec<str> = []
+    for f in x.files {
+        parts.push("${f.status} ${f.path}")
+        for h in f.hunks { parts.push("${h.id} ${h.old_start} ${h.new_start}") }
+    }
+    for w in x.withheld { parts.push(w.path.clone()) }
+    bsafe.handle.tree_fingerprint(parts)
+}
+
+fn kind_slug(k: bsafe.index.SymbolKind) -> str {
+    match k {
+        .Fn => "function", .Method => "method", .Class => "class", .Struct => "struct", .Enum => "enum", .Trait => "trait", .Const => "const",
+        .Test => "test", .Route => "route", .Table => "table", .Heading => "heading", .Other => "other",
+    }
+}
+
+/// The symbols of one side of a file, and for each line the innermost one: its place in `list` plus 1, or 0.
+struct Owners { list: Vec<(str, str)>, at: Vec<u64> }
+
+fn owners(path: str, b: [u8], lines: u64) -> Owners {
+    let out = Owners { list: [], at: Vec.filled<u64>(lines, 0) }
+    let .Some(f) = bsafe.index.extract_file_facts(path, b, b.len(), 0) else { return out }
+    let spans: Vec<(u64, u64, u64)> = []
+    for s in f.symbols {
+        if s.start_line == 0 || s.end_line < s.start_line { continue }
+        spans.push((s.start_line - 1, std.num.min(s.end_line, lines), out.list.len()))
+        out.list.push((if s.qualified_name == "" { s.name.clone() } else { s.qualified_name.clone() }, kind_slug(s.kind)))
+    }
+    // The long ones first, so that the short ones inside them lie on top.
+    spans.sort_by { x, y => std.Ord.cmp(y.1 - std.num.min(y.0, y.1), x.1 - std.num.min(x.0, x.1)) }
+    for (from, to, k) in spans { for i in from..to { out.at[i] = k + 1 } }
+    out
+}
+
+fn Owners.of(o: Owners, line: u64) -> Option<(str, str)> {
+    if line >= o.at.len() || o.at[line] == 0 { return .None }
+    .Some(o.list[o.at[line] - 1].clone())
+}
+
+/// The first line of these that is not empty, without the blanks around it, cut where a letter ends.
+fn anchor_of(b: [u8], at: Vec<u64>, from: u64, to: u64) -> str {
+    for i in from..to {
+        let line = bgit.util.trim(b[at[i]..at[i + 1]])
+        if line.len() == 0 { continue }
+        let n: u64 = 0
+        while n < line.len() { let next = n + (std.bytes.utf8_step(line, n) catch { std.Malformed { .. } => break }); if next > 120 { break }; n = next }
+        return bgit.util.text(line[..n])
+    }
+    ""
+}
+
+/// The hunks of one file, whose two sides are `a` and `b`.
+fn hunks_of(path: str, status: str, a: [u8], b: [u8], how: bgit.xdiff.Algorithm) -> FileHunks {
+    let out = FileHunks { path: path.clone(), status: status.clone() }
+    let (at1, at2) = (bgit.xdiff.starts(a), bgit.xdiff.starts(b))
+    let all = bgit.xdiff.between(a, b, at1, at2, how)
+    let (left, right) = (owners(path, a, at1.len() - 1), owners(path, b, at2.len() - 1))
+    let seen: Map<str, u64> = Map.new()
+    let sides: Map<str, (str, bool, bool)> = Map.new()
+    let order: Vec<str> = []
+    for h in bgit.patch.split(a, at1, all, bgit.patch.CONTEXT) {
+        let row = HunkRow { id: "", symbol: "", kind: "", old_start: if h.e1 == h.s1 { h.s1 } else { h.s1 + 1 }, old_lines: h.e1 - h.s1, new_start: if h.e2 == h.s2 { h.s2 } else { h.s2 + 1 }, new_lines: h.e2 - h.s2, added: 0, deleted: 0, anchor: "" }
+        let text = std.bytes.Bytes.new()
+        text.push_str("$path\n")
+        // The first symbol on each side; the new one counts more.
+        let first: [(str, str); 2] = [("", ""), ("", "")]
+        for c in all.view_of()[h.first..h.last + 1] {
+            row.added += c.n2
+            row.deleted += c.n1
+            for i in c.i1..c.i1 + c.n1 { text.push_byte('-'); text.push_bytes(a[at1[i]..at1[i + 1]]) }
+            for i in c.i2..c.i2 + c.n2 { text.push_byte('+'); text.push_bytes(b[at2[i]..at2[i + 1]]) }
+            if row.anchor == "" { row.anchor = anchor_of(b, at2, c.i2, c.i2 + c.n2) }
+            if row.anchor == "" { row.anchor = anchor_of(a, at1, c.i1, c.i1 + c.n1) }
+            for old in [true, false] {
+                let (from, n) = if old { (c.i1, c.n1) } else { (c.i2, c.n2) }
+                for i in from..from + n {
+                    let .Some((name, kind)) = (if old { left.of(i) } else { right.of(i) }) else { continue }
+                    let k: u64 = if old { 1 } else { 0 }
+                    if first[k].0 == "" { first[k] = (name.clone(), kind.clone()) }
+                    if !sides.contains(name) {
+                        order.push(name.clone())
+                        sides.insert(name.clone(), (kind, left.list.any { s => s.0 == name }, right.list.any { s => s.0 == name }))
+                    }
+                }
+            }
+        }
+        let around = if first[0].0 != "" { first[0].clone() } else { first[1].clone() }
+        row.symbol = around.0.clone()
+        row.kind = around.1.clone()
+        let id: str = bgit.util.object_id("hunk", text).hex()[..12].clone()
+        let nth = (seen.lookup(id) ?? 0) + 1
+        seen.insert(id.clone(), nth)
+        row.id = if nth == 1 { id } else { "$id-$nth" }
+        out.added += row.added
+        out.deleted += row.deleted
+        out.hunks.push(row)
+    }
+    for name in order {
+        let .Some((kind, old, new)) = sides.lookup(name) else { continue }
+        out.symbols.push(SymbolChange { name: name.clone(), kind, change: if old && new { "changed" } else if new { "added" } else { "deleted" } })
+    }
+    out
+}
+
+/// `diff` as an index of its hunks. A file that must not be shown is named in `withheld` and gives no hunk.
+pub fn Repo.hunks(mut r: Repo, g: Range, paths: Vec<str>) -> HunkIndex needs { std.sys.Fs } fails { GitError } {
+    begin(mut r)?
+    let spec = bgit.spec.from_paths(paths)?
+    let t = whole_view(mut r)?
+    let out = HunkIndex { files: [], withheld: [] }
+    let how = algorithm(r)
+    for c in changes(mut r, mut t, g, spec)? {
+        match sides(mut r, mut t, c)? {
+            .Err(why) => out.withheld.push(Withheld { path: c.path.clone(), why: why.clone() })
+            .Ok(both) => {
+                let binary = t.attrs.of(t.conf, c.path)?.binary
+                let module = c.old.mode == bgit.tree.GITLINK || c.new.mode == bgit.tree.GITLINK
+                if module || dark_side(both.0, binary) || dark_side(both.1, binary) { out.files.push(FileHunks { path: c.path.clone(), status: c.letter(), binary: !module }) }
+                else { out.files.push(hunks_of(c.path, c.letter(), both.0.data, both.1.data, how)) }
+            }
+        }
+    }
+    out
+}
+
+/// What a branch did since it left another one.
+pub struct Lane {
+    pub base: bgit.util.Oid
+    pub head: bgit.util.Oid
+    pub merge_base: bgit.util.Oid
+    /// How many commits only `head` has, and how many only `base`.
+    pub ahead: u64
+    pub behind: u64
+    /// The commits of `head` that `base` lacks, the newest first.
+    pub log: Log
+    pub index: HunkIndex
+}
+
+/// The commits and the changes of `head` since it left `base`; `limit` counts for the commits that are named.
+pub fn Repo.lane(mut r: Repo, base: str, head: str, paths: Vec<str>, limit: u64) -> Lane needs { std.sys.Fs } fails { GitError } {
+    let (a, b) = (r.resolve(base)?, r.resolve(head)?)
+    let .Some(fork) = r.merge_base(base, head)? else { fail not_found("$base and $head have no common ancestor") }
+    let (ahead, behind) = r.ahead_behind(head, base)?
+    let log = r.log(LogOptions { tip: b.hex(), base: .Some(a.hex()), paths: paths.clone(), limit })?
+    let index = r.hunks(.Between { from: fork.hex(), to: b.hex() }, paths)?
+    Lane { base: a, head: b, merge_base: fork, ahead, behind, log, index }
+}
+
+// ---- a merge on trial ----------------------------------------------------------------------------------------------------------
+
+/// A part of a file in dispute: from the line of `<<<<<<<` to that of `>>>>>>>`, counted from 1.
+pub struct Disputed { pub line: u64, pub lines: u64, pub text: str }
+
+/// `found` and `withheld` stand beside `merge.conflicts`, in its order.
+pub struct Trial { pub ours: bgit.util.Oid, pub theirs: bgit.util.Oid, pub merge: bgit.merge_tree.Merge, pub found: Vec<Vec<Disputed>>, pub withheld: Vec<Option<str>> }
+
+/// Whether a line is a conflict marker of `sign` for the side `name`.
+fn marks(line: [u8], sign: u8, name: str) -> bool {
+    let n: u64 = 0
+    while n < line.len() && line[n] == sign { n += 1 }
+    n >= 7 && bgit.util.text(bgit.util.trim(line[n..])) == bgit.util.text(bgit.util.trim(name))
+}
+
+fn disputed(b: [u8], ours: str, theirs: str) -> Vec<Disputed> {
+    let out: Vec<Disputed> = []
+    let at = bgit.xdiff.starts(b)
+    let open: Option<u64> = .None
+    for i in 0..at.len() - 1 {
+        let line = b[at[i]..at[i + 1]]
+        if open is .Some(from) {
+            if marks(line, '>', theirs) { out.push(Disputed { line: from + 1, lines: i + 1 - from, text: std.text.from_utf8_lossy(b[at[from]..at[i + 1]]) }); open = .None }
+        } else if marks(line, '<', ours) { open = .Some(i) }
+    }
+    out
+}
+
+/// Merge two commits in memory and give the lines of each conflict. No object, no ref and no file is written.
+pub fn Repo.trial_merge(mut r: Repo, ours: str, theirs: str, unrelated: bool) -> Trial needs { std.sys.Fs } fails { GitError } {
+    let m = merge(mut r, ours, theirs, unrelated)?
+    let (a, b) = (commit(mut r, ours)?, commit(mut r, theirs)?)
+    let out = Trial { ours: a, theirs: b, merge: move m, found: [], withheld: [] }
+    for c in out.merge.conflicts {
+        let why = barred(r, c.path)
+        let list: Vec<Disputed> = []
+        if why is .None && c.hunks > 0 {
+            let place: str = if c.moved.len() > 0 { c.moved[0].clone() } else { c.path.clone() }
+            if r.file_in(out.merge.tree, place)? is .Some(f) { list = disputed(f.data, ours, theirs) }
+        }
+        out.found.push(list)
+        out.withheld.push(why)
+    }
+    out
+}
+
+test "hunks keep their ids and know their symbols" {
+    let a: str = "def one():\n    return 1\n\n\n\n\n\n\n\ndef two():\n    return 2\n"
+    let b: str = "def one():\n    return 7\n\n\n\n\n\n\n\ndef two():\n    return 2\n\n\ndef new():\n    pass\n"
+    let f = hunks_of("m.py", "M", a, b, .Myers)
+    assert f.hunks.len() == 2 && f.added == 5 && f.deleted == 1
+    assert f.hunks[0].symbol.ends_with("one") && f.hunks[0].kind == "function" && f.hunks[0].anchor == "return 7" && f.hunks[0].old_start == 1 && f.hunks[0].id != f.hunks[1].id
+    assert f.symbols.len() == 2 && f.symbols[0].change == "changed" && f.symbols[1].change == "added" && f.symbols[1].name.ends_with("new")
+    let moved = hunks_of("m.py", "M", "x = 1\n\n\n\n\n$a", "x = 1\n\n\n\n\n$b", .Myers)
+    assert moved.hunks[0].id == f.hunks[0].id && moved.hunks[0].new_start != f.hunks[0].new_start
+    // The same lines twice in one file are two hunks.
+    let twice = hunks_of("t", "M", "a\n\n\n\n\n\n\n\n\na\n", "b\n\n\n\n\n\n\n\n\nb\n", .Myers)
+    assert twice.hunks.len() == 2 && twice.hunks[1].id == "${twice.hunks[0].id}-2" && twice.hunks[0].symbol == ""
+    let x = HunkIndex { files: [f.clone()], withheld: [] }
+    let y = HunkIndex { files: [moved.clone()], withheld: [] }
+    assert x.totals() == (2, 5, 1) && x.fingerprint() == HunkIndex { files: [f.clone()], withheld: [] }.fingerprint() && x.fingerprint() != y.fingerprint()
+}
+
+test "the lines in dispute" {
+    let text: str = "a\n<<<<<<< main\nx\n=======\ny\n>>>>>>> topic\nb\n<<<<<<< other\n<<<<<<<<<< main\n>>>>>>>>>> topic\n"
+    let got = disputed(text, "main", "topic")
+    assert got.len() == 2 && got[0].line == 2 && got[0].lines == 5 && got[0].text.starts_with("<<<<<<< main\nx\n") && got[1].line == 9 && got[1].lines == 2
+}

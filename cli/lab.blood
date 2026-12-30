@@ -1,7 +1,7 @@
 namespace bgit.cli.lab
 
 // What the torture checks stand on: a folder of their own, stock Git behind a clean environment, and bgit's own commands
-// in this process. A child that hangs is stopped after two minutes; no check fails for being slow.
+// in this process. A child that hangs is stopped after two minutes; only check 35 fails for a slow answer.
 
 /// Why a check failed.
 pub struct Broken { pub what: str }

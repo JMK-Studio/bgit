@@ -1,0 +1,227 @@
+namespace bgit
+
+// The writes that take something back on this machine: `amend`, `reset --soft` and `branch --prune-merged`. Each one says first
+// what it would do (`dry_run`), and gives the ids that undo it. None of them knows a remote as more than a name: a ref below
+// refs/remotes is read and never written, and there is no way to push.
+
+/// The branches that nobody rewrites or deletes by accident, whatever they are called elsewhere.
+const PROTECTED: [str; 4] = ["main", "master", "trunk", "develop"]
+
+/// The branches that are protected here: the usual names, and the default branch of each remote.
+fn protected_names(mut r: Repo) -> Set<str> needs { std.sys.Fs } fails { GitError } {
+    let out: Set<str> = Set.new()
+    for name in PROTECTED { out.insert(name.clone()) }
+    for n in r.refs.all("refs/remotes")? {
+        if !n.name.ends_with("/HEAD") { continue }
+        let lead: str = n.name[..n.name.len() - 4].clone()
+        let (to, _) = r.refs.follow(n.name)?
+        if to != n.name && to.starts_with(lead) { out.insert(to[lead.len()..].clone()) }
+    }
+    out
+}
+
+/// Whether a ref of a remote reaches the commit, so that others may have it.
+fn pushed(mut r: Repo, o: bgit.util.Oid) -> bool needs { std.sys.Fs } fails { GitError } {
+    let seen: Set<bgit.util.Oid> = Set.new()
+    for n in r.refs.all("refs/remotes")? {
+        if !seen.insert(n.oid) { continue }
+        if n.oid == o { return true }
+        if r.graph.apart(mut r.store, o, n.oid)?.0 == 0 { return true }
+    }
+    false
+}
+
+/// What waits for its end in the Git folder of this checkout, when it is one of `files`.
+fn waiting(r: Repo, files: [str]) -> Option<str> needs { std.sys.Fs } {
+    for f in files { if !(bgit.disk.see("${r.place.gitdir}/$f") is .Gone) { return .Some(f.clone()) } }
+    .None
+}
+
+// ---- amend -----------------------------------------------------------------------------------------------------------------------
+
+pub struct AmendOptions {
+    /// As for a commit. `amend` is taken as set.
+    pub commit: CommitOptions
+    /// Also on a protected branch, and for a commit that a remote has.
+    pub rewrite: bool = false
+}
+
+pub struct Amended { pub old: bgit.util.Oid, pub done: Committed, pub pushed: bool, pub protected: bool }
+
+/// `git commit --amend` with a look before it: a commit that a remote has, and one on a protected branch, stay unless `rewrite`
+/// says otherwise.
+pub fn Repo.amend(mut r: Repo, o: AmendOptions) -> Amended needs { std.sys.Fs, System } fails { GitError } {
+    begin(mut r)?
+    checkout(r)?
+    let head = r.refs.head()?
+    let .Some(old) = head.oid else { fail bad_args("there is no commit to amend yet") }
+    let protected = false
+    let name: str = ""
+    if head.branch is .Some(full) { if full.starts_with("refs/heads/") { name = full[11..].clone(); protected = protected_names(mut r)?.contains(name) } }
+    let shared = pushed(mut r, old)?
+    if !o.rewrite && protected { fail refused("$name is a protected branch: --allow-local-rewrite amends its last commit all the same. Nothing is ever pushed") }
+    if !o.rewrite && shared { fail refused("a remote has ${old.hex()[..12]} already, and to amend it would part the two: --allow-local-rewrite does it all the same. Nothing is ever pushed") }
+    // Who has moved HEAD since this look wins.
+    let c = o.commit.clone()
+    c.amend = true
+    if c.expected_head is .None { c.expected_head = .Some(old.hex()) }
+    let done = r.commit(c)?
+    Amended { old, done, pushed: shared, protected }
+}
+
+// ---- reset --soft ------------------------------------------------------------------------------------------------------------------
+
+pub struct ResetOptions {
+    pub rev: str
+    pub expected_head: Option<str> = .None
+    pub dry_run: bool = false
+    pub now: bgit.ident.Stamp
+    pub committer: bgit.ident.Who = bgit.ident.Who {}
+    pub user: bgit.ident.User = bgit.ident.User {}
+}
+
+/// `left`: how many commits only the old place reaches.
+pub struct Reset { pub old: bgit.util.Oid, pub new: bgit.util.Oid, pub branch: Option<str>, pub left: u64, pub pushed: bool }
+
+/// `git reset --soft`: the branch, or a detached HEAD, names another commit. The index and the files stay. ORIG_HEAD gets the old id.
+pub fn Repo.reset_soft(mut r: Repo, o: ResetOptions) -> Reset needs { std.sys.Fs, System } fails { GitError } {
+    begin(mut r)?
+    checkout(r)?
+    if waiting(r, ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"]) is .Some(f) { fail refused("$f exists: a merge, cherry-pick or revert is not finished") }
+    r.index.open(r.place.gitdir)?
+    if r.index.conflicts.len() > 0 { fail refused("${r.index.conflicts.len()} paths are in dispute, first ${r.index.conflicts[0].path}") }
+    let head = r.refs.head()?
+    let .Some(old) = head.oid else { fail bad_args("the branch has no commit yet") }
+    if o.expected_head is .Some(want) { if std.text.ascii_lower_str(want) != old.hex() { fail bad_args("--expected-head does not match HEAD") } }
+    let new = commit(mut r, o.rev)?
+    let branch: Option<str> = .None
+    if head.branch is .Some(full) { if !full.starts_with("refs/heads/") { fail unsupported("HEAD names $full, which is no branch") }; branch = .Some(full[11..].clone()) }
+    let out = Reset { old, new, branch, left: r.graph.apart(mut r.store, old, new)?.0, pushed: pushed(mut r, old)? }
+    let list = bgit.ident.settings(o.user, r.place, r.conf)?
+    let committer = bgit.ident.line("committer", o.committer, list, o.user, o.now)?
+    if o.dry_run { return out }
+    let w = bgit.write.objects(r.place.common)?
+    let orig = bgit.write.lock("${r.place.gitdir}/ORIG_HEAD", "ORIG_HEAD")?
+    try { orig.fill("${old.hex()}\n")?; System.sync(["${r.place.gitdir}/ORIG_HEAD.lock"])?; orig.land()? } catch { GitError { code, message } => { orig.drop(); fail GitError { code, message } } }
+    moved(mut r, mut w, head, new, "$committer\treset: moving to ${bgit.record.subject(o.rev)}\n", list)?
+    out
+}
+
+// ---- deleting refs -----------------------------------------------------------------------------------------------------------------
+
+/// packed-refs without the rows of `names`; none when it has none of them.
+fn unpacked(b: [u8], names: Set<str>) -> Option<std.bytes.Bytes> {
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    let cut = false
+    let any = false
+    while i < b.len() {
+        let end = std.num.min(bgit.util.find(b, i, '\n') + 1, b.len())
+        // A line with ^ belongs to the row above it.
+        if b[i] != '^' { cut = b[i] != '#' && end > i + 42 && names.contains(bgit.util.text(b[i + 41..end - 1])) }
+        if cut { any = true } else { out.push_bytes(b[i..end]) }
+        i = end
+    }
+    if any { .Some(out) } else { .None }
+}
+
+/// Delete refs of the shared folder with their logs. Each has to have the id that is given, else nothing changes. The locks are
+/// held by the caller, and are gone afterwards.
+fn erased(mut r: Repo, list: Vec<(str, bgit.util.Oid)>, locks: Vec<bgit.write.Lock>) needs { std.sys.Fs, System } fails { GitError } {
+    let common = r.place.common.clone()
+    let names: Set<str> = Set.new()
+    try {
+        for (name, oid) in list {
+            if r.refs.follow(name)? != (name.clone(), Option.Some(oid)) { fail busy("another process has moved $name meanwhile. Nothing was deleted; try again") }
+            names.insert(name.clone())
+        }
+        // First from the pack: a row that came to light behind a deleted file would be an old state.
+        let pack = bgit.write.lock("$common/packed-refs", "packed-refs")?
+        try {
+            let next: Option<std.bytes.Bytes> = if bgit.disk.admin_file("$common/packed-refs", 1073741824, .One)? is .Some(b) { unpacked(b, names) } else { .None }
+            if next is .Some(b) { pack.fill(b)?; System.sync(["$common/packed-refs.lock"])?; pack.land()? } else { pack.drop() }
+        } catch { GitError { code, message } => { pack.drop(); fail GitError { code, message } } }
+        for (name, _) in list { bgit.write.discard("$common/$name") }
+    } catch { GitError { code, message } => { for l in locks { l.drop() }; fail GitError { code, message } } }
+    for l in locks { l.drop() }
+    for (name, _) in list {
+        if bgit.disk.plain_way(common, "logs/$name") { bgit.write.discard("$common/logs/$name") }
+        for base in [common.clone(), "$common/logs"] {
+            // An empty folder would be in the way of a branch with its name.
+            let up = bgit.util.dir(name).to_owned()
+            while up != "refs/heads" && up != "refs" && up != "" { if !bgit.write.hollow("$base/$up") { break }; up = bgit.util.dir(up).to_owned() }
+        }
+    }
+    for (name, _) in list { if r.refs.get(name)? is .Some(_) { fail io("$name cannot be deleted") } }
+}
+
+// ---- branch --prune-merged ---------------------------------------------------------------------------------------------------------
+
+pub struct Branch { pub name: str, pub oid: bgit.util.Oid, pub why: str }
+
+/// `why` says of a branch that stays what keeps it.
+pub struct Pruned { pub base: str, pub base_oid: bgit.util.Oid, pub deleted: Vec<Branch>, pub kept: Vec<Branch> }
+
+/// The branches that a checkout or something unfinished in it uses, and what does.
+fn used(mut r: Repo) -> Map<str, str> needs { std.sys.Fs } fails { GitError } {
+    let out: Map<str, str> = Map.new()
+    let common = r.place.common.clone()
+    let admins: Vec<str> = [common.clone()]
+    if bgit.disk.is_dir("$common/worktrees") {
+        let list = std.sys.Fs.list_lossless("$common/worktrees") catch { std.sys.IoError { .. } => fail io("cannot list worktrees") }
+        for e in list.entries { if e.kind is .Dir { admins.push("$common/worktrees/${e.name}") } }
+    }
+    for t in r.worktrees()? { if t.head.branch is .Some(b) { out.insert(b.clone(), "checked out in ${t.path}") } }
+    for admin in admins {
+        for f in ["rebase-merge/head-name", "rebase-apply/head-name", "rebase-merge/update-refs", "BISECT_START"] {
+            let .Some(b) = bgit.disk.admin_file("$admin/$f", 1 << 20, .Any)? else { continue }
+            for line in bgit.util.text(b).split("\n") {
+                let word = line.trim()
+                if word == "" { continue }
+                out.insert(if word.starts_with("refs/") { word.clone() } else { "refs/heads/$word" }, "a rebase or bisect that is not finished uses it")
+            }
+        }
+    }
+    out
+}
+
+/// Delete the local branches that `base` reaches: every commit of theirs is in it. With none given it is main, else master, else HEAD.
+/// Protected branches, the base and every branch that is in use stay.
+pub fn Repo.prune_merged(mut r: Repo, base: Option<str>, dry_run: bool) -> Pruned needs { std.sys.Fs, System } fails { GitError } {
+    begin(mut r)?
+    let rev: str = "HEAD"
+    if base is .Some(b) { rev = b.clone() } else { for b in ["master", "main"] { if r.refs.get("refs/heads/$b")? is .Some(_) { rev = b.clone() } } }
+    let to = commit(mut r, rev)?
+    let out = Pruned { base: rev, base_oid: to, deleted: [], kept: [] }
+    let safe = protected_names(mut r)?
+    let taken = used(mut r)?
+    let own: str = if out.base.starts_with("refs/heads/") { out.base.clone() } else { "refs/heads/${out.base}" }
+    for n in r.refs.all("refs/heads")? {
+        let name: str = n.name[11..].clone()
+        let why: str = if safe.contains(name) { "protected" } else if n.name == own { "the base" } else if taken.lookup_str(n.name) is .Some(x) { x.clone() }
+            else if r.refs.follow(n.name)?.0 != n.name { "a symbolic ref" } else if r.graph.apart(mut r.store, n.oid, to)?.0 > 0 { "not merged" } else { "" }
+        let b = Branch { name, oid: n.oid, why }
+        if b.why == "" { out.deleted.push(b) } else { out.kept.push(b) }
+    }
+    if dry_run || out.deleted.len() == 0 { return out }
+    let locks: Vec<bgit.write.Lock> = []
+    try {
+        for b in out.deleted { locks.push(bgit.write.ref_lock(r.place.common, "refs/heads/${b.name}")?) }
+    } catch { GitError { code, message } => { for l in locks { l.drop() }; fail GitError { code, message } } }
+    // Somebody may have checked one out while the locks were taken.
+    let inuse = used(mut r) catch { GitError { code, message } => { for l in locks { l.drop() }; fail GitError { code, message } } }
+    for b in out.deleted { if inuse.lookup("refs/heads/${b.name}") is .Some(_) { for l in locks { l.drop() }; fail busy("${b.name} has come into use meanwhile. Nothing was deleted; try again") } }
+    erased(mut r, [("refs/heads/${b.name}", b.oid) for b in out.deleted], locks)?
+    out
+}
+
+test "rows leave packed-refs with their peeled line" {
+    let a: str = "0123456789abcdef0123456789abcdef01234567"
+    let names: Set<str> = Set.new()
+    names.insert("refs/heads/x")
+    let b: str = "# pack-refs with: peeled fully-peeled sorted \n$a refs/heads/w\n$a refs/heads/x\n^$a\n$a refs/heads/x/y\n^$a\n"
+    assert bgit.util.text(unpacked(b, names) ?? std.bytes.Bytes.new()) == "# pack-refs with: peeled fully-peeled sorted \n$a refs/heads/w\n$a refs/heads/x/y\n^$a\n"
+    names.clear()
+    names.insert("refs/heads")
+    assert unpacked(b, names) is .None && unpacked("", names) is .None
+}

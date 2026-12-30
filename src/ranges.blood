@@ -1,0 +1,90 @@
+namespace bgit.ranges
+
+// Runs of lines that are followed from a commit to its parent, as `git log -L` does it (line-log.c). A list of runs is in order
+// and holds no two that touch.
+
+/// The lines `from..to`, counted from 0.
+@derive(Copy, Eq)
+pub struct Run { pub from: u64, pub to: u64 }
+
+/// Whether two runs share a line. An empty run lies between two lines, and counts when both belong to the other one.
+fn meet(a: Run, b: Run) -> bool { !(a.to <= b.from || b.to <= a.from) }
+
+/// The changes that touch one of the runs `list` of the new text (diff_ranges_filter_touched).
+pub fn touched(list: Vec<Run>, script: Vec<bgit.xdiff.Change>) -> Vec<bgit.xdiff.Change> {
+    let out: Vec<bgit.xdiff.Change> = []
+    let j: u64 = 0
+    if list.len() == 0 { return out }
+    for c in script {
+        while c.i2 > list[j].to { j += 1; if j == list.len() { return out } }
+        if meet(Run { from: c.i2, to: c.i2 + c.n2 }, list[j]) { out.push(c) }
+    }
+    out
+}
+
+/// What is left of `list` without the lines that the changes `hits` brought.
+fn without(list: Vec<Run>, hits: Vec<bgit.xdiff.Change>) -> Vec<Run> {
+    let out: Vec<Run> = []
+    let j: u64 = 0
+    for r in list {
+        let from = r.from
+        while from < r.to {
+            while j < hits.len() && from >= hits[j].i2 + hits[j].n2 { j += 1 }
+            if j >= hits.len() || r.to <= hits[j].i2 { out.push(Run { from, to: r.to }); break }
+            if from < hits[j].i2 { out.push(Run { from, to: hits[j].i2 }) }
+            from = hits[j].i2 + hits[j].n2
+        }
+    }
+    out
+}
+
+/// The two lists as one; empty runs go, and runs that touch become one.
+fn joined(a: Vec<Run>, b: Vec<Run>) -> Vec<Run> {
+    let all = a.clone()
+    for r in b { all.push(r) }
+    all.sort_by { x, y => if x.from == y.from { std.Ord.cmp(x.to, y.to) } else { std.Ord.cmp(x.from, y.from) } }
+    let out: Vec<Run> = []
+    for r in all {
+        if r.from == r.to { continue }
+        let n = out.len()
+        if n == 0 || out[n - 1].to < r.from { out.push(r) } else if out[n - 1].to < r.to { out[n - 1].to = r.to }
+    }
+    out
+}
+
+/// Where the lines `list` of the new text come from in the old one, when `script` turns the old one into the new one and `hits`
+/// are its changes that touch them (range_set_map_across_diff).
+pub fn before(list: Vec<Run>, script: Vec<bgit.xdiff.Change>, hits: Vec<bgit.xdiff.Change>) -> Vec<Run> {
+    let moved: Vec<Run> = []
+    let j: u64 = 0
+    // How many lines the changes before a run took away and brought.
+    let less: u64 = 0
+    let more: u64 = 0
+    for r in without(list, hits) {
+        while j < script.len() && r.from >= script[j].i2 { less += script[j].n1; more += script[j].n2; j += 1 }
+        moved.push(Run { from: r.from + less - more, to: r.to + less - more })
+    }
+    joined(moved, [Run { from: c.i1, to: c.i1 + c.n1 } for c in hits])
+}
+
+test "lines are followed over a change" {
+    let c = fn_change(4, 1, 4, 2)
+    let list: Vec<Run> = [Run { from: 2, to: 8 }]
+    let hits = touched(list, [c])
+    assert hits.len() == 1 && before(list, [c], hits) == [Run { from: 2, to: 7 }]
+    // A change above only moves the lines, and one right behind them does not touch them.
+    let up = fn_change(0, 0, 0, 3)
+    assert touched(list, [up]).len() == 1
+    let low: Vec<Run> = [Run { from: 3, to: 8 }]
+    assert touched(low, [up]).len() == 0 && before(low, [up], []) == [Run { from: 0, to: 5 }]
+    assert touched(low, [fn_change(8, 2, 8, 2)]).len() == 0 && touched(low, [fn_change(5, 1, 5, 0)]).len() == 1
+    // New lines have no past.
+    let new = fn_change(0, 0, 0, 9)
+    assert before(low, [new], touched(low, [new])).len() == 0
+    // Two runs of which one falls into two parts.
+    let two: Vec<Run> = [Run { from: 0, to: 2 }, Run { from: 5, to: 9 }]
+    let mid = fn_change(6, 0, 6, 1)
+    assert before(two, [mid], touched(two, [mid])) == [Run { from: 0, to: 2 }, Run { from: 5, to: 8 }]
+}
+
+priv fn fn_change(i1: u64, n1: u64, i2: u64, n2: u64) -> bgit.xdiff.Change { bgit.xdiff.Change { i1, n1, i2, n2 } }

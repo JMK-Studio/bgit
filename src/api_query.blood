@@ -33,19 +33,51 @@ pub fn Repo.symref(mut r: Repo, name: str) -> Symref needs { std.sys.Fs } fails 
 }
 
 /// A row of `git for-each-ref`. What was not asked for is empty.
-pub struct RefRow { pub name: str, pub oid: bgit.util.Oid, pub short: str, pub id: str, pub kind: str, pub upstream: str }
+pub struct RefRow {
+    pub name: str
+    pub oid: bgit.util.Oid
+    pub short: str = ""
+    pub id: str = ""
+    pub kind: str = ""
+    /// The short and the full name of the ref that a branch follows, also of one that is gone.
+    pub upstream: str = ""
+    pub upstream_full: str = ""
+    pub track: Track = Track.None
+    /// It is the branch that is checked out here.
+    pub current: bool = false
+    pub told: Told = Told {}
+}
+
+/// How a branch and the one that it follows differ.
+@derive(Copy, Eq)
+pub enum Track { None, Gone, Apart { ahead: u64, behind: u64 } }
+
+/// What the object of a ref says itself, in the bytes that it has. A tag has a tagger, a commit an author and a committer.
+pub struct Told { pub subject: str = "", pub author: bgit.commit.Person = nobody(), pub committer: bgit.commit.Person = nobody(), pub tagger: bgit.commit.Person = nobody() }
+
+fn nobody() -> bgit.commit.Person { bgit.commit.Person { name: "", email: "", at: 0, date: "" } }
+
+/// Who made it: `creatordate`.
+pub fn Told.creator(t: Told) -> view bgit.commit.Person from { t } { if t.tagger.at > 0 { t.tagger } else { t.committer } }
+
+/// By what refs are sorted. A date is 0 where an object has none.
+@derive(Copy, Eq)
+pub enum RefKey { Name, Id, Author, Committer, Tagger, Creator }
 
 pub struct RefQuery {
     /// Full names, folders of refs, or patterns in which a star stops at a slash; every ref when there are none.
     pub patterns: Vec<str> = []
     /// 0: all.
     pub limit: u64 = 0
-    pub descending: bool = false
+    /// The keys, the strongest first, and whether each one goes down. Names settle what is left.
+    pub sort: Vec<(RefKey, bool)> = []
     /// Which fields to fill beside `name` and `oid`.
     pub short: bool = false
     pub id: bool = false
     pub kind: bool = false
     pub upstream: bool = false
+    pub track: bool = false
+    pub told: bool = false
     /// core.warnAmbiguousRefs: a short name stands for nothing else.
     pub strict: bool = true
     /// core.abbrev: at least this many digits.
@@ -61,46 +93,93 @@ fn wanted(name: str, patterns: Vec<str>, mut fuel: u64) -> bool fails { GitError
     false
 }
 
-/// `git for-each-ref`, sorted by name.
-pub fn Repo.ref_rows(mut r: Repo, q: RefQuery) -> Vec<RefRow> needs { std.sys.Fs } fails { GitError } {
-    let _ = objects(mut r)?
-    let fuel: u64 = 100000000
-    let list: Vec<bgit.refs.Named> = []
-    for n in r.refs.all("refs")? { if wanted(n.name, q.patterns, mut fuel)? { list.push(n.clone()) } }
-    if q.descending { list.reverse() }
-    if q.limit > 0 && list.len() > q.limit { list.truncate(q.limit) }
-    let least = if q.id { q.least ?? digits_for(r.store.packed_count()?) } else { 0 }
-    let kinds: Map<bgit.util.Oid, u8> = Map.new()
-    let b: Vec<u8> = []
-    let out: Vec<RefRow> = []
-    for n in list {
-        let row = RefRow { name: n.name.clone(), oid: n.oid, short: "", id: "", kind: "", upstream: "" }
-        if q.short { row.short = r.short_ref(n.name, q.strict)? }
-        if q.id { row.id = abbreviate(mut r, n.oid, .Some(least))? }
-        if q.kind {
-            let kind = kinds.lookup(n.oid) ?? r.store.read(n.oid, mut b)?
-            if kind == 0 { fail corrupt("${n.name} names an object that is missing") }
-            kinds.insert(n.oid, kind)
-            row.kind = bgit.odb.kind_name(kind).clone()
+/// The first paragraph of a message as one line, without a signature (find_subpos, copy_subject).
+fn headline(b: [u8]) -> str {
+    let at: u64 = 0
+    while at < b.len() && b[at] == '\n' { at += 1 }
+    let end = b.len()
+    let i = at
+    while i < b.len() {
+        // A signature begins at the start of a line, and an empty line ends the paragraph.
+        for sign in ["-----BEGIN PGP SIGNATURE-----", "-----BEGIN PGP MESSAGE-----", "-----BEGIN SIGNED MESSAGE-----", "-----BEGIN SSH SIGNATURE-----"] { if bgit.util.at(b, i, sign) { end = i } }
+        if end == i || b[i] == '\n' || bgit.util.at(b, i, "\r\n") { end = i; break }
+        i = bgit.util.find(b, i, '\n') + 1
+    }
+    while end > at && (b[end - 1] == '\n' || b[end - 1] == '\r') { end -= 1 }
+    let out = std.bytes.Bytes.new()
+    for k in at..end {
+        if b[k] == '\r' && k + 1 < end && b[k + 1] == '\n' { continue }
+        out.push_byte(if b[k] == '\n' { ' ' } else { b[k] })
+    }
+    bgit.util.text(out)
+}
+
+fn told_by(kind: u8, b: [u8]) -> Told {
+    if kind == bgit.odb.TAG {
+        let t = bgit.commit.tag(bgit.util.zero(), b)
+        return Told { subject: headline(t.message), tagger: if t.tagger is .Some(p) { p.clone() } else { nobody() } }
+    }
+    if kind != bgit.odb.COMMIT { return Told {} }
+    let c = bgit.commit.shown(b)
+    Told { subject: headline(c.message), author: c.author.clone(), committer: c.committer.clone() }
+}
+
+/// The order of two rows: whether `a` stands before `b`.
+fn sooner(a: RefRow, b: RefRow, keys: Vec<(RefKey, bool)>) -> std.Ordering {
+    for (key, down) in keys {
+        let turn = match key {
+            .Name => std.text.cmp(a.name, b.name)
+            .Id => std.text.cmp(a.oid.hex(), b.oid.hex())
+            .Author => std.Ord.cmp(a.told.author.at, b.told.author.at)
+            .Committer => std.Ord.cmp(a.told.committer.at, b.told.committer.at)
+            .Tagger => std.Ord.cmp(a.told.tagger.at, b.told.tagger.at)
+            .Creator => std.Ord.cmp(a.told.creator().at, b.told.creator().at)
         }
-        if q.upstream && n.name.starts_with("refs/heads/") { if followed(r.conf, n.name[11..].clone()) is .Some(to) { if bgit.refs.valid(to) { row.upstream = r.short_ref(to, q.strict)? } } }
-        out.push(row)
+        if !(turn is .Equal) { return if !down { turn } else if turn is .Less { .Greater } else { .Less } }
+    }
+    std.text.cmp(a.name, b.name)
+}
+
+/// `git for-each-ref`, sorted by name unless `sort` says otherwise.
+pub fn Repo.ref_rows(mut r: Repo, q: RefQuery) -> Vec<RefRow> needs { std.sys.Fs } fails { GitError } {
+    if q.track { begin(mut r)? } else { let _ = objects(mut r)? }
+    let fuel: u64 = 100000000
+    let out: Vec<RefRow> = []
+    for n in r.refs.all("refs")? { if wanted(n.name, q.patterns, mut fuel)? { out.push(RefRow { name: n.name.clone(), oid: n.oid }) } }
+    let by_date = q.sort.any { k => k.0 != .Name && k.0 != .Id }
+    if by_date { for i in 0..out.len() { ask_object(mut r, mut out[i])? } }
+    if q.sort.len() > 0 { out.sort_by { x, y => sooner(x, y, q.sort) } }
+    if q.limit > 0 && out.len() > q.limit { out.truncate(q.limit) }
+    let least = if q.id { q.least ?? digits_for(r.store.packed_count()?) } else { 0 }
+    let head: str = r.refs.head()?.branch ?? ""
+    for i in 0..out.len() {
+        let name = out[i].name.clone()
+        if !by_date && (q.kind || q.told) { ask_object(mut r, mut out[i])? }
+        if q.short { out[i].short = r.short_ref(name, q.strict)? }
+        if q.id { out[i].id = abbreviate(mut r, out[i].oid, .Some(least))? }
+        out[i].current = name == head
+        if !(q.upstream || q.track) || !name.starts_with("refs/heads/") { continue }
+        let .Some(to) = followed(r.conf, name[11..].clone()) else { continue }
+        if !bgit.refs.valid(to) { continue }
+        out[i].upstream = r.short_ref(to, q.strict)?
+        out[i].upstream_full = to.clone()
+        if !q.track { continue }
+        out[i].track = .Gone
+        if r.refs.get(to)? is .Some(theirs) { let (ahead, behind) = r.graph.apart(mut r.store, out[i].oid, theirs)?; out[i].track = .Apart { ahead, behind } }
     }
     out
 }
 
-// ---- the index ------------------------------------------------------------------------------------------------------------------
-
-/// A path of a caller of `tracked`, from the top of the checkout.
-pub struct Pick {
-    /// "" for the whole checkout.
-    pub text: str
-    /// It was written with a slash at its end: only a folder or a submodule has this name.
-    pub folder: bool = false
-    /// It holds a wildcard. The first `literal` bytes stand for themselves; a star behind them also takes slashes.
-    pub glob: bool = false
-    pub literal: u64 = 0
+/// Fill what stands in the object of a ref.
+fn ask_object(mut r: Repo, mut row: RefRow) needs { std.sys.Fs } fails { GitError } {
+    let b: Vec<u8> = []
+    let kind = r.store.read(row.oid, mut b)?
+    if kind == 0 { fail corrupt("${row.name} names an object that is missing") }
+    row.kind = bgit.odb.kind_name(kind).clone()
+    row.told = told_by(kind, b)
 }
+
+// ---- the index ------------------------------------------------------------------------------------------------------------------
 
 pub struct Tracked {
     /// From the top of the checkout, in the order of the index. A path in dispute stands there once for each side.
@@ -109,48 +188,11 @@ pub struct Tracked {
     pub hits: Vec<bool>
 }
 
-fn Pick.takes(p: Pick, path: str, module: bool, mut fuel: u64) -> bool fails { GitError } {
-    if p.text.len() == 0 { return true }
-    if path.starts_with(p.text) {
-        if path.len() == p.text.len() { if !p.folder || module { return true } }
-        else if std.text.byte(path, p.text.len()) == '/' { return true }
-    }
-    if !p.glob || !path.starts_with(p.text[..p.literal]) { return false }
-    bgit.wild.matches(p.text[p.literal..], path[p.literal..], bgit.wild.Mode { path: false, fold: false }, mut fuel)?
-}
-
 /// `git ls-files`: the paths that the index has. With `once`, a pick that has found the file of its name takes no more, as git
-/// does it for --error-unmatch: a path in dispute then stands there only once.
+/// does it for --error-unmatch: a path in dispute then stands there only once. `listed` answers the other questions.
 pub fn Repo.tracked(mut r: Repo, picks: Vec<Pick>, once: bool) -> Tracked needs { std.sys.Fs } fails { GitError } {
-    checkout(r)?
-    r.index.open(r.place.gitdir)?
-    let out = Tracked { files: [], hits: Vec.filled(picks.len(), false) }
-    // The file that a pick names, once it was found.
-    let found: Vec<str> = Vec.filled(picks.len(), "")
-    let fuel: u64 = 1000000000
-    let i: u64 = 0
-    let k: u64 = 0
-    let n = r.index.rows.len()
-    while i < n || k < r.index.conflicts.len() {
-        // Both lists are in the order of the names, and no name stands in both.
-        let row = k >= r.index.conflicts.len() || (i < n && std.text.cmp(r.index.path(i), r.index.conflicts[k].path) is .Less)
-        let path: str = if row { r.index.path(i).to_owned() } else { r.index.conflicts[k].path.clone() }
-        let times: u64 = 1
-        let module = false
-        if row { module = r.index.rows[i].ent.mode == bgit.tree.GITLINK; i += 1 }
-        else { times = 0; for s in r.index.conflicts[k].stages { if s.mode != 0 { times += 1 }; if s.mode == bgit.tree.GITLINK { module = true } }; k += 1 }
-        for _ in 0..times {
-            let hit = picks.len() == 0
-            for j in 0..picks.len() {
-                if (once && out.hits[j] && picks[j].text == found[j]) || !picks[j].takes(path, module, mut fuel)? { continue }
-                hit = true
-                out.hits[j] = true
-                if picks[j].text == path && !picks[j].folder { found[j] = path.clone() }
-            }
-            if hit { out.files.push(path.clone()) }
-        }
-    }
-    out
+    let all = r.listed(ListOptions { picks: picks.clone(), once, cached: true })?
+    Tracked { files: [f.path.clone() for f in all.files], hits: all.hits.clone() }
 }
 
 /// Whether the index has a submodule at `path`.
@@ -262,15 +304,18 @@ pub fn Repo.unique_ids(mut r: Repo, list: Vec<bgit.util.Oid>, least: Option<u64>
     out
 }
 
-test "patterns for refs and files" {
+test "patterns for refs" {
     let fuel: u64 = 100000
     for (p, name, want) in [("refs/heads", "refs/heads/a", true), ("refs/heads/", "refs/heads/a", true), ("refs/hea", "refs/heads/a", false), ("refs/heads/*", "refs/heads/a/b", false), ("refs/heads/**", "refs/heads/a/b", true), ("refs/*/a", "refs/tags/a", true)] {
         assert wanted(name, [p.clone()], mut fuel)? == want
     }
-    let plain = Pick { text: "a/b" }
-    assert plain.takes("a/b", false, mut fuel)? && plain.takes("a/b/c", false, mut fuel)? && !plain.takes("a/bc", false, mut fuel)?
-    let folder = Pick { text: "a/b", folder: true }
-    assert !folder.takes("a/b", false, mut fuel)? && folder.takes("a/b", true, mut fuel)? && folder.takes("a/b/c", false, mut fuel)?
-    let glob = Pick { text: "[x]/*.c", glob: true, literal: 4 }
-    assert glob.takes("[x]/d/e.c", false, mut fuel)? && !glob.takes("x/e.c", false, mut fuel)?
+}
+
+test "what an object tells for-each-ref" {
+    let a: str = "0123456789abcdef0123456789abcdef01234567"
+    let c = told_by(bgit.odb.COMMIT, "tree $a\nauthor A B <a@b> 5 +0000\ncommitter C <c@d> 1700000000 +0130\n\n\none\r\ntwo\n\nbody\n")
+    assert c.subject == "one two" && c.author.name == "A B" && c.committer.at == 1700000000 && c.tagger.at == 0 && c.creator().at == 1700000000
+    let t = told_by(bgit.odb.TAG, "object $a\ntype commit\ntag v\ntagger T <t@u> 7 +0000\n\nsub\n-----BEGIN PGP SIGNATURE-----\nx\n")
+    assert t.subject == "sub" && t.tagger.name == "T" && t.creator().at == 7 && t.author.name == ""
+    assert told_by(bgit.odb.BLOB, "tree\n\nx").subject == ""
 }

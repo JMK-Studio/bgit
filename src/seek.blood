@@ -26,6 +26,41 @@ pub fn Tree.hunter(t: Tree, user: str, force: bool) -> Hunt needs { std.sys.Fs }
     Hunt { rules: bgit.ignore.rules_from(t.common, own, t.conf.icase)?, spec: bgit.spec.Spec { paths: [] }, out: [], folded: .None, whole: true, force }
 }
 
+/// Every untracked file in `spec`, in the order of the names, for `git ls-files --others`; with `ignored` only those that the
+/// rules of `h` leave out. Another repository is named with a slash at its end.
+pub fn Tree.others(mut t: Tree, mut h: Hunt, ix: bgit.index.Index, spec: bgit.spec.Spec, ignored: bool) -> Vec<str> needs { std.sys.Fs } fails { bgit.GitError } {
+    h.spec = bgit.spec.Spec { paths: spec.paths.clone() }
+    h.only = ignored
+    let _ = hunt(mut t, mut h, ix, "", 0, ix.rows.len(), false, 0)?
+    h.out.sort_by { x, y => std.text.cmp(x, y) }
+    std.mem.take(mut h.out)
+}
+
+/// Whether the rules ignore the files of the index, asked in the order of their names: `git ls-files -c -i`. For each folder on
+/// the way to the last one: its path, whether it has rules of its own, and whether it is ignored itself.
+pub struct Shade { way: Vec<(str, bool, bool)> }
+
+pub fn shade() -> Shade { Shade { way: [] } }
+
+pub fn Shade.covers(mut s: Shade, mut h: Hunt, top: str, path: str) -> bool needs { std.sys.Fs } fails { bgit.GitError } {
+    if s.way.len() == 0 { s.way.push(("", h.rules.enter(top, "")?, false)) }
+    let dir = bgit.util.dir(path).to_owned()
+    while s.way.len() > 1 && !bgit.util.inside(dir, s.way[s.way.len() - 1].0) {
+        if s.way[s.way.len() - 1].1 { h.rules.leave() }
+        s.way.truncate(s.way.len() - 1)
+    }
+    loop {
+        let last = s.way.len() - 1
+        let from = s.way[last].0.len()
+        if from == dir.len() { break }
+        let next: str = dir[..bgit.util.find(dir, if from == 0 { 0 } else { from + 1 }, '/')].clone()
+        let dark = s.way[last].2 || h.rules.ignores(next, true)?
+        let own = !dark && h.rules.enter(top, next)?
+        s.way.push((next, own, dark))
+    }
+    s.way[s.way.len() - 1].2 || h.rules.ignores(path, false)?
+}
+
 /// Whether `p` starts with `lead` when ASCII letters count without their case.
 fn leads_folded(p: [u8], lead: [u8]) -> bool {
     if p.len() < lead.len() { return false }

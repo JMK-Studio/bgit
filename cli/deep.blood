@@ -1,0 +1,109 @@
+namespace bgit.cli
+
+// `log`, also with a question to the content: -S, --grep, -L and --symbols.
+
+/// Whether one line of a message matches one of the patterns of --grep.
+struct Words { plain: Vec<str>, patterns: Vec<regex.Matcher> }
+
+/// The patterns of --grep are basic regular expressions, as git takes them without a setting. What the regular expressions of
+/// one system read in another way than those of the next is refused.
+fn grep_words(list: Vec<str>) -> Words fails { bgit.GitError } {
+    let out = Words { plain: [], patterns: [] }
+    for text in list {
+        let b: [u8] = text
+        let special = false
+        for i in 0..b.len() {
+            if one_of(b[i], ".*[]^$$\\") { special = true }
+            if b[i] == '\n' { fail bgit.bad_args("a pattern of --grep is one line") }
+            let odd = (b[i] == '\\' && (i + 1 == b.len() || !one_of(b[i + 1], ".*[]^$$\\/()")) && (i == 0 || b[i - 1] != '\\')) || (b[i] == '[' && i + 1 < b.len() && one_of(b[i + 1], ":.="))
+            if odd { fail bgit.bad_args("--grep takes a basic pattern of text, . * ^ $$ [ ] \\( \\) and an escaped sign, not \"$text\"") }
+        }
+        if !special { out.plain.push(text.clone()); continue }
+        out.patterns.push(regex.Matcher.compile(text, regex.CompileOptions { dialect: .PosixBre }) catch { regex.Refused { .. } => fail bgit.bad_args("--grep cannot read the pattern \"$text\"") })
+    }
+    out
+}
+
+fn Words.say(w: Words, message: str) -> bool {
+    if w.plain.len() == 0 && w.patterns.len() == 0 { return true }
+    for line in message.split("\n") {
+        if (w.plain.any { p => line.contains(p) }) { return true }
+        for p in w.patterns { if p.is_match_bytes_at(line, 0) { return true } }
+    }
+    false
+}
+
+/// Settings under which git would search in another way or print the lines of -L otherwise.
+fn check_deep(r: bgit.Repo, a: Args) needs { std.sys.Env, std.sys.Fs } fails { bgit.GitError } {
+    let plain = a.pickaxe is .None && a.lines == "" && a.greps.len() == 0
+    if plain { return }
+    for e in settled(r, "log", { k => k.starts_with("grep.") || k.starts_with("diff.") || k == "log.showsignature" || k == "core.notesref" || k == "notes.displayref" })? {
+        let v = std.text.ascii_lower_str(e.value)
+        if a.greps.len() > 0 && ((e.key == "grep.patterntype" && v != "default" && v != "basic") || (e.key == "grep.extendedregexp" && bgit.config.truth(e)?)) { fail bgit.unsupported("${e.key} changes how git reads --grep") }
+        if (a.pickaxe is .Some(_) || a.lines != "") && e.key == "diff.renames" && !(v == "true" || v == "yes" || v == "on" || v == "1") { fail bgit.unsupported("diff.renames changes what git finds") }
+        if a.lines != "" && " diff.noprefix diff.mnemonicprefix diff.srcprefix diff.dstprefix diff.external diff.wserrorhighlight diff.indentheuristic ".contains(" ${e.key} ") { fail bgit.unsupported("${e.key} changes how git prints a patch") }
+    }
+}
+
+fn log_options(a: Args) -> bgit.LogOptions fails { bgit.GitError } {
+    let o = bgit.LogOptions { paths: a.paths.clone(), limit: a.limit }
+    match range(a)? {
+        .Since { rev } => { o.tip = rev }
+        .Between { from, to } => {
+            o.tip = to
+            if a.words.len() == 3 { o.second = .Some(from) } else { o.base = .Some(from) }
+        }
+        .Fork { from, to } => { o.tip = to; o.second = .Some(from); o.symmetric = true }
+        _ => {}
+    }
+    o
+}
+
+/// `log`. `cli`: the medium format of git; else one line for each commit.
+fn log(mut r: bgit.Repo, a: Args, cli: bool, mut w: bgit.json.Writer, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { bgit.GitError } {
+    words(a, 0, 2)?
+    let o = log_options(a)?
+    let deep = !(a.pickaxe is .None) || !(a.symbol is .None) || a.greps.len() > 0
+    let l = if a.lines != "" {
+        if deep { fail bgit.bad_args("-L goes with no other question to the history: leave -S, --grep and --symbols out") }
+        let cut = a.lines.find(":") ?? fail bgit.bad_args("-L needs <start>,<end>:<file>, not \"${a.lines}\"")
+        if cut == 0 || !bgit.util.is_digit(a.lines.byte(0)) && a.lines.byte(0) != ',' { fail bgit.bad_args("-L takes lines by their numbers here, not \"${a.lines}\"") }
+        let prefix = if r.place.top == "" { "" } else { below(r, bgit.disk.followed(a.dir))? }
+        r.log_lines(o, a.lines[..cut].clone(), rooted(r.place.top, prefix, a.lines[cut + 1..].clone())?)?
+    } else if deep {
+        let find = grep_words(a.greps)?
+        r.log_where(o, bgit.LogFilter { pickaxe: a.pickaxe.clone(), symbol: a.symbol.clone() }, { message => find.say(message) })?
+    } else { r.log(o)? }
+    let patches = !a.has("--no-patch")
+    if a.json {
+        if !patches { for i in 0..l.commits.len() { l.commits[i].patch = .None } }
+        bgit.render.log_json(l, mut w)
+        return
+    }
+    let medium = a.format is .None && !a.oneline
+    let ids: Vec<str> = if a.oneline || cli || !medium { r.log_ids(l)? } else { [] }
+    if medium && !cli { bgit.render.log_text(l, mut out) }
+    else {
+        for i in 0..l.commits.len() {
+            let c = l.commits[i]
+            if a.oneline { out.push_str("${ids[i]} ${c.subject}\n") }
+            else {
+                if i > 0 && medium { out.push_byte('\n') }
+                bgit.render.pretty(c.oid, ids[i], c.parents, r.commit_text(c.oid)?, a.format, mut out)?
+            }
+            if !patches { continue }
+            if c.patch is .Some(p) {
+                if !a.oneline { out.push_byte('\n') }
+                out.push_bytes(p)
+            }
+        }
+    }
+    bgit.render.withheld_text(l.withheld, mut out)
+}
+
+test "patterns of --grep" {
+    let w = grep_words(["a+b", "^fix: .*x$$", "\\[ok\\]"])?
+    assert w.say("one\na+b\n") && w.say("fix: the x\n") && !w.say("a fix: the x\nfix: y") && w.say("so [ok]") && !w.say("ok")
+    assert grep_words([])?.say("") && !grep_words(["x"])?.say("")
+    for bad in ["a\\|b", "a\\+", "[[:alpha:]]", "a\\", "\\w", "a\nb", "[a"] { assert try { let _ = grep_words([bad.clone()])?; false } catch { bgit.GitError { code, .. } => code == .BadArgs } }
+}

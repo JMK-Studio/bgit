@@ -1,0 +1,204 @@
+namespace bgit
+
+// `git ls-files`: the files of the index, the ones that are changed or gone, and the ones that nobody tracks. Nothing here
+// writes, and no content is given away: a file is only compared.
+
+/// A path of a caller of `listed`, from the top of the checkout.
+pub struct Pick {
+    /// "" for the whole checkout.
+    pub text: str
+    /// It was written with a slash at its end: only a folder or a submodule has this name.
+    pub folder: bool = false
+    /// It holds a wildcard. The first `literal` bytes stand for themselves; a star behind them also takes slashes.
+    pub glob: bool = false
+    pub literal: u64 = 0
+}
+
+fn Pick.takes(p: Pick, path: str, module: bool, mut fuel: u64) -> bool fails { GitError } {
+    if p.text.len() == 0 { return true }
+    // Another repository that nobody tracks has a slash at its end, and only a pattern has to match it.
+    let name: str = if path.ends_with("/") { path[..path.len() - 1].clone() } else { path.clone() }
+    if name.starts_with(p.text) {
+        if name.len() == p.text.len() { if !p.folder || module { return true } }
+        else if std.text.byte(name, p.text.len()) == '/' { return true }
+    }
+    if !p.glob || !path.starts_with(p.text[..p.literal]) { return false }
+    bgit.wild.matches(p.text[p.literal..], path[p.literal..], bgit.wild.Mode { path: false, fold: false }, mut fuel)?
+}
+
+/// What to list. A file that is asked for in two ways, such as `cached` and `modified`, stands there twice, as git does it.
+pub struct ListOptions {
+    pub picks: Vec<Pick> = []
+    /// `--error-unmatch`: a pick that has found the file of its name takes no more.
+    pub once: bool = false
+    /// What the index has.
+    pub cached: bool = false
+    /// Files that the index does not have.
+    pub others: bool = false
+    pub modified: bool = false
+    pub deleted: bool = false
+    /// Of `cached` and `others`, only what the ignore rules leave out.
+    pub ignored: bool = false
+    /// Of `cached`, only paths of an unfinished merge.
+    pub unmerged: bool = false
+    /// `--exclude-standard`: the ignore rules count for `others`.
+    pub standard: bool = false
+    /// The user's configuration, for core.excludesFile.
+    pub user: bgit.ident.User = bgit.ident.User {}
+}
+
+/// `ent` and `stage` are what the index has; the mode is 0 for a file that it does not have.
+pub struct Listed { pub path: str, pub ent: bgit.tree.Ent, pub stage: u64 }
+
+pub struct Listing {
+    /// From the top of the checkout: first the files that the index does not have, then its own in their order.
+    pub files: Vec<Listed>
+    /// For each pick, whether it named something.
+    pub hits: Vec<bool>
+}
+
+/// The picks at work.
+struct Sieve { picks: Vec<Pick>, once: bool, hits: Vec<bool>, found: Vec<str>, fuel: u64 }
+
+/// Whether a file is wanted. It notes which picks have named something.
+fn Sieve.takes(mut s: Sieve, path: str, module: bool) -> bool fails { GitError } {
+    let hit = s.picks.len() == 0
+    for j in 0..s.picks.len() {
+        if (s.once && s.found[j] != "" && s.picks[j].text == s.found[j]) || !s.picks[j].takes(path, module, mut s.fuel)? { continue }
+        hit = true
+        s.hits[j] = true
+        if s.picks[j].text == path && !s.picks[j].folder { s.found[j] = path.clone() }
+    }
+    hit
+}
+
+/// The folders that can hold what the picks name.
+fn ground(picks: Vec<Pick>) -> bgit.spec.Spec {
+    let out: Vec<str> = []
+    for p in picks {
+        let at: str = if p.glob { bgit.util.dir(p.text[..p.literal].clone()).to_owned() } else { p.text.clone() }
+        if at.len() == 0 { return bgit.spec.Spec { paths: [] } }
+        out.push(at)
+    }
+    bgit.spec.Spec { paths: out }
+}
+
+/// `git ls-files`.
+pub fn Repo.listed(mut r: Repo, o: ListOptions) -> Listing needs { std.sys.Fs } fails { GitError } {
+    checkout(r)?
+    let sieve = Sieve { picks: o.picks.clone(), once: o.once, hits: Vec.filled(o.picks.len(), false), found: Vec.filled(o.picks.len(), ""), fuel: 1000000000 }
+    let out: Vec<Listed> = []
+    let none = bgit.tree.Ent { mode: 0, oid: bgit.util.zero() }
+    r.index.open(r.place.gitdir)?
+    if !(o.others || o.modified || o.deleted || o.ignored) { stored(mut r, o, mut sieve, mut out)?; return Listing { files: out, hits: sieve.hits.clone() } }
+    let (t, ignores) = world(mut r, o.user)?
+    if o.others {
+        let h = t.hunter(ignores, !o.standard)?
+        for path in t.others(mut h, r.index, ground(o.picks), o.ignored)? {
+            if sieve.takes(path, path.ends_with("/"))? { out.push(Listed { path: path.clone(), ent: none, stage: 0 }) }
+        }
+    }
+    if !(o.cached || o.modified || o.deleted) { return Listing { files: out, hits: sieve.hits.clone() } }
+    let dirty: Map<u64, bgit.work.Dirty> = Map.new()
+    let sure: Set<u64> = Set.new()
+    if o.modified || o.deleted {
+        t.seen = std.mem.replace(mut r.seen, .None)
+        for d in t.examine(mut r.store, r.index, r.index.picked(ground(o.picks).paths))? {
+            dirty.insert(d.row, d)
+            // A submodule counts by its commit alone, as in the index.
+            if o.modified && (if d.mode == bgit.tree.GITLINK && r.index.rows[d.row].ent.mode == bgit.tree.GITLINK { d.commit != r.index.rows[d.row].ent.oid } else { t.changed(mut r.store, r.index, d)? }) { sure.insert(d.row) }
+        }
+    }
+    let h = t.hunter(ignores, false)?
+    let shade = bgit.work.shade()
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < r.index.rows.len() || k < r.index.conflicts.len() {
+        if row_first(r.index, i, k) {
+            let path = r.index.path(i).to_owned()
+            let row = r.index.rows[i]
+            let at = i
+            i += 1
+            if o.ignored && !shade.covers(mut h, r.place.top, path)? { continue }
+            let module = row.ent.mode == bgit.tree.GITLINK
+            if o.cached && !o.unmerged && sieve.takes(path, module)? { out.push(Listed { path: path.clone(), ent: row.ent, stage: 0 }) }
+            let gone = false
+            if dirty.lookup(at) is .Some(d) { if d.gone { gone = missing(r, path)? } }
+            else if row.assumed && (o.deleted || o.modified) { gone = missing(r, path)?; if gone { sure.insert(at) } }
+            if o.deleted && gone && sieve.takes(path, module)? { out.push(Listed { path: path.clone(), ent: row.ent, stage: 0 }) }
+            if o.modified && sure.contains(at) && sieve.takes(path, module)? { out.push(Listed { path, ent: row.ent, stage: 0 }) }
+            continue
+        }
+        let c = r.index.conflicts[k].clone()
+        k += 1
+        if o.ignored && !shade.covers(mut h, r.place.top, c.path)? { continue }
+        for n in 0u64..3 {
+            let ent = c.stages[n]
+            if ent.mode == 0 { continue }
+            let module = ent.mode == bgit.tree.GITLINK
+            let gone = (o.deleted || o.modified) && missing(r, c.path)?
+            if o.cached && sieve.takes(c.path, module)? { out.push(Listed { path: c.path.clone(), ent, stage: n + 1 }) }
+            if o.deleted && gone && sieve.takes(c.path, module)? { out.push(Listed { path: c.path.clone(), ent, stage: n + 1 }) }
+            if o.modified && (gone || unlike(mut r, mut t, c.path, ent)?) && sieve.takes(c.path, module)? { out.push(Listed { path: c.path.clone(), ent, stage: n + 1 }) }
+        }
+    }
+    Listing { files: out, hits: sieve.hits.clone() }
+}
+
+/// Of the two lists of the index, which are both in the order of the names: whether row `i` comes before conflict `k`.
+fn row_first(ix: bgit.index.Index, i: u64, k: u64) -> bool { k >= ix.conflicts.len() || (i < ix.rows.len() && std.text.cmp(ix.path(i), ix.conflicts[k].path) is .Less) }
+
+/// The usual question: what the index has. No file of the checkout is looked at.
+fn stored(mut r: Repo, o: ListOptions, mut sieve: Sieve, mut out: Vec<Listed>) fails { GitError } {
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < r.index.rows.len() || k < r.index.conflicts.len() {
+        if row_first(r.index, i, k) {
+            let path = r.index.path(i).to_owned()
+            let ent = r.index.rows[i].ent
+            i += 1
+            if !o.unmerged && sieve.takes(path, ent.mode == bgit.tree.GITLINK)? { out.push(Listed { path, ent, stage: 0 }) }
+            continue
+        }
+        for n in 0u64..3 {
+            let ent = r.index.conflicts[k].stages[n]
+            if ent.mode != 0 && sieve.takes(r.index.conflicts[k].path, ent.mode == bgit.tree.GITLINK)? { out.push(Listed { path: r.index.conflicts[k].path.clone(), ent, stage: n + 1 }) }
+        }
+        k += 1
+    }
+}
+
+/// Whether nothing stands at `path`. Git asks lstat alone, which goes through a folder that has become a link.
+fn missing(r: Repo, path: str) -> bool needs { std.sys.Fs } fails { GitError } {
+    match bgit.disk.see("${r.place.top}/$path") {
+        .Gone => return true
+        .Lost => fail io("a file of the checkout cannot be read")
+        .Here(_) => {}
+    }
+    if behind(r.place.top, path) { fail unsupported("a tracked file lies behind a symbolic link") }
+    false
+}
+
+/// Whether the file at `path` differs from one side of an unfinished merge.
+fn unlike(mut r: Repo, mut t: bgit.work.Tree, path: str, ent: bgit.tree.Ent) -> bool needs { std.sys.Fs } fails { GitError } {
+    if ent.mode == bgit.tree.GITLINK { fail unsupported("a submodule in an unfinished merge") }
+    let .Some(st) = bgit.disk.look("${r.place.top}/$path") else { return true }
+    if !(st.kind is .File) && !(st.kind is .Symlink) { return true }
+    let mode = t.mode(st, ent.mode)
+    if mode != ent.mode { return true }
+    let b = std.bytes.Bytes.new()
+    t.content(mut r.store, ent.oid, path, mode, false, mut b)?
+    bgit.util.object_id("blob", b) != ent.oid
+}
+
+test "what a pick takes" {
+    let fuel: u64 = 100000
+    let plain = Pick { text: "a/b" }
+    assert plain.takes("a/b", false, mut fuel)? && plain.takes("a/b/c", false, mut fuel)? && !plain.takes("a/bc", false, mut fuel)?
+    let folder = Pick { text: "a/b", folder: true }
+    assert !folder.takes("a/b", false, mut fuel)? && folder.takes("a/b", true, mut fuel)? && folder.takes("a/b/c", false, mut fuel)?
+    let glob = Pick { text: "[x]/*.c", glob: true, literal: 4 }
+    assert glob.takes("[x]/d/e.c", false, mut fuel)? && !glob.takes("x/e.c", false, mut fuel)?
+    assert ground([Pick { text: "a" }, Pick { text: "b/c*", glob: true, literal: 3 }]).paths == ["a", "b"]
+    assert ground([Pick { text: "a" }, Pick { text: "c*", glob: true, literal: 1 }]).paths.len() == 0
+}

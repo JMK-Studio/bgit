@@ -1,0 +1,389 @@
+namespace bgit
+
+// The stash, in Git's own form: a commit of the files with HEAD and a commit of the index as its parents, named by refs/stash and
+// by the lines of its log. With `save`, these are the only questions that write files of the checkout. Nothing is lost on the way: `push` has
+// the stash safe on the disk before it touches a file, and looks once more whether the files are still what it saved; `apply`
+// writes only when every change fits, and never a conflict.
+
+pub struct StashOptions {
+    /// What the list says; none for Git's own words.
+    pub message: Option<str> = .None
+    pub dry_run: bool = false
+    pub now: bgit.ident.Stamp
+    pub author: bgit.ident.Who = bgit.ident.Who {}
+    pub committer: bgit.ident.Who = bgit.ident.Who {}
+    pub user: bgit.ident.User = bgit.ident.User {}
+}
+
+/// `oid`: none when nothing was put away, because nothing has changed or for `dry_run`.
+pub struct Stashed { pub oid: Option<bgit.util.Oid>, pub branch: Option<str>, pub message: str, pub files: Vec<Staged> }
+
+/// One entry of the stack; the newest is number 0.
+pub struct StashEntry { pub oid: bgit.util.Oid, pub message: str, pub date: str }
+
+pub struct Applied { pub oid: bgit.util.Oid, pub files: Vec<Staged> }
+
+const STASH: str = "refs/stash"
+
+// ---- files of the checkout ---------------------------------------------------------------------------------------------------------
+
+/// A file that is to stand at `path`; mode 0 for none.
+struct Aim { path: str, ent: bgit.tree.Ent }
+
+/// Why Git would write something else into the file than its content; "" when it would not.
+fn converts(mut t: bgit.work.Tree, list: Vec<bgit.config.Entry>, path: str, b: [u8]) -> str needs { std.sys.Fs } fails { GitError } {
+    let says = t.attrs.of(t.conf, path)?
+    if says.filter != "" { return "the filter \"${says.filter}\"" }
+    if says.ident { return "the ident attribute" }
+    if says.encoded { return "a working-tree-encoding" }
+    if says.eol == .Keep || bgit.util.find(b, 0, '\n') == b.len() { return "" }
+    let auto = std.text.ascii_lower_str(bgit.ident.last(list, "core.autocrlf") ?? "false")
+    let wide = says.crlf ?? ((auto != "input" && bgit.ident.on(list, "core.autocrlf")?) || (auto != "input" && std.text.ascii_lower_str(bgit.ident.last(list, "core.eol") ?? "lf") == "crlf"))
+    if wide { "CRLF line ends" } else { "" }
+}
+
+/// Look whether all of `aims` can be written, before the first one is.
+fn writable_aims(mut r: Repo, mut t: bgit.work.Tree, list: Vec<bgit.config.Entry>, aims: Vec<Aim>) needs { std.sys.Fs } fails { GitError } {
+    let top = r.place.top.clone()
+    let b: Vec<u8> = []
+    for a in aims {
+        if a.ent.mode == bgit.tree.GITLINK { fail unsupported("${a.path} is a submodule, and bgit writes none") }
+        if bgit.util.base(a.path) == ".gitattributes" { fail unsupported("${a.path} is among the changes, and it may say how other files are written") }
+        if barred(r, a.path) is .Some(why) { fail refused("${a.path}: behind the fence: $why (--no-fence permits it)") }
+        if gitty(a.path) { fail refused("${a.path} leads into a Git folder") }
+        if behind(top, a.path) { fail refused("${a.path}: it lies behind a symbolic link") }
+        let up = bgit.util.dir(a.path).to_owned()
+        while up != "" {
+            if bgit.disk.look("$top/$up") is .Some(st) { if !(st.kind is .Dir) { fail refused("${a.path}: $up is in the way, a file where a folder has to be") }; break }
+            up = bgit.util.dir(up).to_owned()
+        }
+        if bgit.disk.look("$top/${a.path}") is .Some(st) { if !(st.kind is .File) && !(st.kind is .Symlink) { fail refused("${a.path}: a folder or a device is in the way") } }
+        if a.ent.mode == 0 { continue }
+        r.store.want(a.ent.oid, bgit.odb.BLOB, mut b)?
+        if a.ent.mode == bgit.tree.LINK { if r.conf.has("core.symlinks") { fail unsupported("core.symlinks is set, and ${a.path} is a link") }; continue }
+        let why = converts(mut t, list, a.path, b)?
+        if why != "" { fail unsupported("${a.path}: $why would change the file on its way to the disk, and bgit does not do that") }
+    }
+}
+
+/// Bring the files of the checkout to `aims`, which `writable_aims` has judged.
+fn write_aims(mut r: Repo, aims: Vec<Aim>) needs { std.sys.Fs } fails { GitError } {
+    let top = r.place.top.clone()
+    let b: Vec<u8> = []
+    // What goes makes way for what comes.
+    for a in aims {
+        if a.ent.mode != 0 { continue }
+        bgit.write.discard("$top/${a.path}")
+        if !(bgit.disk.look("$top/${a.path}") is .None) { fail io("${a.path} cannot be removed") }
+        let up = bgit.util.dir(a.path).to_owned()
+        while up != "" { if !bgit.write.hollow("$top/$up") { break }; up = bgit.util.dir(up).to_owned() }
+    }
+    for a in aims {
+        if a.ent.mode == 0 { continue }
+        r.store.want(a.ent.oid, bgit.odb.BLOB, mut b)?
+        let full = "$top/${a.path}"
+        bgit.write.folders(top, bgit.util.dir(a.path).to_owned(), "the checkout")?
+        if a.ent.mode == bgit.tree.LINK {
+            bgit.write.discard(full)
+            let to = bgit.util.name(b)?
+            std.sys.Fs.symlink(to, full) catch { std.sys.IoError { path: _, kind } => fail io("cannot write ${a.path}: ${kind.message()}") }
+        } else { bgit.write.place(full, b, a.ent.mode == bgit.tree.EXEC, if bgit.disk.look(full) is .None { .Empty } else { .Taken })? }
+    }
+}
+
+/// The entries of the index for `aims`, as the files stand on the disk now.
+fn index_edits(r: Repo, aims: Vec<Aim>) -> Vec<(str, bgit.stage.Edit)> needs { std.sys.Fs, System } fails { GitError } {
+    let out: Vec<(str, bgit.stage.Edit)> = []
+    for a in aims {
+        let e = bgit.stage.spot(r.index, a.path)
+        if a.ent.mode != 0 {
+            let full = "${r.place.top}/${a.path}"
+            let .Some(st) = bgit.disk.look(full) else { fail busy("${a.path} went away while it was written") }
+            bgit.stage.entry(a.path, a.ent, st, System.owner(full), mut e.body)
+            e.more = 1
+        }
+        out.push((a.path.clone(), move e))
+    }
+    out.sort_by { x, y => std.text.cmp(x.0, y.0) }
+    out
+}
+
+/// The tree of an index in the memory of the store.
+fn memory_tree(mut s: bgit.odb.Store, ix: bgit.index.Index, lo: u64, hi: u64, skip: u64, depth: u64) -> Option<bgit.util.Oid> fails { GitError } {
+    if depth > 400 { fail unsupported("the folders are nested too deeply") }
+    let out = std.bytes.Bytes.new()
+    let j = lo
+    while j < hi {
+        let b: [u8] = ix.path(j)
+        let end = bgit.util.find(b, skip, '/')
+        if end == b.len() { if !ix.rows[j].intent { bgit.record.item(mut out, ix.rows[j].ent, b[skip..]) }; j += 1; continue }
+        let span = ix.span(bgit.util.text(b[..end]), j, hi)
+        if span.1 <= j { fail corrupt("the index is out of order") }
+        if memory_tree(mut s, ix, j, span.1, end + 1, depth + 1)? is .Some(oid) { bgit.record.item(mut out, bgit.tree.Ent { mode: bgit.tree.DIR, oid }, b[skip..end]) }
+        j = span.1
+    }
+    if out.len() == 0 { return .None }
+    .Some(s.make(bgit.odb.TREE, out.into_vec()))
+}
+
+// ---- the stack ----------------------------------------------------------------------------------------------------------------------
+
+/// The lines of the log of refs/stash, the oldest first.
+fn stash_lines(r: Repo) -> Vec<str> needs { std.sys.Fs } fails { GitError } {
+    if !bgit.disk.plain_way(r.place.common, "logs/$STASH") { return [] }
+    let .Some(b) = bgit.disk.admin_file("${r.place.common}/logs/$STASH", 1 << 26, .One)? else { return [] }
+    let out: Vec<str> = []
+    for line in bgit.util.name(b)?.split("\n") { if line != "" { out.push(line.clone()) } }
+    for line in out { if line.len() < 82 || bgit.util.oid_hex(line, 0) is .None || bgit.util.oid_hex(line, 41) is .None { fail corrupt("the log of $STASH has a broken line") } }
+    out
+}
+
+fn stash_entry(line: str) -> StashEntry {
+    let tab = line.find("\t") ?? line.len()
+    let who = bgit.commit.shown("author ${line[82..std.num.max(tab, 82)]}\n\n")
+    StashEntry { oid: bgit.util.oid_hex(line, 41) ?? bgit.util.zero(), message: if tab < line.len() { line[tab + 1..].clone() } else { "" }, date: who.author.date.clone() }
+}
+
+/// `git stash list`: the newest first.
+pub fn Repo.stashes(mut r: Repo) -> Vec<StashEntry> needs { std.sys.Fs } fails { GitError } {
+    begin(mut r)?
+    let top = r.refs.get(STASH)?
+    let lines = stash_lines(r)?
+    let out: Vec<StashEntry> = []
+    let i = lines.len()
+    while i > 0 { i -= 1; out.push(stash_entry(lines[i])) }
+    if top is .Some(o) { if out.len() == 0 || out[0].oid != o { fail unsupported("$STASH and its log do not say the same, and only git knows what to make of that") } }
+    else if out.len() > 0 { return [] }
+    out
+}
+
+fn stash_at(mut r: Repo, n: u64) -> StashEntry needs { std.sys.Fs } fails { GitError } {
+    let all = r.stashes()?
+    if all.len() == 0 { fail not_found("there is no stash") }
+    if n >= all.len() { fail not_found("there is no stash@{$n}: the oldest is stash@{${all.len() - 1}}") }
+    all[n].clone()
+}
+
+/// The tree that a stash started from, and its own.
+fn stash_trees(mut r: Repo, o: bgit.util.Oid) -> (bgit.util.Oid, bgit.util.Oid) needs { std.sys.Fs } fails { GitError } {
+    let raw: Vec<u8> = []
+    r.store.want(o, bgit.odb.COMMIT, mut raw)?
+    let c = bgit.graph.decode(raw)?
+    if c.parents.len() == 3 { fail unsupported("the stash holds untracked files, and bgit does not bring those back: use git stash") }
+    if c.parents.len() != 2 { fail bad_args("${o.hex()[..12]} is no stash") }
+    (r.graph.tree(mut r.store, c.parents[0])?, c.tree)
+}
+
+/// The two sides of `git stash show`: where the stash started, and the stash.
+pub fn Repo.stash_range(mut r: Repo, n: u64) -> (StashEntry, Range) needs { std.sys.Fs } fails { GitError } {
+    let e = stash_at(mut r, n)?
+    let range = Range.Between { from: "${e.oid.hex()}^1", to: e.oid.hex() }
+    (e, range)
+}
+
+/// `git stash drop`: take entry `n` from the stack. `expected`: what it has to be, for a caller who looked before.
+pub fn Repo.stash_drop(mut r: Repo, n: u64, expected: Option<bgit.util.Oid>, dry_run: bool) -> StashEntry needs { std.sys.Fs, System } fails { GitError } {
+    begin(mut r)?
+    if dry_run { return stash_at(mut r, n)? }
+    let common = r.place.common.clone()
+    let lock = bgit.write.ref_lock(common, STASH)?
+    let log: Option<bgit.write.Lock> = .None
+    try {
+        let e = stash_at(mut r, n)?
+        if expected is .Some(o) { if e.oid != o { fail busy("another process has changed the stash meanwhile. Nothing was dropped") } }
+        let lines = stash_lines(r)?
+        let at = lines.len() - 1 - n
+        if lines.len() == 1 { erased(mut r, [(STASH.clone(), e.oid)], [lock.clone()])?; return e }
+        // As git reflog delete --rewrite: each line starts from the one that now stands before it.
+        let text = std.bytes.Bytes.new()
+        let last: str = bgit.util.zero().hex()
+        for i in 0..lines.len() {
+            if i == at { continue }
+            text.push_str(last)
+            text.push_str(lines[i][40..])
+            text.push_byte('\n')
+            last = lines[i][41..81].clone()
+        }
+        let l = bgit.write.lock("$common/logs/$STASH", "logs/$STASH")?
+        log = .Some(l.clone())
+        l.fill(text)?
+        lock.fill("$last\n")?
+        System.sync(["$common/logs/$STASH.lock", "$common/$STASH.lock"])?
+        l.land()?
+        log = .None
+        if n == 0 { lock.land()? } else { lock.drop() }
+        e
+    } catch { GitError { code, message } => { release(log); lock.drop(); fail GitError { code, message } } }
+}
+
+// ---- push ---------------------------------------------------------------------------------------------------------------------------
+
+/// `git stash push`: save the changes of tracked files, staged or not, and bring index and files back to HEAD. Untracked files stay.
+pub fn Repo.stash_push(mut r: Repo, o: StashOptions) -> Stashed needs { std.sys.Fs, System } fails { GitError } {
+    begin(mut r)?
+    checkout(r)?
+    bgit.stage.writable(r.conf)?
+    let lock = bgit.write.lock("${r.place.gitdir}/index", "index")?
+    let w = bgit.write.objects(r.place.common)?
+    try { put_away(mut r, o, lock, mut w)? } catch { GitError { code, message } => { w.abandon(); lock.drop(); fail GitError { code, message } } }
+}
+
+fn put_away(mut r: Repo, o: StashOptions, lock: bgit.write.Lock, mut w: bgit.write.Objects) -> Stashed needs { std.sys.Fs, System } fails { GitError } {
+    if waiting(r, ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"]) is .Some(f) { fail refused("$f exists: finish the merge, cherry-pick or revert first") }
+    let (t, _) = world(mut r, o.user)?
+    r.index.open_raw(r.place.gitdir)?
+    if r.index.raw.len() == 0 { bgit.stage.empty(mut r.index)? }
+    if r.index.conflicts.len() > 0 { fail refused("${r.index.conflicts.len()} paths are in dispute, first ${r.index.conflicts[0].path}: settle them first") }
+    for i in 0..r.index.rows.len() { if r.index.rows[i].intent { fail refused("${r.index.path(i)} is only announced (git add -N): stage it first") } }
+    let head = r.refs.head()?
+    let .Some(h) = head.oid else { fail bad_args("there is no commit yet to go back to") }
+    // The stash builds on the objects as they are, not on what refs/replace shows in their place.
+    r.store.swaps = Map.new()
+    let raw: Vec<u8> = []
+    r.store.near(h, bgit.odb.COMMIT, mut raw)?
+    let base = bgit.graph.decode(raw)?.tree
+    let all = bgit.spec.Spec { paths: [] }
+    let staged = bgit.delta.cached(mut r.store, .Some(base), r.index, all)?
+    let list = bgit.ident.settings(o.user, r.place, r.conf)?
+    let branch: Option<str> = if head.branch is .Some(full) { .Some(if full.starts_with("refs/heads/") { full[11..].clone() } else { full.clone() }) } else { .None }
+    let lead = "${branch ?? "(no branch)"}: ${abbreviate(mut r, h, .None)?} ${bgit.commit.shown(raw).subject}"
+    let given = (o.message ?? "").trim().clone()
+    if given.contains("\n") || given.contains("\0") { fail bad_args("the message of a stash is one line") }
+    let title = if given == "" { "WIP on $lead" } else { "On ${branch ?? "(no branch)"}: $given" }
+    // What the files have otherwise than the index.
+    let p = Plan { edits: Map.new(), files: [], withheld: [], named: Set.new(), dry: o.dry_run, fuel: 1000000000 }
+    let none: Vec<bgit.stage.Want> = []
+    let _ = tracked(mut r, mut t, mut w, mut p, mut none)?
+    for c in staged {
+        // `git rm --cached` leaves a file that nobody tracks. Git saves it with the rest, because HEAD's file takes its place.
+        if c.new.mode != 0 || behind(r.place.top, c.path) || p.edits.contains(c.path) { continue }
+        if bgit.disk.look("${r.place.top}/${c.path}") is .Some(st) { if st.kind is .Dir { continue }; take(mut r, mut t, mut w, mut p, c.path, c.path, bgit.tree.Ent { mode: 0, oid: bgit.util.zero() }, false)? }
+    }
+    if p.withheld.len() > 0 { fail refused("${p.withheld[0].path}: ${p.withheld[0].why}. Nothing was put away") }
+    let aims: Map<str, bgit.tree.Ent> = Map.new()
+    for c in staged {
+        if c.new.mode != 0 && c.new.mode != bgit.tree.GITLINK { if r.store.stored(c.new.oid, mut raw)? != bgit.odb.BLOB { fail corrupt("the index names a missing object for ${c.path}") } }
+        aims.insert(c.path.clone(), c.old)
+    }
+    for f in p.files { if !aims.contains(f.path) { if r.index.find(f.path) is .Some(i) { aims.insert(f.path.clone(), r.index.rows[i].ent) } } }
+    let goals: Vec<Aim> = [Aim { path: a.0.clone(), ent: a.1 } for a in aims.into_entries()]
+    goals.sort_by { x, y => std.text.cmp(x.path, y.path) }
+    if goals.len() == 0 { lock.drop(); return Stashed { oid: .None, branch, message: "", files: [] } }
+    for c in staged { if c.new.mode == bgit.tree.GITLINK { fail unsupported("${c.path} is a submodule, and bgit puts none away") } }
+    writable_aims(mut r, mut t, list, goals)?
+    // The index with the files as they are.
+    let edits = std.mem.take(mut p.edits).into_entries()
+    edits.sort_by { x, y => std.text.cmp(x.0, y.0) }
+    let full = bgit.index.index()
+    bgit.index.parse(bgit.stage.spliced(r.index, edits)?, mut full)?
+    let files: Vec<Staged> = []
+    let theirs: Vec<Aim> = []
+    for g in goals {
+        let now: bgit.tree.Ent = if full.find(g.path) is .Some(i) { full.rows[i].ent } else { bgit.tree.Ent { mode: 0, oid: bgit.util.zero() } }
+        files.push(Staged { path: g.path.clone(), status: if g.ent.mode == 0 { "A" } else if now.mode == 0 { "D" } else if now.mode & 61440 != g.ent.mode & 61440 { "T" } else { "M" } })
+        theirs.push(Aim { path: g.path.clone(), ent: now })
+    }
+    let author = bgit.ident.line("author", o.author, list, o.user, o.now)?
+    let committer = bgit.ident.line("committer", o.committer, list, o.user, o.now)?
+    if o.dry_run { lock.drop(); return Stashed { oid: .None, branch, message: title, files } }
+    let news: Set<str> = Set.new()
+    for g in goals { bgit.stage.above(g.path, mut news) }
+    let one = bgit.record.tree(mut r.store, mut w, r.index, .Some(base), news, "", 0, r.index.rows.len(), 0)? ?? w.put("tree", b"")?
+    let two = bgit.record.tree(mut r.store, mut w, full, .Some(base), news, "", 0, full.rows.len(), 0)? ?? w.put("tree", b"")?
+    let index_commit = w.put("commit", bgit.record.commit(one, [h], author, committer, b"", "index on $lead\n"))?
+    let oid = w.put("commit", bgit.record.commit(two, [h, index_commit], author, committer, b"", title))?
+    let slot = bgit.write.ref_lock(r.place.common, STASH)?
+    try {
+        let before = r.refs.get(STASH)?
+        let _ = bgit.write.logged(r.place.common, STASH, true)?
+        slot.fill("${oid.hex()}\n")?
+        w.settle(slot)?
+        bgit.write.log(r.place.common, STASH, "${(before ?? bgit.util.zero()).hex()} ${oid.hex()} $committer\t${bgit.record.subject(title)}\n")?
+        slot.land()?
+    } catch { GitError { code, message } => { slot.drop(); fail GitError { code, message } } }
+    // From here on the changes are safe, and a failure says where they are.
+    try {
+        let _ = r.store.scan()?
+        unchanged(mut r, mut t, theirs)?
+        write_aims(mut r, goals)?
+        lock.fill(bgit.stage.spliced(r.index, index_edits(r, goals)?)?)?
+        System.sync(["${r.place.gitdir}/index.lock"])?
+        lock.land()?
+        // Only the log of a HEAD that names a branch gets a line for a move to the same commit.
+        if !(head.branch is .None) && bgit.write.logged(r.place.gitdir, "HEAD", false)? { bgit.write.log(r.place.gitdir, "HEAD", "${h.hex()} ${h.hex()} $committer\treset: moving to HEAD\n")? }
+    } catch { GitError { code, message } => fail GitError { code, message: "$message. The changes are saved as stash@{0} (${oid.hex()}), but the checkout is not back at HEAD: see bgit status" } }
+    Stashed { oid: .Some(oid), branch, message: title, files }
+}
+
+/// Fail when a file is no longer what `aims` says.
+fn unchanged(mut r: Repo, mut t: bgit.work.Tree, aims: Vec<Aim>) needs { std.sys.Fs } fails { GitError } {
+    let b = std.bytes.Bytes.new()
+    for a in aims {
+        let now = bgit.disk.look("${r.place.top}/${a.path}")
+        if a.ent.mode == 0 { if now is .Some(_) { fail busy("${a.path} came back while it was put away") }; continue }
+        let .Some(st) = now else { fail busy("${a.path} went away while it was put away") }
+        t.content(mut r.store, a.ent.oid, a.path, t.mode(st, a.ent.mode), false, mut b)?
+        if t.mode(st, a.ent.mode) != a.ent.mode || bgit.util.object_id("blob", b) != a.ent.oid { fail busy("${a.path} changed while it was put away") }
+    }
+}
+
+// ---- apply --------------------------------------------------------------------------------------------------------------------------
+
+/// `git stash apply`: merge entry `n` into the checkout. New files come back staged, changes unstaged. When one change does not
+/// fit, nothing is written: a conflict, a file with changes of its own, an untracked file in the way.
+pub fn Repo.stash_apply(mut r: Repo, n: u64, user: bgit.ident.User, dry_run: bool) -> Applied needs { std.sys.Fs, System } fails { GitError } {
+    begin(mut r)?
+    checkout(r)?
+    bgit.stage.writable(r.conf)?
+    let e = stash_at(mut r, n)?
+    if dry_run { return brought_back(mut r, e.oid, user, .None)? }
+    let lock = bgit.write.lock("${r.place.gitdir}/index", "index")?
+    try { brought_back(mut r, e.oid, user, .Some(lock.clone()))? } catch { GitError { code, message } => { lock.drop(); fail GitError { code, message } } }
+}
+
+fn brought_back(mut r: Repo, o: bgit.util.Oid, user: bgit.ident.User, lock: Option<bgit.write.Lock>) -> Applied needs { std.sys.Fs, System } fails { GitError } {
+    let (t, _) = world(mut r, user)?
+    r.index.open_raw(r.place.gitdir)?
+    if r.index.raw.len() == 0 { bgit.stage.empty(mut r.index)? }
+    if r.index.conflicts.len() > 0 { fail refused("${r.index.conflicts.len()} paths are in dispute, first ${r.index.conflicts[0].path}: settle them first") }
+    let list = bgit.ident.settings(user, r.place, r.conf)?
+    let (base, theirs) = stash_trees(mut r, o)?
+    let how = rules(mut r)?
+    r.index.open_raw(r.place.gitdir)?
+    r.store.forget()
+    let ours = memory_tree(mut r.store, r.index, 0, r.index.rows.len(), 0, 0)? ?? bgit.odb.EMPTY_TREE
+    let m = bgit.merge_tree.trees(mut r.store, mut how, base, ours, theirs, ("Updated upstream", "Stashed changes"), 0)?
+    if m.conflicts.len() > 0 { fail refused("the stash does not fit: ${m.conflicts.len()} paths would conflict, first ${m.conflicts[0].path}. Nothing was changed; git stash apply writes the conflicts into the files") }
+    let aims: Vec<Aim> = []
+    let new: Vec<Aim> = []
+    let files: Vec<Staged> = []
+    let raw: Vec<u8> = []
+    for c in bgit.delta.between(mut r.store, ours, m.tree, bgit.spec.Spec { paths: [] })? {
+        if r.index.find(c.path) is .Some(i) {
+            for d in t.examine(mut r.store, r.index, [i])? { if t.changed(mut r.store, r.index, d)? { fail refused("${c.path} has changes of its own that would be lost: commit them or put them away first. Nothing was changed") } }
+        } else if bgit.disk.look("${r.place.top}/${c.path}") is .Some(_) { fail refused("${c.path} is there already and nobody tracks it. Nothing was changed") }
+        files.push(Staged { path: c.path.clone(), status: c.letter() })
+        aims.push(Aim { path: c.path.clone(), ent: c.new })
+        if c.old.mode == 0 {
+            if r.store.stored(c.new.oid, mut raw)? != bgit.odb.BLOB { fail corrupt("the stash names a missing object for ${c.path}") }
+            new.push(Aim { path: c.path.clone(), ent: c.new })
+        }
+    }
+    writable_aims(mut r, mut t, list, aims)?
+    if lock is .Some(l) {
+        write_aims(mut r, aims)?
+        if new.len() > 0 {
+            l.fill(bgit.stage.spliced(r.index, index_edits(r, new)?)?)?
+            System.sync(["${r.place.gitdir}/index.lock"])?
+            l.land()?
+        } else { l.drop() }
+    }
+    Applied { oid: o, files }
+}
+
+test "a line of the stash log" {
+    let a: str = "0123456789abcdef0123456789abcdef01234567"
+    let e = stash_entry("${"0".repeat(40)} $a C D <c@d> 1700000000 +0130\tOn main: x\ty")
+    assert e.oid.hex() == a && e.message == "On main: x\ty" && e.date == "2023-11-14T23:43:20+01:30"
+    assert stash_entry("${"0".repeat(40)} $a C D <c@d> 1700000000 +0130").message == ""
+}

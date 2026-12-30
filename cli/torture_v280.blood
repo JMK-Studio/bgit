@@ -1,0 +1,190 @@
+namespace bgit.cli.torture
+
+// The check of version 2.8.0. The questions of `ls-files`, `for-each-ref`, `status`, `diff` and `log` go to git and to bgit in the
+// same folder: text and exit code have to be the same. The writes happen in two copies of one repository, one for git and one for
+// bgit, and afterwards git has to see the same in both. This is the one check with a time limit: a cold answer within a second.
+
+// ---- 35: files, refs, deep history, pages and local rewrites ----------------------------------------------------------------------
+
+/// `same` asks both. Where git gives up with 128, bgit has to give up too, with a code of its own. `K` names the files of a part.
+const SAME: str = r#"n=0; at() { export GIT_COMMITTER_DATE="$1 +0130" GIT_AUTHOR_DATE="$1 -0500"; }
+ask() { a=0; b=0; git "$@" > "$HOME/$K.git" 2> "$HOME/$K.err" || a=$?; "$BGIT" "$@" > "$HOME/$K.own" 2> "$HOME/$K.say" || b=$?; n=$((n+1)); if [ $a -ge 128 ] && [ $b -ge 2 ]; then b=$a; fi; }
+judge() { test $a = $b && cmp -s "$HOME/$K.git" "$HOME/$K.own" || { echo "in $PWD: \`$*\` ends with $a in git and $b in bgit: $(diff "$HOME/$K.git" "$HOME/$K.own" | head -5) $(head -1 "$HOME/$K.say")" >&2; exit 1; }; }
+same() { ask "$@"; judge "$@"; }
+"#
+
+const FILES: str = r#"files() { git init -q -b main r; cd r
+printf 'x/\n*.log\n!keep.log\n/only\n' > .gitignore; mkdir -p d/e x 'sp ace'; for f in a b c d/one d/e/two 'sp ace/f g' é.txt x/tracked gone t.log keep.log; do echo "$f" > "$f"; done
+ln -s a link; git add -f .; git commit -qm one; echo changed > a; rm gone; echo n1 > new; mkdir -p nd/deep x/un d/only; echo q > nd/deep/q; echo z > x/un/z; echo l > nd/n.log; echo k > nd/keep.log; echo only > only; echo o > d/only/f
+git init -q nested; echo i > nested/i; git -C nested add i; git -C nested commit -qm i; printf '!z.log\n' > d/.gitignore; echo > d/z.log; echo > d/y.log; echo new2 > ita; git add -N ita; touch d/one
+forms() {
+    for f in -c -o -m -d -s -u -cmdo -sm -oz -sz '-o --exclude-standard' '-ci --exclude-standard' '-oi --exclude-standard' '-coz --exclude-standard' '-o --full-name' '-s --full-name' '-md --exclude-standard' '-u -m' -i; do same ls-files $f; done
+    for p in a d d/e nope new nd x '*.log' '*' .; do for f in -o -m '-o --exclude-standard' '-oi --exclude-standard' '-cmd --error-unmatch' '-o --error-unmatch' -s; do same ls-files $f -- "$p"; done; done
+}
+forms; cd d; forms; same ls-files -o ..; same ls-files -m --full-name ..; cd ..
+for f in -sb -bs -sz -sbz -suno -su -suall -sunormal -sbuno -bz; do same status $f; done
+git reset -q --hard; git clean -fdq; git checkout -q -b side; echo side > a; git rm -q b; git commit -qam side; git checkout -q main; echo mainly > a; echo bb > b; git commit -qam two; git merge side > /dev/null 2>&1 || :
+for f in -u -s -m -c '-u -c' '-s -- a' '-u -- b' '-uz'; do same ls-files $f; done; }
+"#
+
+const NAMED: str = r#"named() { git init -q -b main r; cd r; at 1700000000; c() { at $1; echo "$2" >> f; git add f; git commit -qm "$2"; }
+c 1700000000 one; git branch old; c 1700000100 'two
+second line
+
+body'; git tag light; at 1700000050; git tag -a v1 -m 'tag one
+
+body'; at 1600000000; git tag -a v0 -m older HEAD~1; git tag blob $(git rev-parse HEAD:f); git tag -a tt -m 'tag of tag' v1
+git checkout -q -b topic; c 1700000300 t1; c 1700000200 t2; git checkout -q -b topic2 main; c 1700000200 u1; git checkout -q main; c 1700000400 m3
+git branch -q --set-upstream-to=main topic; git branch -q --set-upstream-to=topic topic2; git branch -q --set-upstream-to=old main; git branch gone; git config branch.gone.remote origin; git config branch.gone.merge refs/heads/gone; git config remote.origin.url x; git config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'; git update-ref refs/remotes/origin/main main~1
+for p in '' refs/heads refs/tags 'refs/remotes/origin' 'refs/heads/t*'; do
+    for f in refname refname:short objectname objectname:short objecttype upstream upstream:short upstream:track upstream:trackshort HEAD subject authorname committeremail refname:lstrip=2 committerdate committerdate:iso8601 committerdate:unix creatordate:short authordate:iso-strict taggerdate:raw; do same for-each-ref "--format=[%($f)]" $p; done
+    for s in refname -refname committerdate -committerdate creatordate -creatordate -authordate objectname; do same for-each-ref --sort=$s '--format=%(refname)' $p; same for-each-ref --sort=$s --count=2 $p; done
+done
+same for-each-ref --sort=refname --sort=-committerdate; same for-each-ref --count=0; git pack-refs --all; git checkout -q --detach; same for-each-ref '--format=%(HEAD)%(refname) %(objectname)'
+for v in main topic nope HEAD~1 '@{u}' tags/light; do for f in --abbrev-ref=strict --abbrev-ref=loose --symbolic-full-name '--verify -q' --short=9; do same rev-parse $f $v; done; done; }
+"#
+
+const LOOSE: str = r#"loose() { git init -q -b main r; cd r; mkdir -p s/t; for f in a b s/x s/t/y both gone; do echo $f > $f; done; git add .; git commit -qm one; for f in a b s/x s/t/y both; do echo more >> $f; done; git commit -qam two; for f in a b s/x s/t/y both; do echo again >> $f; done; rm gone; git branch both; git branch s2
+for w in 'a b' a s 's/x a' . 'HEAD a' 'HEAD~1 HEAD a b' 'HEAD~1..HEAD a' 'a HEAD' 'a nope' nope gone 'a -- b' '-- gone' both 'both a' 'a both' '-- both' 'both --' '--cached a' '--stat a b' '--name-only s a' '--numstat HEAD~1 HEAD s' 's2 a' 's/../a' ./s/ a/ .. /etc; do same diff $w; done
+cd s; for w in 'x ../a' 'HEAD ../a' t/y . a ../..; do same diff $w; done; cd ..; same log --format=%s HEAD~1 a; }
+"#
+
+/// The patch of -L is compared without what versions of git print in different ways: empty lines, titles, ids and modes.
+const DEEP: str = r#"even() { for f in git own; do awk '/^$/ || /^index / || /^(old|new|deleted) (file )?mode / {next} /^@@/ {sub(/ @@.*/, " @@")} {print}' "$HOME/$K.$f" > "$HOME/$K.x"; mv "$HOME/$K.x" "$HOME/$K.$f"; done; }
+deep() { git init -q -b main r; cd r; at 1700000000; mkdir d
+printf 'alpha\nbeta\n' > a; printf 'x\n' > d/b; git add .; git commit -qm 'one [start]'; printf 'alpha alpha\nbeta\n' > a; git commit -qam 'two: alpha.beta'; git mv a c; git commit -qm 'rename only'; git mv c e; printf 'gamma\n' >> e; git commit -qam 'rename and more
+
+body Alpha line'
+printf 'beta\nalpha alpha\n' > e; git commit -qam reorder; git checkout -q -b s HEAD~2; printf 'alpha\n' >> d/b; at 1700000500; git commit -qam 'side a+b'; git checkout -q main; at 1700000600; git merge -q -m 'merge it' s; cp e k; git add k; git commit -qm 'copy ^x'; git rm -q e; git commit -qm 'gone $5'; printf 'bin\0alpha' > bin; git add bin; git commit -qm bin
+for x in alpha beta gamma x lph aa nothing; do same log --oneline "-S$x"; same log -S "$x" -n 2; same log --format=%H -S "$x" HEAD~3; same log --oneline -S "$x" -- d; done
+for g in one alpha Alpha '^two' 'a.b' 'a+b' '\[start\]' '[a-c]e' 'line$' '^x' '$5' 'o*r.er' '\(o\)ne'; do same log --oneline "--grep=$g"; same log --grep "$g" -n 1; same log --oneline "--grep=$g" --grep rename; same log --oneline "--grep=$g" -S alpha; done
+gen() { awk -v five="$1" 'BEGIN { for (i = 1; i <= 60; i++) { if (i == 30 && five == "none") continue; print (i == 30 && five != "" ? five : "line " i) } }'; }
+git init -q -b main ../l; cd ../l; at 1700000000; gen '' > f; git add f; git commit -qm one; gen y > f; git commit -qam two; git mv f g; git commit -qm move; gen none > g; git commit -qam cut; { echo top; gen none; } > g; git commit -qam top; { echo top; gen 'back again'; } > g; git commit -qam back
+for r in 20,40 25,35 10,+30 1,61 20, 50,55; do for x in '' --oneline '--oneline -s' '--oneline -n 2' '--format=%s HEAD~1' '--oneline HEAD~3..HEAD'; do ask log -L $r:g $x; even; judge log -L $r:g $x; done; done
+for x in 'log -L 1,2:nope' 'log -L 90,91:g' 'log -L 1,2:g -- g'; do same $x; done; }
+"#
+
+/// `twin` runs a line of git in one copy and one of bgit in the other, and compares all that git sees of them.
+const TWINS: str = r#"state() { cd "$HOME/twins/$1/r"; git status --porcelain -uall; git ls-files -s; git for-each-ref; git stash list; git reflog HEAD --format='%gD %H %gs'; cat .git/logs/refs/stash 2> /dev/null || :; git ls-files -co | while IFS= read -r f; do echo "$f $(git hash-object "$f" 2> /dev/null) $(test -x "$f" && echo x)"; done; git diff HEAD; git fsck --no-dangling 2>&1; find . -name '*.lock' -o -name 'tmp_obj*' -o -name '.bgit_tmp*'; }
+twin() { a=0; b=0; n=$((n+1)); ( cd "$HOME/twins/a/r"; eval "git $1" ) > "$HOME/t.a" 2>&1 || a=$?; ( cd "$HOME/twins/b/r"; eval "\"\$BGIT\" ${2:-$1}" ) > "$HOME/t.b" 2>&1 || b=$?
+    ( state a ) > "$HOME/s.a"; ( state b ) > "$HOME/s.b"; test $a = $b && cmp -s "$HOME/s.a" "$HOME/s.b" || { echo "\`$1\` ends with $a in git and $b in bgit: $(diff "$HOME/s.a" "$HOME/s.b" | head -5) $(head -2 "$HOME/t.b")" >&2; exit 1; }; }
+both() { for x in a b; do ( cd "$HOME/twins/$x/r"; eval "$1" ) > /dev/null 2>&1 || { echo "the fixture \`$1\` failed" >&2; exit 1; }; done; }
+twins() { at 1700000000; for x in a b; do git init -q -b main $x/r; done
+both 'mkdir -p d/e; printf "1\n2\n3\n4\n5\n6\n7\n8\n9\n" > f; echo x > d/e/x; echo s > s; chmod +x s; ln -s f l; echo r > r; git add .; git commit -qm "first one"; echo y > d/y; git add .; git commit -qm second; git tag v'
+twin 'stash push'; both 'echo a >> f; echo new > n; git add n; echo more >> n; git rm -q r; echo zz > d/e/x; git add d/e/x; rm s; echo u > untracked; ln -sf s l'
+twin 'stash push -m "my words"'; twin 'stash pop'; twin stash; both 'echo q > q; git add q; git commit -qm third'; twin 'stash apply'; both 'git add -A; git commit -qm "with it"; echo b >> f'
+twin 'stash push -m two'; both '{ echo one; tail -n +2 f; } > g; cat g > f; rm g; git commit -qam top'; twin 'stash pop'; twin 'stash push -m three'; both 'echo c >> d/y'; twin 'stash push -m four'
+twin 'stash drop stash@{1}'; twin 'stash drop'; twin 'stash drop'; both 'git rm -q --cached d/y; echo other > d/y'; twin stash; twin 'stash pop'
+both 'git add -A; git commit -qm go; chmod -x s; mkdir z; echo 1 > z/1; git add z; rm -r d/e'; twin 'stash push -m mode'; twin 'stash pop'; both 'git checkout -q --detach; echo d >> f'; twin stash; twin 'stash pop'
+both 'git checkout -q -f main; git clean -qfd; git stash clear'; twin 'reset --soft HEAD~1'; twin 'reset --soft ORIG_HEAD'; twin 'reset --soft HEAD'; twin 'commit --amend --no-edit' 'amend --no-edit --allow-local-rewrite'; both 'echo am > am; git add am'
+twin 'commit --amend -m "new words" -m body' 'amend -m "new words" -m body --allow-local-rewrite'; both 'git checkout -q -b topic; echo t > t; git add t; git commit -qm t'; twin 'commit --amend -m tt' 'amend -m tt'
+both 'git checkout -q main; git branch m1; git branch x/m2 HEAD~1; git branch x/m3 HEAD~1; git pack-refs --all; git branch x/m4 HEAD~2; git branch develop; git update-ref refs/remotes/origin/m9 HEAD'; twin 'branch -q -D m1 x/m2 x/m3 x/m4' 'branch --prune-merged'
+both 'git worktree add -q -b wt ../wt; git branch free'; twin 'branch -q -D free' 'branch --prune-merged --base main'; }
+"#
+
+/// Every part in a folder of its own, at the same time.
+const PARTS: str = r#"for K in files named loose deep twins; do mkdir $K; ( cd $K; $K; echo $n > "$HOME/$K.n" ) 2> "$HOME/$K.bad" & done; wait
+all=0; for K in files named loose deep twins; do test -s $K.n || { cat $K.bad >&2; exit 1; }; all=$((all + $(cat $K.n))); done; echo $all"#
+
+/// `no` wants a refusal with this exit code, and that nothing has changed.
+const GUARDED: str = r#"no() { want=$1; shift; before=$(git for-each-ref; git status --porcelain; git stash list; ls -A); c=0; "$BGIT" "$@" > "$HOME/no" 2>&1 || c=$?; test $c = $want && test "$before" = "$(git for-each-ref; git status --porcelain; git stash list; ls -A)" || { echo "\`$*\` ends with $c: $(cat "$HOME/no")" >&2; exit 1; }; n=$((n+1)); }
+git init -q -b main guard; cd guard; echo 1 > f; echo t > t; git add .; git commit -qm one; echo 2 > f; git commit -qam two; echo K=1 > .env
+no 3 amend --no-edit; no 2 amend; git checkout -q -b topic; no 0 amend --no-edit --dry-run; git update-ref refs/remotes/origin/topic topic; no 3 amend --no-edit; no 2 reset --hard HEAD~1; no 2 reset HEAD~1; no 0 reset --soft --dry-run HEAD~1; no 2 reset --soft nope; no 2 reset --soft --expected-head=$(git rev-parse HEAD~1) HEAD~1
+no 0 branch --prune-merged --dry-run; no 2 branch --prune-merged --base nope; git checkout -q main; git branch -q idle; git worktree add -q ../used -b used; touch .git/refs/heads/idle.lock; no 4 branch --prune-merged; rm .git/refs/heads/idle.lock
+git update-ref refs/remotes/origin/idle idle; "$BGIT" branch --prune-merged > ../pruned; test "$(git for-each-ref '--format=%(refname:short)' refs/heads | tr '\n' ' ')" = 'main used '; git rev-parse -q --verify refs/remotes/origin/idle > /dev/null
+no 0 stash; no 2 stash pop; no 2 stash save x; echo 3 > f; no 0 stash push --dry-run; "$BGIT" stash push -q 2> /dev/null && exit 1; "$BGIT" stash push -m r > /dev/null; echo 4 > f; no 3 stash pop; git commit -qam four; no 3 stash pop; no 3 stash apply; no 2 stash drop 4; no 0 stash drop --dry-run
+printf 'f filter=x\n' > .git/info/attributes; git config filter.x.clean cat; echo 5 > f; no 4 stash; rm .git/info/attributes; git add -f .env; no 3 stash; git rm -q --cached .env; git checkout -q f; touch .git/index.lock; no 4 stash push; rm .git/index.lock
+no 3 show HEAD:t -o f; no 3 show HEAD:t -o .env --force; no 3 show HEAD:t -o ../out; no 3 show HEAD:t -o .git/x; no 2 show HEAD:t -o no/x; no 2 show HEAD -o x; "$BGIT" show HEAD:t -o new > /dev/null; git show HEAD:t | cmp - new; "$BGIT" show HEAD:t -o ../out --allow-outside > /dev/null; "$BGIT" show HEAD~1:f -o new --force > /dev/null; git show HEAD~1:f | cmp - new; echo $n"#
+
+const FAST: str = r#"git init -q -b main fast; cd fast; awk 'BEGIN { for (c = 1; c <= 400; c++) { printf "commit refs/heads/main\ncommitter C <c@x> %d +0000\ndata 4\nc%03d", 1600000000 + c * 60, c; for (f = (c == 1 ? 1 : c * 10); f <= (c == 1 ? 6000 : c * 10 + 9); f++) { s = "file " f " in " c "\n"; printf "\nM 100644 inline d%d/e%d/f%d.txt\ndata %d\n%s", f % 40, f % 7, f, length(s), s } printf "\n" } }' | git fast-import --quiet; git rev-list main | awk 'NR <= 300 { print "create refs/heads/b" NR " " $1 }' | git update-ref --stdin; git reset -q --hard; for i in 1 2 3 4 5 6 7 8 9; do echo x >> d$i/e$i/f$((i + 280)).txt 2> /dev/null || :; mkdir new$i; echo n > new$i/n; done"#
+
+/// What `at` in the lab answers within a second. The best of three counts, because other programs run too.
+fn quick(l: bgit.cli.lab.Lab, line: str) -> u64 needs { std.sys.Clock, std.sys.Env, std.sys.Process } fails { bgit.cli.lab.Broken } {
+    let best: u64 = std.u64.MAX
+    for _ in 0u64..3 {
+        let t = std.time.Timer.start()
+        let (code, _, wrong) = bgit.cli.lab.tool(l, "fast", [w.clone() for w in line.split(" ")])?
+        need(code == 0, "`$line` ends with $code: $wrong")?
+        best = std.num.min(best, t.elapsed_ms())
+        if best < 1000 { break }
+    }
+    need(best < 1000, "`$line` needs $best ms on 6,000 files and 400 commits")?
+    best
+}
+
+fn field(v: std.json.Value, key: str) -> u64 fails { bgit.cli.lab.Broken } { (bgit.cli.lab.part(v, key)?.as_u64() ?? 0) }
+
+/// The pages of a hunk index hold every hunk of git's patch once, and a cursor is good for its own question alone.
+fn paging(l: bgit.cli.lab.Lab) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { bgit.cli.lab.Broken } {
+    let _ = bgit.cli.lab.sh(l, r#"git init -q -b main pages; cd pages; gen() { awk -v v=$1 -v k=$2 'BEGIN { for (i = 1; i <= 12; i++) printf "def f%d():\n    a = %s\n    b = 1\n    c = 2\n    d = 3\n    e = 4\n    g = 5\n    return a\n\n\n", i, (i % k == 0 ? v : i) }'; }
+gen 0 99 > m.py; gen 0 99 > n.py; printf 'b\0' > bin; echo K=1 > .env; git add -f .; git commit -qm base; git checkout -q -b topic; gen 7 1 > m.py; { gen 8 2; printf 'def fresh():\n    return 9\n'; } > n.py; printf 'c\0' > bin; echo K=SECRET > .env; git commit -qam topic; git checkout -q main; gen 5 3 > m.py; git commit -qam main"#, [])?
+    let hunks = bgit.util.decimal(bgit.cli.lab.sh(l, "git -C pages diff main topic -- . ':!.env' | grep -c '^@@'", [])?.trim()) ?? 0
+    let whole = bgit.cli.lab.json(l, "pages", ["diff", "--hunk-index", "--limit", "500", "main", "topic"])?
+    // The binary file is a row without a hunk.
+    need(field(whole, "total")? == hunks + 1 && field(whole, "count")? == hunks + 1 && bgit.cli.lab.part(whole, "withheld")?.len() == 1, "git has $hunks hunks, the index ${field(whole, "total")?} rows")?
+    let rows = bgit.cli.lab.answers(l, "pages", ["diff", "--hunk-index", "--limit", "500", "main", "topic"], "the index")?
+    let lines = [x.clone() for x in rows.split("\n") if x != "" && !x.starts_with("#")]
+    need(!rows.contains("SECRET") && lines.len() == hunks + 1, "the index in text has ${lines.len()} rows")?
+    for how in ["--hunk-index", "--by-symbol"] {
+        let got: Vec<str> = []
+        let args: Vec<str> = ["diff", how.clone(), "--limit", "5", "main", "topic"]
+        let first: str = ""
+        for _ in 0u64..100 {
+            let text = bgit.cli.lab.answers(l, "pages", args, "a page")?
+            for x in text.split("\n") { if x != "" && !x.starts_with("#") { got.push(x.clone()) } }
+            let at = text.find("--cursor ") ?? break
+            let cursor = text[at + 9..].trim().clone()
+            if first == "" { first = cursor.clone() }
+            args = ["diff", how.clone(), "--cursor", cursor, "main", "topic"]
+        }
+        let a = got.clone()
+        let b = lines.clone()
+        a.sort()
+        b.sort()
+        need(a == b, "the pages of $how hold ${a.len()} rows, not ${b.len()}")?
+        let others: Vec<Vec<str>> = [["diff", how.clone(), "--cursor", first.clone(), "topic", "main"], ["diff", how.clone(), "--cursor", "${first}x", "main", "topic"], ["diff", if how == "--by-symbol" { "--hunk-index" } else { "--by-symbol" }, "--cursor", first.clone(), "main", "topic"]]
+        for other in others { bgit.cli.lab.fails_with(l, "pages", other, .BadArgs, "a cursor of another question")? }
+        let _ = bgit.cli.lab.sh(l, "cd pages; git checkout -q topic; echo more >> m.py; git commit -qam more; git checkout -q main", [])?
+        bgit.cli.lab.fails_with(l, "pages", ["diff", how.clone(), "--cursor", first.clone(), "main", "topic"], .BadArgs, "a cursor of an old state")?
+        let _ = bgit.cli.lab.sh(l, "cd pages; git branch -f topic topic~1", [])?
+    }
+    hunks
+}
+
+/// `lane-diff` counts as git does, and `trial-merge` finds the tree and the conflicts of git without writing.
+fn lanes(l: bgit.cli.lab.Lab) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { bgit.cli.lab.Broken } {
+    let v = bgit.cli.lab.json(l, "pages", ["lane-diff", "main", "topic"])?
+    let want = bgit.cli.lab.sh(l, "cd pages; echo $$(git rev-list --count main..topic) $$(git rev-list --count topic..main) $$(git diff --numstat main...topic -- . ':!.env' ':!bin' | awk '{a += $$1; b += $$2} END {print a, b}')", [])?.trim().clone()
+    let got = "${field(v, "ahead")?} ${field(v, "behind")?} ${field(v, "insertions")?} ${field(v, "deletions")?}"
+    need(got == want, "lane-diff counts $got, git $want")?
+    need(!bgit.cli.lab.answers(l, "pages", ["lane-diff", "main", "topic"], "a lane")?.contains("SECRET") && bgit.cli.lab.answers(l, "pages", ["lane-diff", "main", "topic"], "a lane")?.contains("added function n.fresh"), "lane-diff does not name the new function")?
+    let before = bgit.cli.lab.sums(l, "pages")?
+    let t = bgit.cli.lab.ask(l, "pages", ["trial-merge", "main", "topic", "--json"])
+    let m = std.json.Value.parse(t.text) catch { std.json.Bad { .. } => fail bgit.cli.lab.broken("trial-merge gives no JSON") }
+    need(t.code == 1 && before == bgit.cli.lab.sums(l, "pages")?, "trial-merge ends with ${t.code}, or it wrote something")?
+    let tree = bgit.cli.lab.part(m, "tree")?.as_str() ?? ""
+    let theirs = bgit.cli.lab.sh(l, "cd pages; git merge-tree --write-tree -X no-renames main topic || :", [])?
+    need(theirs.starts_with("$tree\n"), "trial-merge has the tree $tree, git ${theirs[..std.num.min(40, theirs.len())]}")?
+    let marks = bgit.util.decimal(bgit.cli.lab.sh(l, "git -C pages show $$1:m.py | grep -c '^<<<<<<< main'", [tree])?.trim()) ?? 0
+    let text = bgit.cli.lab.ask(l, "pages", ["trial-merge", "main", "topic"]).text
+    need(marks > 0 && text.split("<<<<<<< main\n").len() == marks + 1, "trial-merge does not show the $marks conflicts of git")?
+    let clean = bgit.cli.lab.answers(l, "pages", ["trial-merge", "main", "main~1"], "a clean merge")?
+    need(clean == "clean ${bgit.cli.lab.sh(l, "git -C pages rev-parse 'main^{tree}'", [])?}", "a clean trial-merge says $clean")?
+    // A search for content does not look behind the fence, and says so.
+    let search = bgit.cli.lab.answers(l, "pages", ["log", "--oneline", "-S", "SECRET", "topic"], "a search")?
+    need(search == "# withheld (environment file): .env\n", "log -S gives away: $search")?
+    need(bgit.cli.lab.answers(l, "pages", ["log", "--oneline", "--symbols", "fresh", "topic"], "a symbol")?.split("\n")[0].ends_with(" topic"), "log --symbols misses the commit of a new function")?
+}
+
+fn deep_work(l: bgit.cli.lab.Lab) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { bgit.cli.lab.Broken } {
+    let asked = bgit.cli.lab.sh(l, "$SAME$FILES$NAMED$LOOSE$DEEP$TWINS$PARTS", [])?.trim().clone()
+    let refused = bgit.cli.lab.sh(l, "n=0; $GUARDED", [])?.trim().clone()
+    let hunks = paging(l)?
+    lanes(l)?
+    let _ = bgit.cli.lab.sh(l, FAST, [])?
+    let slowest: u64 = 0
+    for line in ["status -sb", "ls-files", "ls-files -o --exclude-standard", "ls-files -m", "for-each-ref --sort=-committerdate", "for-each-ref --format=%(refname:short)%(upstream:track)", "diff", "diff --stat HEAD~50 HEAD", "diff --hunk-index HEAD~50 HEAD", "log -n 50", "rev-parse HEAD", "config --list", "refs"] {
+        slowest = std.num.max(slowest, quick(l, line)?)
+    }
+    "$asked questions and writes as git's, $refused refusals and dry runs that changed nothing, $hunks hunks once each over pages with cursors, trial merges as git merges; the slowest of 13 cold answers on 6,000 files took $slowest ms"
+}

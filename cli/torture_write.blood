@@ -464,7 +464,7 @@ fn read_aliases(l: bgit.cli.lab.Lab) -> u64 needs { std.sys.Env, std.sys.Process
         need(jc == 0 && oc == 0 && json == full, "$line changed JSON fields")?
         asked += 2
     }
-    for (line, hint) in [("ls-files -o", "bgit ls-files --help"), ("branch -a", "bgit branch --show-current"), ("rev-parse --git-path", "git rev-parse --git-path HEAD")] {
+    for (line, hint) in [("ls-files -t", "bgit ls-files --help"), ("branch -a", "bgit branch --show-current"), ("rev-parse --git-path", "git rev-parse --git-path HEAD")] {
         let (code, out, err) = bgit.cli.lab.tool(l, "w", line.split(" "))?
         need(code == 2 && out == "" && err.contains("Try: $hint"), "wrong hint for $line: $err")?
         asked += 1

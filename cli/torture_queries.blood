@@ -260,8 +260,8 @@ git config --local --unset branch.main.remote; git config --global branch.main.r
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=branch.main.remote GIT_CONFIG_VALUE_0=globo; check"#, [])?
     let _ = bgit.cli.lab.sh(l, REFS, [])?
     let asked = asked_same(l, "$TELL$ASK_REFS", "refs and revisions")? + asked_same(l, "$TELL$ASK_REMOTES", "remotes")?
-    let left = left_to_git(l, "n", ["symbolic-ref", "symbolic-ref HEAD refs/heads/topic", "symbolic-ref -d HEAD", "symbolic-ref -m x HEAD refs/heads/topic", "symbolic-ref --no-recurse HEAD", "for-each-ref --format=%(authorname)", "for-each-ref --format=%(refname:strip=2)", "for-each-ref --format=%(", "for-each-ref --format=%(HEAD)", "for-each-ref --sort=-creatordate",
-        "for-each-ref --sort=objectname", "for-each-ref --contains HEAD", "for-each-ref --points-at HEAD", "for-each-ref --shell", "for-each-ref --count=-1", "for-each-ref --stdin", "remote add x y", "remote remove origin", "remote rename origin x", "remote set-url origin x", "remote show origin", "remote prune origin", "remote update", "remote -v show",
+    let left = left_to_git(l, "n", ["symbolic-ref", "symbolic-ref HEAD refs/heads/topic", "symbolic-ref -d HEAD", "symbolic-ref -m x HEAD refs/heads/topic", "symbolic-ref --no-recurse HEAD", "for-each-ref --format=%(contents)", "for-each-ref --format=%(authorname:mailmap)", "for-each-ref --format=%(refname:rstrip=1)", "for-each-ref --format=%(", "for-each-ref --format=%(objectsize)", "for-each-ref --sort=version:refname",
+        "for-each-ref --sort=-objecttype", "for-each-ref --contains HEAD", "for-each-ref --points-at HEAD", "for-each-ref --shell", "for-each-ref --count=-1", "for-each-ref --stdin", "remote add x y", "remote remove origin", "remote rename origin x", "remote set-url origin x", "remote show origin", "remote prune origin", "remote update", "remote -v show",
         "remote get-url", "remote get-url --all origin", "remote --push", "merge-base --is-ancestor nope main", "merge-base --is-ancestor main", "merge-base --is-ancestor --all main topic", "merge-base --octopus main topic", "merge-base --fork-point main topic", "rev-parse main@{1}", "rev-parse main@{push}", "rev-parse main@{yesterday}", "rev-parse --end-of-options -x", "rev-parse --show-ref-format"])?
     // Global rewrites apply to pushes. Missing remote URLs still fail closed.
     let urls = bgit.cli.lab.sh(l, r#"cd n; try() { c=0; out=$("$BGIT" "$@" 2>/dev/null) || c=$?; echo "$c$out"; }; git config -f ../glob url.git@h:.pushInsteadOf https://example.com/
@@ -347,7 +347,8 @@ pty_run() {
         rm -f "$fifo"
         return "$rc"
     else
-        TERM=xterm-256color script -q -e -c "$(printf '%q ' "$@")" /dev/null </dev/null
+        line=; for w in "$@"; do line="$line '$w'"; done
+        TERM=xterm-256color script -q -e -c "$line" /dev/null </dev/null
     fi
 }
 pty_same() {
@@ -400,7 +401,7 @@ fn names(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Process } fail
     status_formats(l)?
     let _ = bgit.cli.lab.sh(l, NAMES_IN, [])?
     let asked = asked_same(l, "$TELL$ASK_NAMES", "ls-files")?
-    let left = left_to_git(l, "w", ["ls-files -o", "ls-files -s", "ls-files --stage", "ls-files -m", "ls-files -d", "ls-files -u", "ls-files --others --exclude-standard", "ls-files --full-name", "ls-files --deduplicate", "ls-files :/a", "ls-files :!a", "ls-files *.c/", "ls-files ../..", "ls-files --with-tree=HEAD"])? + left_to_git(l, "b.git", ["ls-files"])? + left_to_git(l, "w/.git", ["ls-files"])?
+    let left = left_to_git(l, "w", ["ls-files -t", "ls-files -k", "ls-files --eol", "ls-files --others --directory", "ls-files -o -x a", "ls-files --deduplicate", "ls-files :/a", "ls-files :!a", "ls-files *.c/", "ls-files ../..", "ls-files --with-tree=HEAD"])? + left_to_git(l, "b.git", ["ls-files"])? + left_to_git(l, "w/.git", ["ls-files"])?
     let states: u64 = 0
     let _ = bgit.cli.lab.sh(l, "cp -R w staged; git -C staged/sub checkout -q HEAD~1; git -C staged add sub; cp -R w moved; git -C moved/sub checkout -q HEAD~1; cp -R w dirty; echo x > dirty/sub/x; cp -R moved plainsub; rm plainsub/.gitmodules", [])?
     for at in ["w", "x", "nq", "staged", "moved", "dirty", "plainsub", "none"] {

@@ -528,6 +528,15 @@ pub fn diff(x: [u32], y: [u32], classes: u64, algorithm: Algorithm, dx: Vec<i64>
     out
 }
 
+/// `between` with Git's plain options: Myers, and no indent heuristic. That is how `git log -L` compares.
+pub fn plain(a: [u8], b: [u8], at1: Vec<u64>, at2: Vec<u64>) -> Vec<Change> {
+    if bgit.util.same(a, b) { return [] }
+    let k = classes(at1.len() + at2.len())
+    let x = k.number(a, b, b"", 0, at1)
+    let y = k.number(a, b, b"", 1, at2)
+    diff(x, y, k.count(), .Myers, [], [])
+}
+
 /// The changes between two texts, as `git diff` shows them.
 pub fn between(a: [u8], b: [u8], at1: Vec<u64>, at2: Vec<u64>, algorithm: Algorithm) -> Vec<Change> {
     if bgit.util.same(a, b) { return [] }

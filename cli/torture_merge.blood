@@ -53,7 +53,9 @@ const MERGE: [(str, str); 35] = [
 
 /// Merges of random branches: with and without conflicts, fast-forwards, and more than two parents. Git's own maintenance is off: it
 /// takes locks behind the back of the script, and bgit does not wait for one. A submodule in dispute is not for `bgit add`.
-/// Conflicts among more than two parents go: Git writes the random names of its temporary files into them.
+/// Conflicts among more than two parents go: Git writes the random names of its temporary files into them. Every file gets an old time
+/// before `add`: when a merge brings a new .gitattributes, Git changes the line ends of a file only if it reads the file again, and
+/// without this that depends on whether file and index were written in the same second.
 fn random_merges(l: bgit.cli.lab.Lab, mut commits: u64) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { bgit.cli.lab.Broken } {
     let cases: Vec<Case> = []
     for i in 0..l.rounds {
@@ -63,7 +65,7 @@ fn random_merges(l: bgit.cli.lab.Lab, mut commits: u64) -> Vec<str> needs { std.
         for k in 0u64..6 {
             let more: str = if r.below(4) == 0 { " b${1 + r.below(12)}" } else { "" }
             let how: str = match r.below(3) { 0 => " --no-edit", 1 => " -m 'merge $k'", _ => "" }
-            work.push("git checkout -q -f -B t$k b${1 + r.below(12)}; git clean -fdq; git merge -q ${if r.below(2) == 0 { "--no-ff " } else { "" }}--no-commit b${1 + r.below(12)}$more >/dev/null 2>&1 || ${if more.len() > 0 { "git reset -q --hard" } else { ":" }}; t commit -m early; if git ls-files -u | grep -q ^160000; then git add -A 2>/dev/null || :; else t add -A; fi; git ls-files -s; t commit$how; git ls-tree -r HEAD\n")
+            work.push("git checkout -q -f -B t$k b${1 + r.below(12)}; git clean -fdq; git merge -q ${if r.below(2) == 0 { "--no-ff " } else { "" }}--no-commit b${1 + r.below(12)}$more >/dev/null 2>&1 || ${if more.len() > 0 { "git reset -q --hard" } else { ":" }}; t commit -m early; find . -name .git -prune -o -type f -exec touch -t 202001010000 {} +; if git ls-files -u | grep -q ^160000; then git add -A 2>/dev/null || :; else t add -A; fi; git ls-files -s; t commit$how; git ls-tree -r HEAD\n")
         }
         cases.push(Case { dir: "r$i", name: "seed ${l.seed}, round $i", work })
     }

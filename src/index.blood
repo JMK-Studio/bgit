@@ -21,6 +21,8 @@ pub struct Row {
     pub inode: u32
     /// Git does not look at the file: skip-worktree or assume-unchanged.
     pub skip: bool
+    /// It is only assume-unchanged. Git still sees that such a file is gone.
+    pub assumed: bool
     /// `git add -N`: the path is known, its content is not staged.
     pub intent: bool
 }
@@ -221,7 +223,7 @@ pub fn parse(b: [u8], mut ix: Index) fails { bgit.GitError } {
         ix.rows.push(Row {
             from: from.to_u32(), to: to.to_u32(), ent,
             size: std.bytes.load_u32_be(b, head + 36), mtime: std.bytes.load_u32_be(b, head + 8), ctime: std.bytes.load_u32_be(b, head),
-            inode: std.bytes.load_u32_be(b, head + 20), skip: flags & ASSUME != 0 || more & SKIP != 0, intent: more & INTENT != 0,
+            inode: std.bytes.load_u32_be(b, head + 20), skip: flags & ASSUME != 0 || more & SKIP != 0, assumed: flags & ASSUME != 0 && more & SKIP == 0, intent: more & INTENT != 0,
         })
     }
     ix.names = bgit.util.name(names)?
@@ -459,7 +461,7 @@ test "a broken index is refused" {
 test "unfinished merges and skipped files"  {
     let ix = index()
     parse(file(2, [("a", 33188, 0), ("b", 33188, 4096), ("b", 33188, 12288), ("c", 33188, 32768), ("d/e", 33188, 8192)], b""), mut ix)?
-    assert ix.rows.len() == 2 && ix.path(1) == "c" && ix.rows[1].skip && !ix.rows[0].skip
+    assert ix.rows.len() == 2 && ix.path(1) == "c" && ix.rows[1].skip && ix.rows[1].assumed && !ix.rows[0].skip
     assert ix.conflicts.len() == 2 && ix.conflicts[0].path == "b" && ix.conflicts[0].stages[0].mode != 0 && ix.conflicts[0].stages[1].mode == 0 && ix.conflicts[0].stages[2].mode != 0
     assert ix.disputed("d") && ix.disputed("b") && !ix.disputed("a")
 }

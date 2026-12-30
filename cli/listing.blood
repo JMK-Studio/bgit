@@ -1,0 +1,176 @@
+namespace bgit.cli
+
+// `ls-files`: byte for byte what git prints, with its exit codes. A flag that is not here ends with exit code 2 and an empty
+// standard output, so that the caller can ask git.
+
+/// A path of the command line, seen from the top of the checkout. `prefix`: the folder of -C with a slash, or "".
+fn pick(word: str, prefix: str, top: str) -> bgit.Pick needs { std.sys.Fs } fails { bgit.GitError } {
+    if word == "" || word.starts_with(":") { fail bgit.bad_args("bgit reads no empty path and no pathspec magic (\"$word\")") }
+    let b: [u8] = word
+    let star = b.len()
+    for i in 0..b.len() { if bgit.wild.special(b[i]) { star = i; break } }
+    let glob = star < b.len()
+    let ends = word.ends_with("/") || word == "." || word == ".." || word.ends_with("/.") || word.ends_with("/..")
+    if glob && ends { fail bgit.bad_args("bgit does not read a pattern with a slash at its end (\"$word\")") }
+    let full: str = if word.starts_with("/") { "" } else { prefix.clone() }
+    if word.starts_with("/") {
+        full = bgit.util.norm(word)
+        if !bgit.util.inside(full, top) { full = "${bgit.disk.followed(bgit.util.dir(full).to_owned())}/${bgit.util.base(full)}" }
+        if !bgit.util.inside(full, top) { fail bgit.bad_args("'$word' is outside repository at '$top'") }
+        if glob { fail bgit.bad_args("bgit does not read an absolute path with a pattern (\"$word\")") }
+        return bgit.Pick { text: if full.len() == top.len() { "" } else { full[(if top == "/" { 1 } else { top.len() + 1 })..].clone() }, folder: ends }
+    }
+    let text = bgit.util.norm("$full$word")
+    if text == ".." || text.starts_with("../") { fail bgit.bad_args("'$word' is outside repository at '$top'") }
+    if text == "." { text = "" }
+    if !glob { return bgit.Pick { text, folder: ends } }
+    // What is left of the folder of -C stands for itself, whatever signs it holds.
+    let own = prefix
+    let head = if bgit.util.dir(word[..star].clone()) == "" { "" } else { bgit.util.dir(word[..star].clone()).to_owned() }
+    let base = bgit.util.norm("$own$head")
+    let literal = if base == "." || base == "" { 0 } else { std.num.min(base.len() + 1, text.len()) }
+    if !text.starts_with(if literal == 0 { "" } else { base }) { fail bgit.bad_args("bgit does not read this pattern (\"$word\")") }
+    let t: [u8] = text
+    while literal < t.len() && !bgit.wild.special(t[literal]) { literal += 1 }
+    bgit.Pick { text, glob: true, literal }
+}
+
+/// A path from the top of the checkout, as it is seen from the folder `prefix`.
+fn seen_from(path: str, prefix: str) -> str {
+    if path == prefix && prefix != "" { return "./" }
+    let up: str = ""
+    let from: str = prefix.clone()
+    while from.len() > 0 && !path.starts_with(from) {
+        up.push("../")
+        let parent = bgit.util.dir(from[..from.len() - 1].clone()).to_owned()
+        from = if parent == "" { "" } else { "$parent/" }
+    }
+    "$up${path[from.len()..]}"
+}
+
+/// The six digits of a mode.
+fn six(mode: u32) -> str { if mode == bgit.tree.EXEC { "100755" } else if mode == bgit.tree.LINK { "120000" } else if mode == bgit.tree.GITLINK { "160000" } else { "100644" } }
+
+fn ls_files(a: Args) -> Output needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
+    for name in ["GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"] { if !(std.sys.Env.var(name) is .None) { fail bgit.unsupported("$name is set, and bgit does not follow it") } }
+    let (r, here) = placed(a)?
+    defer bgit.close(move r)
+    let prefix = below(r, here)?
+    let given = a.words[1..].to_vec()
+    for p in a.paths { given.push(p.clone()) }
+    let ignored = a.has("--ignored")
+    let stage = a.has("--stage") || a.has("--unmerged")
+    let other = a.has("--others") || a.has("--modified") || a.has("--deleted")
+    if ignored && !a.has("--others") && !a.cached { return dead(a, "ls-files -i must be used with either -o or -c") }
+    if ignored && !a.has("--exclude-standard") { return dead(a, "ls-files --ignored needs some exclude pattern") }
+    let o = bgit.ListOptions {
+        once: a.has("--error-unmatch"), cached: a.cached || stage || !other, others: a.has("--others"), modified: a.has("--modified"), deleted: a.has("--deleted"),
+        ignored, unmerged: a.has("--unmerged"), standard: a.has("--exclude-standard"), user: user()?,
+    }
+    for w in given { o.picks.push(pick(w, prefix, r.place.top)?) }
+    if o.picks.len() == 0 && prefix != "" { o.picks.push(bgit.Pick { text: prefix[..prefix.len() - 1].clone(), folder: true }) }
+    if o.modified || o.deleted { r.look_ahead()? }
+    let found = r.listed(o)?
+    let notes: Vec<str> = []
+    if o.others { if unopened(r.place.top, o.picks) is .Some(said) { notes.push(said) } }
+    let missed = if a.has("--error-unmatch") { [given[i].clone() for i in 0..given.len() if !found.hits[i]] } else { [] }
+    let code: u8 = if missed.len() > 0 { 1 } else { 0 }
+    let from: str = if a.has("--full-name") { "" } else { prefix }
+    if a.json {
+        let w = bgit.json.writer()
+        w.open('{')
+        w.key("files")
+        w.open('[')
+        for f in found.files { w.str(seen_from(f.path, from)) }
+        w.close(']')
+        w.kn("count", found.files.len())
+        if stage {
+            w.key("entries")
+            w.open('[')
+            for f in found.files {
+                w.open('{')
+                w.kv("path", seen_from(f.path, from))
+                if f.ent.mode != 0 { w.kv("mode", six(f.ent.mode)); w.kv("sha", f.ent.oid.hex()); w.kn("stage", f.stage) }
+                w.close('}')
+            }
+            w.close(']')
+        }
+        w.key("unmatched")
+        w.open('[')
+        for p in missed { w.str(p) }
+        w.close(']')
+        w.close('}')
+        return Output { text: ended(mut w), code, missed: code == 1 }
+    }
+    let nul = a.has("--null")
+    let open = !nul && quotes_less(r)?
+    let out = std.bytes.Bytes.new()
+    for f in found.files {
+        if stage && f.ent.mode != 0 { out.push_str(six(f.ent.mode)); out.push_byte(' '); f.ent.oid.push_hex(mut out); out.push_str(" ${f.stage}\t") }
+        let path = seen_from(f.path, from)
+        if nul { out.push_str(path); out.push_byte(0); continue }
+        if open { bgit.util.push_quoted_open(mut out, path) } else { bgit.util.push_quoted(mut out, path) }
+        out.push_byte('\n')
+    }
+    for p in missed { notes.push(for_missed(p)) }
+    if missed.len() > 0 { notes.push("Did you forget to 'git add'?") }
+    Output { text: out, code, missed: code == 1, note: std.text.join(notes, "\n") }
+}
+
+/// What git says when it opens the folder that all paths share and does not find it. It looks at the first part of the way alone.
+fn unopened(top: str, picks: Vec<bgit.Pick>) -> Option<str> needs { std.sys.Fs } {
+    let shared: str = ""
+    // How many bytes of the first one all of them have.
+    let n: u64 = 0
+    for i in 0..picks.len() {
+        let p = picks[i]
+        let text: str = if p.glob { p.text[..p.literal].clone() } else if p.folder && p.text != "" { "${p.text}/" } else { p.text.clone() }
+        if i == 0 { shared = text; n = shared.len(); continue }
+        let a: [u8] = shared
+        let b: [u8] = text
+        let k: u64 = 0
+        while k < n && k < b.len() && a[k] == b[k] { k += 1 }
+        n = k
+    }
+    let raw: [u8] = shared
+    let end = std.bytes.rfind_byte(raw[..n], '/') ?? return .None
+    let parts = shared[..end].clone().split("/")
+    let at: str = top.clone()
+    for i in 0..parts.len() {
+        at = "$at/${parts[i]}"
+        if bgit.disk.is_dir(at) { continue }
+        if i == 0 { return .None }
+        return .Some("warning: could not open directory '${shared[..end]}/': ${if bgit.disk.look(at) is .None { "No such file or directory" } else { "Not a directory" }}")
+    }
+    .None
+}
+
+/// Where git gives up with exit code 128 and these words.
+fn dead(a: Args, why: str) -> Output {
+    if !a.json { return Output { text: std.bytes.Bytes.new(), code: 128, note: "fatal: $why" } }
+    let w = bgit.json.writer()
+    bgit.render.error_json(bgit.bad_args(why), mut w)
+    Output { text: ended(mut w), code: 128 }
+}
+
+fn for_missed(p: str) -> str { "error: pathspec '$p' did not match any file(s) known to git" }
+
+/// Whether core.quotePath is off, so that letters beyond ASCII stay as they are.
+fn quotes_less(r: bgit.Repo) -> bool needs { std.sys.Env, std.sys.Fs } fails { bgit.GitError } {
+    let .Some(v) = r.setting(user()?, "core.quotepath")? else { return false }
+    !bgit.config.truth(bgit.config.Entry { key: "core.quotePath", value: v, bare: false })?
+}
+
+test "paths from a folder" {
+    for (path, prefix, want) in [("new/", "new/", "./"), ("a/b", "", "a/b"), ("a/b", "a/", "b"), ("c", "a/", "../c"), ("a/c/d", "a/b/", "../c/d"), ("ab/c", "a/b/", "../../ab/c")] { assert seen_from(path, prefix) == want }
+}
+
+test "MemFs: what a path of ls-files picks" {
+    provide { std.sys.MemFs } {
+        for (word, prefix, text, folder, literal) in [("a", "", "a", false, 0u64), ("a/", "s/", "s/a", true, 0), (".", "s/", "s", true, 0), ("..", "s/", "", true, 0), ("*.c", "s/", "s/*.c", false, 2), ("../x*", "s/", "x*", false, 1), ("d/*", "[s]/", "[s]/d/*", false, 6), ("/top/q", "s/", "q", false, 0), ("*", "", "*", false, 0)] {
+            let p = pick(word, prefix, "/top")?
+            assert p.text == text && p.folder == folder && (!p.glob || p.literal == literal)
+        }
+        for bad in ["", ":x", ":(top)x", "../../x", "/other/x", "*/"] { assert try { let _ = pick(bad, "s/", "/top")?; false } catch { bgit.GitError { code, .. } => code == .BadArgs } }
+    }
+}
