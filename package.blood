@@ -3,7 +3,7 @@ Package {
     version: "2.6.0"
     entry: "bgit.cli.main"
     src: "src"
-    caps: [.Fs]
+    caps: [.Fs, .Scheduler]
     test_caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio]
     deps: [
         Dep { name: "bsafe", source: .Git { url: "https://github.com/vilmerfrost/bsafe.git", rev: "839f35092bdcdc82355c5e0a6dfef49075e0d879" }, caps: [.Fs] }
