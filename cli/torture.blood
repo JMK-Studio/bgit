@@ -566,12 +566,13 @@ fn round(l: bgit.cli.lab.Lab, at: str, mut r: std.rand.Rng, n: u64) -> (u64, u64
         mess.push("$word:${PATHS[r.below(12)]}")
     }
     let _ = bgit.cli.lab.sh(l, MESS, mess)?
-    bgit.cli.lab.same(l, at, "git status --porcelain --branch --no-renames", ["status"])?
-    bgit.cli.lab.same(l, at, "git status --porcelain --branch --no-renames -uall", ["status", "-uall"])?
+    bgit.cli.lab.same(l, at, "git status --porcelain --branch --no-renames", ["status", "--no-renames"])?
+    bgit.cli.lab.same(l, at, "git status --porcelain --branch --no-renames -uall", ["status", "--no-renames", "-uall"])?
     bgit.cli.lab.same(l, at, "git diff --no-renames --full-index", ["diff"])?
     bgit.cli.lab.same(l, at, "git diff --no-renames --full-index --cached", ["diff", "--cached"])?
     bgit.cli.lab.same(l, at, "git diff --no-renames --numstat HEAD", ["diff-stat", "HEAD"])?
-    for w in ["status", "log", "show", "refs", "diff", "diff-stat", "changed-files"] { let _ = bgit.cli.lab.json(l, at, [w.clone()])? }
+    let _ = bgit.cli.lab.json(l, at, ["status", "--no-renames"])?
+    for w in ["log", "show", "refs", "diff", "diff-stat", "changed-files"] { let _ = bgit.cli.lab.json(l, at, [w.clone()])? }
     (asked + 13, conflicts)
 }
 

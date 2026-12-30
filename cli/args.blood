@@ -56,12 +56,14 @@ const COMMON: str = "Also: -C <dir>, --json, --no-fence, --help. Give each flag 
 struct Command { name: str, flags: str, example: str, help: str }
 
 const COMMANDS: [Command; 21] = [
-    Command { name: "status", flags: "-uno -unormal -uall --untracked-files --short --porcelain --null --ignore-submodules", example: "bgit status --json", help: "bgit status [-uno|-unormal|-uall] [-z] [--ignore-submodules=all] [-- <path>...]
+    Command { name: "status", flags: "-uno -unormal -uall --untracked-files --short --porcelain --branch --no-renames --null --ignore-submodules", example: "bgit status --json", help: "bgit status [-s|--porcelain[=v1]] [-b] [-z] [--no-renames] [-uno|-unormal|-uall] [--ignore-submodules=all] [-- <path>...]
 
-The branch, its upstream, and what is staged, changed and untracked; the text is that of
-git status --porcelain --branch --no-renames. Paths are relative to the top of the repository.
+Show staged, changed and untracked paths. With no format flag, include the branch.
 
-  -s, --short, --porcelain   the default format, including the branch line
+  -s, --short                paths relative to this folder unless status.relativePaths is false
+  --porcelain[=v1]           paths relative to the repository root
+  -b, --branch               include the branch and upstream with an explicit format or -z
+  --no-renames               show staged deletes and adds separately. Otherwise a possible rename exits 4
   -uno       leave untracked files out
   -unormal   name a new folder once (the default)
   -uall      name every file in it (long: --untracked-files=no|normal|all)
@@ -401,6 +403,7 @@ fn known(cmd: str, w: str) -> (str, Option<str>) {
     if cmd == "status" && w == "-s" { return ("--short", .None) }
     if w == "-z" && (cmd == "status" || cmd == "config" || cmd == "ls-files") { return ("--null", .None) }
     match "$cmd $w" {
+        "status -b" => return ("--branch", .None)
         "config -l" => return ("--list", .None)
         "remote -v" => return ("--verbose", .None)
         "symbolic-ref -q" => return ("--quiet", .None)
@@ -491,10 +494,11 @@ fn parse_flags(list: Vec<str>, lock_fence: bool) -> Args fails { bgit.GitError }
         if takes {
             if inside is .Some(v) { value = v.clone() }
             else { if i >= list.len() { fail bgit.bad_args("$w needs a value") }; value = list[i].clone(); i += 1 }
-        } else if !(inside is .None) && flag != "--untracked-files" && flag != "--ignore-submodules" && !(cmd == "rev-parse" && (flag == "--short" || flag == "--path-format")) { fail bgit.bad_args("$flag takes no value") }
+        } else if !(inside is .None) && flag != "--porcelain" && flag != "--untracked-files" && flag != "--ignore-submodules" && !(cmd == "rev-parse" && (flag == "--short" || flag == "--path-format")) { fail bgit.bad_args("$flag takes no value") }
         match flag {
             "-C" => { if value.len() == 0 { fail bgit.bad_args("-C needs a folder") }; a.dir = value }
             "--json" => { a.json = true }
+            "--porcelain" => { if (inside ?? "v1") != "v1" { fail bgit.bad_args("$w needs v1 after =, or nothing") } }
             "--bare" => { a.bare = true }
             "--initial-branch" => { a.branch = .Some(value) }
             "-c" => a.configs.push(value)
@@ -563,6 +567,7 @@ fn parse_flags(list: Vec<str>, lock_fence: bool) -> Args fails { bgit.GitError }
         a.words[0] = "changed-files"
     }
     a.flags = move seen
+    if cmd == "status" && a.has("--short") && a.has("--porcelain") { fail bgit.bad_args("--short and --porcelain exclude each other") }
     if a.has("--null") && a.json { fail bgit.bad_args("-z and --json exclude each other") }
     if cmd == "diff" && a.has("--stat") { a.words[0] = "diff-stat" }
     a
@@ -623,7 +628,13 @@ test "log limits and diff stats share their original commands" {
 test "compact output flags and ordered paths" {
     let l = parse(["log", "-12", "--oneline"])?
     assert l.oneline && l.limit == 12 && refusal(["log", "-2", "-n", "3"]).contains("-n")
-    for flag in ["-s", "--short", "--porcelain"] { assert parse(["status", flag.clone()])?.words == ["status"] }
+    for flag in ["-s", "--short", "--porcelain", "--porcelain=v1", "-z"] {
+        let a = parse(["status", flag.clone(), "-b", "--no-renames"])?
+        assert a.words == ["status"] && a.has("--branch") && a.has("--no-renames")
+    }
+    assert parse(["status", "--porcelain=v1"])?.has("--porcelain")
+    assert refusal(["status", "--porcelain=v2"]).contains("--porcelain")
+    assert refusal(["status", "-b", "--branch"]).contains("--branch")
     assert refusal(["status", "--short=2"]).contains("--short")
     assert refusal(["diff", "--name-only", "--stat"]).contains("--name-only")
     let d = parse(["diff", "--cached", "--name-only", "--", "f"])?

@@ -29,7 +29,7 @@ Set `BGIT_LOCK_FENCE=1` in the environment to disable `--no-fence` for every CLI
 | Command | Answers like |
 |---|---|
 | `init [-b <branch>] [--bare] [-q] [-c <name>=<value>] [<directory>]` | `git init` |
-| `status [-s\|--short\|--porcelain] [-uno\|-unormal\|-uall] [-z] [--ignore-submodules[=all]]` | `git status --porcelain --branch --no-renames` |
+| `status [-s\|--short\|--porcelain[=v1]] [-b\|--branch] [-z] [--no-renames] [-uno\|-unormal\|-uall] [--ignore-submodules[=all]]` | `git status --porcelain --branch` by default, or the requested format |
 | `add <path>... \| -A \| -u` `[-f] [-n] [-v]` | `git add` |
 | `commit -m <message> \| -F <file> [--amend] [--no-edit] [--allow-empty] [--author <who>] [--date <when>] [-q]` | `git commit --no-verify`, also to finish a merge; no other hook runs either |
 | `log [--oneline] [-<n>\|-n <count>\|--limit <count>] [<rev>\|<base>..<tip>]` | id, date, author and subject, or short id and subject with `--oneline` |
@@ -54,7 +54,17 @@ Set `BGIT_LOCK_FENCE=1` in the environment to disable `--no-fence` for every CLI
 `log -5`, `log -n 5`, `log --limit 5` and `log --limit=5` each show up to five commits. The default is 50.
 Give the count once. Missing, invalid or repeated counts exit 2. `diff --stat` and `diff-stat` share text and JSON output.
 Use `diff --name-only` for paths alone. Its JSON keeps the status fields of `changed-files`. Choose either `--stat` or
-`--name-only`. The `--oneline` option also keeps the full JSON. All three short status flags keep the branch line.
+`--name-only`. The `--oneline` option also keeps the full JSON.
+
+Bare `bgit status` includes the branch. With `--porcelain`, `--porcelain=v1`, `--short`, `-s` or `-z`, add `-b` or `--branch`
+for the `##` line. Porcelain and NUL output use paths from the repository root. Short text uses paths from the current folder
+unless `status.relativePaths=false`. For short output on a terminal or with `color.status`, `color.ui` or `status.branch`,
+bgit exits 4 so Git can apply its display rules. Short text also leaves changed submodules to Git. Explicit formats
+leave path selections from subfolders to Git. JSON keeps branch information and root-relative paths.
+With both staged deletions and additions, bgit exits 4 before printing text so Git can detect renames.
+Use `--no-renames` to see separate deletions and additions. Configured copy detection also needs Git unless
+`--no-renames` is set. Porcelain versions other than v1 exit 2.
+
 When a revision names an existing path, the error shows how to use `--`, as in `bgit diff -- a/b/f`.
 For commands that bgit does not have, such as `stash`, the error points to Git.
 
@@ -140,7 +150,8 @@ write (`config a.b c`, `remote add`, `symbolic-ref HEAD <ref>`), a flag, a field
 - `ls-files` starts at the folder of `-C`: it lists what is below, and takes and prints paths relative to it. With `--error-unmatch`, a
   path that names nothing gives exit code 1. There is no pathspec magic (`:/a`). `core.quotePath` counts.
 - `for-each-ref --format` knows `%(refname)`, `%(refname:short)`, `%(objectname)`, `%(objectname:short)`, `%(objecttype)` and
-  `%(upstream:short)`, `%%` and `%0a`.
+  `%(upstream:short)`, `%%` and `%0a`. For upstream output here or in `status`, external `remote.*.fetch` or `branch.*` settings
+  cause exit 4. Git can then apply the system, user or environment settings.
 - `merge-base --is-ancestor <a> <b>` prints nothing: exit code 0 when `<b>` has `<a>` in its history, else 1.
 - `status -z` ends each line with a NUL byte and quotes no path. `--ignore-submodules=all` leaves submodules out as Git does, **also a new
   commit of a submodule that is staged**. Without the flag such a commit shows, whatever `.gitmodules` says. When a submodule has changes that
@@ -157,7 +168,9 @@ It stops as soon as every line has its commit, so `-L 10,20` is the cheap questi
 
 - `-L` takes `<start>,<end>`, `<start>,+<n>`, `<start>,-<n>`, `<start>,` and `,<end>`. `<file>` is relative to `-C`.
 - Without a revision the file of the checkout counts. A line that is not committed stands under zeros as `Not Committed Yet`.
-- The `.mailmap` of the checkout counts. `^` stands before a commit without a parent.
+- The checkout's `.mailmap` counts. A bare repository uses `HEAD:.mailmap` when HEAD exists. With an unborn HEAD,
+  an explicit revision still works. `mailmap.file` or `mailmap.blob` leaves the answer to Git (exit 4).
+  `^` stands before a commit without a parent.
 - The content of a secret file is refused (exit code 3).
 - With a `blame.*` setting, a `textconv`, `diff.indentHeuristic` or another `diff.algorithm` than `myers`, ask Git (exit code 4).
 
@@ -312,7 +325,8 @@ All functions say `needs { std.sys.Fs } fails { bgit.GitError }`, unless a line 
 | `r.show(rev) -> Shown`, `r.show_file(rev, path) -> File` | a commit with its patch; a file |
 | `r.diff(range, paths) -> Diff`, `r.diff_stat(range, paths) -> DiffStat`, `r.changed_files(range, paths) -> Vec<Changed>` | patch text; counts; names |
 | `Range`: `.Checkout`, `.Staged`, `.Since { rev }`, `.Between { from, to }`, `.Fork { from, to }` | the two sides |
-| `r.status(StatusOptions { paths, untracked, submodules }) -> Status` | branch, upstream, changes, untracked files; `Status.is_clean()` |
+| `r.status(StatusOptions { paths, untracked, submodules }) -> Status` | branch, upstream, changes, untracked files, separate additions and deletions. `Status.is_clean()` |
+| `render.status_lines(s, StatusFormat { branch, nul, open }, mut out)` | optional header, NUL termination and unescaped non-ASCII bytes. `status_text` and `status_nul` keep the header |
 | `r.look_ahead()` | look at a large checkout from many threads for the next question; changes no answer. Also needs `std.tasks.Tasks` |
 | `r.blame(BlameOptions { path, rev, lines }) -> Blame` | `pieces` of lines with their commit, path and line there; the `commits`; the text. `r.unique_ids(oids, least)` gives short ids |
 | `r.is_ancestor(old, new) -> bool`, `r.symref(name) -> Symref` | whether one commit leads to another; what a symbolic ref names |
@@ -379,12 +393,12 @@ does that; it writes a new file and renames it. Loose objects and packs may have
 
 ## Where it differs from Git
 
-- **No rename detection, except in `blame`.** A moved file is one deleted and one added. `merge-tree` matches `-X no-renames`; it does not see that
+- **No rename detection, except in `blame`.** Use `status --no-renames` to list both paths. `merge-tree` matches `-X no-renames` and misses a move when
   both sides moved a file.
-- **For what reads, only the repository's own configuration counts.** Global and system files are not read; `settings` adds the
+- **The library reads repository settings by default.** `settings` adds the
   user's `git/ignore` and `git/attributes`. Conflicts always have the `merge` style. `init`, `add`, `commit` and `rev-parse` (for
   `core.abbrev`, `core.hooksPath` and `core.warnAmbiguousRefs`) read the user's and the system's files too (`/etc/gitconfig`, or `GIT_CONFIG_SYSTEM`), with their includes.
-  So do `config`, `remote`, `for-each-ref`, `ls-files` and `blame`.
+  So do `status`, `config`, `remote`, `for-each-ref`, `ls-files` and `blame`.
 - **Settings that bgit does not follow are errors, never guesses.** With one of these in the repository's configuration, `status`,
   `diff`, `diff-stat`, `changed-files`, `merge-tree` and `show <rev>` fail with `Unsupported` (exit code 4): `include.path` and
   `includeIf`, `core.excludesFile`, `core.attributesFile`, `core.symlinks=false`, and `diff.algorithm` set to `patience` or
@@ -544,10 +558,10 @@ No check fails for being slow. A child that hangs for two minutes is stopped.
 | 26 | Telemetry on and off: the same answers and exit codes, one line for each call without a word of the user, none when it is off, and a log that cannot be written changes nothing |
 | 27 | `rev-parse` in 18 folders (subfolders, worktrees, bare, detached, no commit, submodule): Git's output, messages and exit codes, also with 17,000 packed objects and with settings. `init`: every file, folder and mode as Git leaves them, again in the same place, with `git fsck --full --strict`, `add` and `commit`; eight at once; refusals change nothing |
 | 28 | `config`: every scope, type, include, condition and environment as `git config`; writes and what bgit does not read are left to Git, and no file changes |
-| 29 | `symbolic-ref`, `for-each-ref`, `merge-base`, `remote` and more of `rev-parse` in 11 places, also in submodules and the Git folder |
-| 30 | `ls-files` with odd names, patterns and disputes in 12 folders; `status -z` and `--ignore-submodules` on 8 checkouts with submodules |
+| 29 | `symbolic-ref`, `for-each-ref`, `merge-base`, `remote` and more of `rev-parse` in 11 places, also in submodules and the Git folder. External branch and fetch settings |
+| 30 | `ls-files` with odd names, patterns and disputes in 12 folders; `status -z` and `--ignore-submodules` on 8 checkouts with submodules. Status headers, relative paths and staged renames |
 | 31 | A checkout of 3,780 files, looked at by many threads, in random states: status and diffs as Git's |
-| 32 | `blame` on random histories with renames, merges and edits that are not committed: Git's text, commits and source lines; secrets are refused |
+| 32 | `blame` on random histories with renames, merges and edits that are not committed: Git's text, commits and source lines; secrets are refused. Configured mailmaps and unborn bare HEAD |
 | 33 | A pack cut in place under an open repository: a clean error, and right answers once it is whole again |
 
 `--seed` and `--rounds` make checks 11, 17, 25, 31 and 32 fuzzers. The run always removes its folders, also after a failure; the line of a failed

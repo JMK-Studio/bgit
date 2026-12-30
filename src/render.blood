@@ -5,9 +5,10 @@ namespace bgit.render
 fn line_path(mut out: std.bytes.Bytes, path: str) { bgit.util.push_quoted(mut out, path); out.push_byte('\n') }
 
 /// `git status` puts a path with a space in quotes too.
-fn status_path(mut out: std.bytes.Bytes, path: str) {
+priv fn status_path(mut out: std.bytes.Bytes, path: str, nul: bool, open: bool) {
+    if nul { out.push_str(path); out.push_byte(0); return }
     let q = std.bytes.Bytes.new()
-    bgit.util.push_quoted(mut q, path)
+    if open { bgit.util.push_quoted_open(mut q, path) } else { bgit.util.push_quoted(mut q, path) }
     if q.byte(0) != '"' && path.contains(" ") { out.push_byte('"'); out.push_bytes(q); out.push_byte('"') } else { out.push_bytes(q) }
     out.push_byte('\n')
 }
@@ -16,21 +17,25 @@ fn opt(mut w: bgit.json.Writer, k: str, v: Option<str>) { w.key(k); if v is .Som
 
 // ---- status ---------------------------------------------------------------------------------------------------------------
 
-/// `git status --porcelain --branch`.
-pub fn status_text(s: bgit.Status, mut out: std.bytes.Bytes) {
-    status_head(s, mut out)
-    out.push_byte('\n')
-    for e in s.entries { out.push_str(e.code); out.push_byte(' '); status_path(mut out, e.path) }
-    for p in s.untracked { out.push_str("?? "); status_path(mut out, p) }
+@derive(Copy)
+pub struct StatusFormat {
+    pub branch: bool = false
+    pub nul: bool = false
+    /// core.quotePath=false: leave bytes beyond ASCII alone.
+    pub open: bool = false
 }
 
-/// The same with -z: a NUL byte in the place of each line end, and paths as they are.
-pub fn status_nul(s: bgit.Status, mut out: std.bytes.Bytes) {
-    status_head(s, mut out)
-    out.push_byte(0)
-    for e in s.entries { out.push_str("${e.code} ${e.path}"); out.push_byte(0) }
-    for p in s.untracked { out.push_str("?? $p"); out.push_byte(0) }
+pub fn status_lines(s: bgit.Status, f: StatusFormat, mut out: std.bytes.Bytes) {
+    if f.branch { status_head(s, mut out); out.push_byte(if f.nul { 0 } else { '\n' }) }
+    for e in s.entries { out.push_str(e.code); out.push_byte(' '); status_path(mut out, e.path, f.nul, f.open) }
+    for p in s.untracked { out.push_str("?? "); status_path(mut out, p, f.nul, f.open) }
 }
+
+/// `git status --porcelain --branch`.
+pub fn status_text(s: bgit.Status, mut out: std.bytes.Bytes) { status_lines(s, StatusFormat { branch: true }, mut out) }
+
+/// The same with -z: a NUL byte in the place of each line end, and paths as they are.
+pub fn status_nul(s: bgit.Status, mut out: std.bytes.Bytes) { status_lines(s, StatusFormat { branch: true, nul: true }, mut out) }
 
 fn status_head(s: bgit.Status, mut out: std.bytes.Bytes) {
     out.push_str("## ")

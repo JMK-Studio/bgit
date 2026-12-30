@@ -94,6 +94,7 @@ fn for_each_ref(a: Args) -> Output needs { std.sys.Env, std.sys.Fs } fails { bgi
     let (r, _) = placed(a)?
     defer bgit.close(move r)
     let q = bgit.RefQuery { patterns: a.words[1..].to_vec(), limit: a.count, descending: (a.sort ?? "") == "-refname", short, id, kind, upstream: up }
+    if up { check_tracking(settled(r, "the upstream", { k => tracking_key(k) })?, r.conf.entries)? }
     if short || up { q.strict = wary(r)? }
     if id { q.least = digits(r)? }
     let rows = r.ref_rows(q)?
@@ -254,6 +255,7 @@ fn pick(word: str, prefix: str, top: str) -> bgit.Pick needs { std.sys.Fs } fail
 
 /// A path from the top of the checkout, as it is seen from the folder `prefix`.
 fn seen_from(path: str, prefix: str) -> str {
+    if path == prefix && prefix != "" { return "./" }
     let up: str = ""
     let from: str = prefix.clone()
     while from.len() > 0 && !path.starts_with(from) {
@@ -320,7 +322,7 @@ fn quotes_less(r: bgit.Repo) -> bool needs { std.sys.Env, std.sys.Fs } fails { b
 fn as_written(minutes: i64) -> i64 { minutes / 60 * 100 + minutes % 60 }
 
 /// Settings that change which commit git names, or how it prints the lines.
-fn bends_blame(key: str) -> bool { key.starts_with("blame.") || key == "diff.indentheuristic" || key == "diff.algorithm" || (key.starts_with("diff.") && key.ends_with(".textconv")) }
+fn bends_blame(key: str) -> bool { key == "mailmap.file" || key == "mailmap.blob" || key.starts_with("blame.") || key == "diff.indentheuristic" || key == "diff.algorithm" || (key.starts_with("diff.") && key.ends_with(".textconv")) }
 
 /// `2005-04-07T15:13:13+02:00` as git prints it in a blame.
 fn spaced(date: str) -> str {
@@ -444,6 +446,11 @@ fn blame_json(b: bgit.Blame, at: Vec<u64>) -> std.bytes.Bytes {
     ended(mut w)
 }
 
+test "blame leaves external mailmaps to Git" {
+    assert bends_blame("mailmap.file") && bends_blame("mailmap.blob")
+    assert !bends_blame("user.name")
+}
+
 test "a format of for-each-ref" {
     for (text, want) in [("%(refname)", "refname"), ("a%%b%41%zz%", "'a%bA%zz%'"), ("%(objectname) x%(refname:short)", "objectname|' x'|refname:short"), ("", "")] {
         let said: Vec<str> = []
@@ -454,7 +461,7 @@ test "a format of for-each-ref" {
 }
 
 test "paths from a folder" {
-    for (path, prefix, want) in [("a/b", "", "a/b"), ("a/b", "a/", "b"), ("c", "a/", "../c"), ("a/c/d", "a/b/", "../c/d"), ("ab/c", "a/b/", "../../ab/c")] { assert seen_from(path, prefix) == want }
+    for (path, prefix, want) in [("new/", "new/", "./"), ("a/b", "", "a/b"), ("a/b", "a/", "b"), ("c", "a/", "../c"), ("a/c/d", "a/b/", "../c/d"), ("ab/c", "a/b/", "../../ab/c")] { assert seen_from(path, prefix) == want }
 }
 
 test "MemFs: what a path of ls-files picks" {

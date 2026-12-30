@@ -231,6 +231,20 @@ git config url.git@h:.insteadOf https://example.com/; q; git config --remove-sec
 Q=for-each-ref; git config core.warnAmbiguousRefs false; q '--format=%(refname:short)'; git config --unset core.warnAmbiguousRefs; for v in 5 12 no; do git config core.abbrev $v; q '--format=%(objectname:short)'; done; git config --unset core.abbrev"#
 
 fn asking_refs(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Process } fails { bgit.cli.lab.Broken } {
+    let _ = bgit.cli.lab.sh(l, r#"git init -q -b main tracking; cd tracking; git commit -qm base --allow-empty
+git config branch.main.remote globo; git config branch.main.merge refs/heads/main; git update-ref refs/remotes/globo/main HEAD
+export GIT_CONFIG_GLOBAL="$HOME/global"; git config --global remote.globo.fetch '+refs/heads/*:refs/remotes/globo/*'
+fallback() { c=0; "$BGIT" "$@" > ../out 2> ../err || c=$?; test "$c" = 4 && test ! -s ../out || { echo "expected empty fallback for $*" >&2; exit 1; }; }
+check() {
+    test "$(git for-each-ref '--format=%(upstream:short)' refs/heads)" = globo/main
+    test "$(git status --porcelain -b)" = '## main...globo/main'
+    fallback for-each-ref '--format=%(upstream:short)' refs/heads
+    fallback status --porcelain -b; fallback status
+    test "$("$BGIT" for-each-ref '--format=%(refname:short)' refs/heads)" = main
+}
+check; git config --local remote.globo.fetch '+refs/heads/*:refs/remotes/globo/*'; git config --global --unset remote.globo.fetch
+git config --local --unset branch.main.remote; git config --global branch.main.remote globo; check
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=branch.main.remote GIT_CONFIG_VALUE_0=globo; check"#, [])?
     let _ = bgit.cli.lab.sh(l, REFS, [])?
     let asked = asked_same(l, "$TELL$ASK_REFS", "refs and revisions")? + asked_same(l, "$TELL$ASK_REMOTES", "remotes")?
     let left = left_to_git(l, "n", ["symbolic-ref", "symbolic-ref HEAD refs/heads/topic", "symbolic-ref -d HEAD", "symbolic-ref -m x HEAD refs/heads/topic", "symbolic-ref --no-recurse HEAD", "for-each-ref --format=%(authorname)", "for-each-ref --format=%(refname:strip=2)", "for-each-ref --format=%(", "for-each-ref --format=%(HEAD)", "for-each-ref --sort=-creatordate",
@@ -292,17 +306,42 @@ END
 q 'sp ace'; q '[x]'; q '[x]/*.c'; q é; q 'd*'; q 'd\*'; case $at in *'['*) ;; *) q "$PWD"; q "$PWD/f";; esac; q "$HOME/${at%%/*}/a"; case $at in */*) q ..; q ../d; q ../a ../nope; q '../*.c';; esac; }
 set -f; all w w/d w/ab w/empty x x/d nq nq/ab none; all 'w/sp ace' 'w/[x]'; cd "$HOME/w/d/e"; q; q ../..; q ../f ../../a; q h"#
 
+/// Compare the raw files so a stray header, final newline or NUL also fails.
+fn status_formats(l: bgit.cli.lab.Lab) needs { std.sys.Env, std.sys.Process } fails { bgit.cli.lab.Broken } {
+    let _ = bgit.cli.lab.sh(l, r#"git init -q -b main formats; cd formats
+same() { git status "$@" > "$HOME/want"; "$BGIT" status "$@" > "$HOME/got"; cmp "$HOME/want" "$HOME/got" || { echo "status $*" >&2; exit 1; }; }
+fallback() { c=0; "$BGIT" status "$@" > "$HOME/got" 2> "$HOME/err" || c=$?; test "$c" = 4 && test ! -s "$HOME/got" || { echo "expected empty fallback for status $*" >&2; exit 1; }; }
+same --porcelain; same -z -b
+mkdir 'sub dir'; echo a > a.txt; echo b > 'sub dir/b file'; printf 'one\ntwo\nthree\nfour\nfive\n' > renamed.txt; git add .; git commit -qm base
+same --porcelain=v1; same -z; echo c >> a.txt; cd 'sub dir'; echo d >> 'b file'; echo e > 'new file'
+same --porcelain; same --porcelain=v1; same --porcelain -b; same --porcelain --branch --no-renames
+same -z; same -z -b; same --short; same -s -b; same -s -z; same --short --branch
+git config status.relativePaths false; same -s; git config status.relativePaths true; same --short
+git config color.status always; fallback -s; same --porcelain; git config --unset color.status
+fallback --short -- .; fallback --porcelain -- .
+cd ..; mkdir fresh; echo f > fresh/file; cd fresh; same -s; cd ..
+git mv renamed.txt renamed2.txt
+moves() {
+    git status --porcelain > ../want; grep -q '^R  renamed.txt -> renamed2.txt$' ../want
+    fallback --porcelain; fallback --short; fallback -z; fallback -b --porcelain=v1
+    same --porcelain --branch --no-renames; same -s --no-renames; same -z --no-renames
+}
+moves; echo more >> renamed2.txt; git add renamed2.txt; moves"#, [])?
+    let _ = left_to_git(l, "formats", ["status --porcelain=v2", "status --porcelain=other"])?
+}
+
 fn names(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Process } fails { bgit.cli.lab.Broken } {
+    status_formats(l)?
     let _ = bgit.cli.lab.sh(l, NAMES_IN, [])?
     let asked = asked_same(l, "$TELL$ASK_NAMES", "ls-files")?
     let left = left_to_git(l, "w", ["ls-files -o", "ls-files -s", "ls-files --stage", "ls-files -m", "ls-files -d", "ls-files -u", "ls-files --others --exclude-standard", "ls-files --full-name", "ls-files --deduplicate", "ls-files :/a", "ls-files :!a", "ls-files *.c/", "ls-files ../..", "ls-files --with-tree=HEAD"])? + left_to_git(l, "b.git", ["ls-files"])? + left_to_git(l, "w/.git", ["ls-files"])?
     let states: u64 = 0
     let _ = bgit.cli.lab.sh(l, "cp -R w staged; git -C staged/sub checkout -q HEAD~1; git -C staged add sub; cp -R w moved; git -C moved/sub checkout -q HEAD~1; cp -R w dirty; echo x > dirty/sub/x; cp -R moved plainsub; rm plainsub/.gitmodules", [])?
     for at in ["w", "x", "nq", "staged", "moved", "dirty", "plainsub", "none"] {
-        for (git, own) in [("-z", "-z"), ("-z -uall", "--null -uall"), ("--ignore-submodules", "--ignore-submodules"), ("--ignore-submodules=all", "--ignore-submodules=all"), ("--ignore-submodules=all -z -uno", "-uno -z --ignore-submodules=all")] { told_alike(l, at, "status --porcelain --branch --no-renames $git", "status $own")?; states += 1 }
+        for (git, own) in [("-z", "-z"), ("-z -uall", "--null -uall"), ("--ignore-submodules", "--ignore-submodules"), ("--ignore-submodules=all", "--ignore-submodules=all"), ("--ignore-submodules=all -z -uno", "-uno -z --ignore-submodules=all")] { told_alike(l, at, "status --porcelain --branch --no-renames $git", "status --branch --no-renames $own")?; states += 1 }
     }
     // A new commit of a submodule that is staged is seen, also with a .gitmodules. With a setting that may hide what is not staged, git is asked.
-    let seen = bgit.cli.lab.sh(l, "\"$$BGIT\" -C staged status | grep ' sub$$'; \"$$BGIT\" -C plainsub status | grep ' sub$$'; for at in moved dirty staged; do git -C $$at config -f .gitmodules submodule.sub.ignore all; c=0; \"$$BGIT\" -C $$at status > out 2>/dev/null || c=$$?; echo $$c; done", [])?
+    let seen = bgit.cli.lab.sh(l, "\"$$BGIT\" -C staged status --no-renames | grep ' sub$$'; \"$$BGIT\" -C plainsub status --no-renames | grep ' sub$$'; for at in moved dirty staged; do git -C $$at config -f .gitmodules submodule.sub.ignore all; c=0; \"$$BGIT\" -C $$at status --no-renames > out 2>/dev/null || c=$$?; echo $$c; done", [])?
     need(seen == "M  sub\n M sub\n4\n4\n0\n", "submodules show as ${seen.replace("\n", "|")}")?
     "$asked questions about odd names in 12 folders, as git ls-files; $states views of 8 checkouts, as git status -z and --ignore-submodules; $left forms left to git"
 }
@@ -333,7 +372,7 @@ fn large(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Process } fail
             for _ in 0u64..14 { words.push("${kinds[r.below(12)]}:${r.below(90)}") }
             let _ = bgit.cli.lab.sh(l, STIR, words)?
         }
-        for (git, own) in [("status --porcelain --branch --no-renames", "status"), ("status --porcelain --branch --no-renames -uall -z", "status -uall -z"), ("diff --no-renames --name-status", "changed-files"), ("diff --no-renames --numstat HEAD", "diff-stat HEAD"), ("diff --no-renames --full-index", "diff"), ("status --porcelain --branch --no-renames -- p1 p2", "status -- p1 p2")] {
+        for (git, own) in [("status --porcelain --branch --no-renames", "status --no-renames"), ("status --porcelain --branch --no-renames -uall -z", "status -uall -z -b --no-renames"), ("diff --no-renames --name-status", "changed-files"), ("diff --no-renames --numstat HEAD", "diff-stat HEAD"), ("diff --no-renames --full-index", "diff"), ("status --porcelain --branch --no-renames -- p1 p2", "status --no-renames -- p1 p2")] {
             told_alike(l, "g", git, own) catch { bgit.cli.lab.Broken { what } => fail bgit.cli.lab.broken("seed ${l.seed}, round $round: $what") }
             asked += 1
         }
@@ -438,6 +477,16 @@ fn blaming(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Fs, std.sys.
     let _ = bgit.cli.lab.sh(l, r#"git init -q -b main o; cd o; mkdir -p d/e; printf 'one\r\ntwo\n\nno end' > d/f; : > empty; ln -s d/f link; printf 'a\0b\n' > bin; echo x > 'sp ace'; git add .; git commit -qm 1; printf 'one\r\ntwo\nthree\nno end' > d/f; git commit -qam 2; echo key > .env; git add -f .env; git commit -qm s; git tag -a -m t v1; git clone -q --bare . ../ob.git; git clone -q --depth 1 "file://$PWD" ../shallow"#, [])?
     let odd_files = r#"Q=blame; cd o; q d/f; q -L 2,3 d/f; q -L2 d/f; q -L ,2 -- d/f; q HEAD d/f; q HEAD~1 -- d/f; q v1 d/f; q ./d//f; q empty; q link; q bin; q 'sp ace'; cd d; q f; q ../link; q ../d/f; q "$HOME/o/d/f"; cd "$HOME/ob.git"; q HEAD -- d/f; q main -- 'sp ace'; cd ../shallow; q d/f; cd ../o; for v in 5 12 39 40 no; do git config core.abbrev $v; q d/f; done; git config --unset core.abbrev; git config diff.algorithm myers; q d/f; git config --unset diff.algorithm"#
     asked += asked_same(l, "{ $TELL$odd_files; }$ids", "blame of odd files")?
+    let _ = bgit.cli.lab.sh(l, r#"git -C ob.git symbolic-ref HEAD refs/heads/unborn
+cd o; echo 'Mapped <mapped@example.com> <author@example.com>' > ../map
+check() {
+    git blame HEAD -- d/f > ../want; grep -q Mapped ../want
+    c=0; "$BGIT" blame HEAD -- d/f > ../got 2> ../err || c=$?
+    test "$c" = 4 && test ! -s ../got || { echo "expected empty mailmap fallback" >&2; exit 1; }
+}
+git config mailmap.file "$HOME/map"; check; git config --unset mailmap.file
+git config mailmap.blob "$(git hash-object -w ../map)"; check; git config --unset mailmap.blob"#, [])?
+    asked += asked_same(l, "{ $TELL Q=blame; cd ob.git; q main -- d/f; }$ids", "bare blame with unborn HEAD")?
     let left = left_to_git(l, "o", ["blame", "blame nope", "blame d", "blame HEAD nope", "blame -L 9,12 d/f", "blame -L 0,1 d/f", "blame -L /x/ d/f", "blame -L :f d/f", "blame -w d/f", "blame -M d/f", "blame -C d/f", "blame -s d/f", "blame -e d/f", "blame --porcelain d/f", "blame --root d/f", "blame --reverse HEAD~1..HEAD d/f", "blame HEAD~1.. -- d/f", "blame nope -- d/f", "blame ../x"])?
     let odd = bgit.cli.lab.sh(l, r#"cd o; try() { c=0; out=$("$BGIT" blame "$@" 2>/dev/null) || c=$?; echo "$c$out" | cut -c1-40; }
 for s in 'blame.date short' 'blame.showEmail true' 'diff.algorithm histogram' 'diff.indentHeuristic false' 'diff.x.textconv cat'; do set -- $s; git config "$1" "$2"; try d/f; git config --unset "$1"; done; try .env; try HEAD -- .env; git config -f ../g blame.showRoot true; (export GIT_CONFIG_GLOBAL="$HOME/g"; try d/f)"#, [])?

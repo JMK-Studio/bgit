@@ -51,6 +51,32 @@ fn settled(r: bgit.Repo, what: str, odd: fn(str) -> bool) -> Vec<bgit.config.Ent
 
 fn including(key: str) -> bool { key == "include.path" || (key.starts_with("includeif.") && key.ends_with(".path")) }
 
+fn tracking_key(key: str) -> bool { key.starts_with("branch.") || (key.starts_with("remote.") && key.ends_with(".fetch")) }
+
+fn tracking_count(list: Vec<bgit.config.Entry>) -> u64 {
+    let count: u64 = 0
+    for e in list { if tracking_key(e.key) { count += 1 } }
+    count
+}
+
+// settled includes every local entry exactly once, even when another scope overrides its value.
+// The library resolves tracking from local entries alone. Any extra refspec or branch setting needs Git.
+fn check_tracking(list: Vec<bgit.config.Entry>, local: Vec<bgit.config.Entry>) fails { bgit.GitError } {
+    if tracking_count(list) != tracking_count(local) { fail bgit.unsupported("external branch or fetch settings may change the upstream") }
+}
+
+test "external tracking settings also count when they repeat a local key" {
+    let local: Vec<bgit.config.Entry> = [bgit.config.Entry { key: "branch.main.remote", value: "local", bare: false }]
+    let list = local.clone()
+    list.push(bgit.config.Entry { key: "remote.globo.url", value: "url", bare: false })
+    check_tracking(list, local)?
+    for key in ["remote.globo.fetch", "branch.main.merge", "branch.main.remote"] {
+        let extra = list.clone()
+        extra.push(bgit.config.Entry { key: key.clone(), value: "other", bare: false })
+        assert try { check_tracking(extra, local)?; false } catch { bgit.GitError { code, .. } => code == .Unsupported }
+    }
+}
+
 fn unsure(what: str) -> bgit.GitError { bgit.unsupported("bgit does not know which system configuration file git reads, and it could change $what: ask git, or set GIT_CONFIG_SYSTEM or GIT_CONFIG_NOSYSTEM") }
 
 /// Conditions of an include that bgit may see in another way than git.

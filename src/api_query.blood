@@ -233,9 +233,8 @@ pub fn Repo.blame(mut r: Repo, o: BlameOptions) -> Blame needs { std.sys.Fs } fa
     let pieces = bgit.blame.lines(mut r.graph, mut r.store, start, head, r.index, span.first - 1, count)?
     let people = bgit.mailmap.parse("")
     if r.place.top.len() > 0 { people = bgit.mailmap.read(r.place.top)? }
-    else {
-        // Without a checkout, git takes the .mailmap of HEAD.
-        let c = commit(mut r, "HEAD")?
+    else if r.refs.head()?.oid is .Some(c) {
+        // A bare repository with an unborn HEAD has no default .mailmap, even when the requested revision exists.
         let tree = r.graph.tree(mut r.store, c)?
         if r.file_in(tree, ".mailmap")? is .Some(f) { people = bgit.mailmap.parse(f.data) }
     }

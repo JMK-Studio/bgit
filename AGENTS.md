@@ -61,7 +61,11 @@ The public API and every difference from Git stand in [README.md](README.md). Ch
 - **Every wrong word on the command line ends with exit code 2**, names the word and shows a command that works. A new flag stands in
   `COMMANDS` (`cli/args.blood`) with its help. Never ignore a flag.
 - Keep `log -N`, `-n N`, `--limit N` and `--limit=N` on one count and duplicate check. Route `diff --stat` to
-  `diff-stat` and `--name-only` to `changed-files`. Check 24 covers these, `log --oneline`, the status aliases and error hints.
+  `diff-stat` and `--name-only` to `changed-files`. Check 24 covers these, `log --oneline`, status formats and error hints.
+- Bare status keeps the branch. With porcelain v1, short or NUL output, show it only with `-b` or `--branch`. Short text
+  uses the current folder unless `status.relativePaths=false`. Check 30 requires an empty exit 4 for possible staged
+  renames unless `--no-renames` is explicit. Check 29 covers external upstream settings and check 32 covers configured
+  mailmaps and a bare repository with an unborn HEAD.
 - Check 11 always covers seed 253 round 16. Use corrected dates for merge bases only if all layers have GDA2.
   Compare each candidate with the remaining bases by reachability. Keep the date slack for ahead and behind counts.
 - Only walks open and verify the commit-graph. Object queries must still invalidate stale replacement refs.

@@ -434,9 +434,10 @@ fn read_aliases(l: bgit.cli.lab.Lab) -> u64 needs { std.sys.Env, std.sys.Process
     let _ = bgit.cli.lab.sh(l, "cd w; echo app >> src/app.blood; git commit -qam app; echo a > staged; git add staged; git commit -qm staged; echo b >> staged; git add staged; echo y >> src/app.blood", [])?
     let asked: u64 = 0
     for (alias, original, git) in [
-        ("status -s", "status", "git status --porcelain --branch --no-renames"),
-        ("status --short", "status", "git status --porcelain --branch --no-renames"),
-        ("status --porcelain", "status", "git status --porcelain --branch --no-renames"),
+        ("status -s", "status --porcelain", "git status -s"),
+        ("status --short", "status --porcelain", "git status --short"),
+        ("status --porcelain", "status --porcelain", "git status --porcelain"),
+        ("status --porcelain=v1", "status --porcelain", "git status --porcelain=v1"),
         ("log -5", "log -n 5", "git log -n 5 --format='%H%x09%aI%x09%an%x09%s'"),
         ("log --limit 5", "log -n 5", "git log -n 5 --format='%H%x09%aI%x09%an%x09%s'"),
         ("log --limit=5", "log -n 5", "git log -n 5 --format='%H%x09%aI%x09%an%x09%s'"),
