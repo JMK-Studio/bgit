@@ -3,9 +3,9 @@ Lock {
     LockedDep {
       name: "bsafe"
       url: "https://github.com/vilmerfrost/bsafe.git"
-      version: "0.2.0"
-      commit: "839f35092bdcdc82355c5e0a6dfef49075e0d879"
-      hash: "blake3:9d464c81b2f71f41425df3921042b5918ec428874eb86a61149217fcec29339a"
+      version: "0.3.0"
+      commit: "c8af70e396b0876317fa2bc334c0d1095e1dc877"
+      hash: "blake3:a41d05bf95f0719a76db797c11af0b6e758662f4dd50b88a65d097d81d5eb342"
       caps: [.Fs]
     }
     LockedDep {

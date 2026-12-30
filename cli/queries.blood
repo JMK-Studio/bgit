@@ -159,11 +159,24 @@ fn remotes_of(list: Vec<bgit.config.Entry>) -> Vec<Remote> {
             _ => {}
         }
     }
+    for i in 0..out.len() {
+        let explicit = out[i].pushes.len() > 0
+        for j in 0..out[i].pushes.len() {
+            let url = out[i].pushes[j].clone()
+            out[i].pushes[j] = bgit.config.rewrite(list, url, false) ?? url
+        }
+        for j in 0..out[i].urls.len() {
+            let url = out[i].urls[j].clone()
+            if !explicit {
+                if bgit.config.rewrite(list, url, true) is .Some(push) { out[i].pushes.push(push) }
+            }
+            out[i].urls[j] = bgit.config.rewrite(list, url, false) ?? url
+        }
+    }
     out.sort_by { a, b => std.text.cmp(a.name, b.name) }
     out
 }
 
-fn rewrites(key: str) -> bool { key.starts_with("url.") && (key.ends_with(".insteadof") || key.ends_with(".pushinsteadof")) }
 
 fn remote(a: Args) -> Output needs { std.sys.Env, std.sys.Fs } fails { bgit.GitError } {
     let one = a.words.len() > 1
@@ -176,12 +189,11 @@ fn remote(a: Args) -> Output needs { std.sys.Env, std.sys.Fs } fails { bgit.GitE
     let list = settled(r, "the remotes", { k => k.starts_with("remote.") || k.starts_with("url.") })?
     let all = remotes_of(list)
     let urls = one || a.verbose || a.json
-    if urls && list.any({ e => rewrites(e.key) }) { fail bgit.bad_args("insteadOf or pushInsteadOf in Git's config changes URLs: ask git remote") }
     if one {
         let name: str = a.words[2].clone()
         for x in all {
             if x.name != name { continue }
-            if x.urls.len() == 0 || x.empty || !r.conf.entries.any({ e => e.key.starts_with("remote.$name.") }) { fail bgit.bad_args("the remote $name has no URL in the repository's own config") }
+            if x.urls.len() == 0 || x.empty { fail bgit.bad_args("the remote $name has no URL in the repository's own config") }
             let url: str = if a.has("--push") && x.pushes.len() > 0 { x.pushes[0].clone() } else { x.urls[0].clone() }
             if !a.json { return plain("$url\n", 0) }
             let w = bgit.json.writer()
@@ -311,7 +323,6 @@ fn for_missed(p: str) -> str { "error: pathspec '$p' did not match any file(s) k
 
 /// Whether core.quotePath is off, so that letters beyond ASCII stay as they are.
 fn quotes_less(r: bgit.Repo) -> bool needs { std.sys.Env, std.sys.Fs } fails { bgit.GitError } {
-    parameters()?
     let .Some(v) = r.setting(user()?, "core.quotepath")? else { return false }
     !bgit.config.truth(bgit.config.Entry { key: "core.quotePath", value: v, bare: false })?
 }

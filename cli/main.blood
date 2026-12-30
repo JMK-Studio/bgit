@@ -13,7 +13,11 @@ pub struct Output {
 /// The two sides that `diff` and its like compare.
 fn range(a: Args) -> bgit.Range fails { bgit.GitError } {
     let n = a.words.len() - 1
-    if a.cached { if n > 0 { fail bgit.bad_args("--cached compares with HEAD and takes no revision (\"${a.words[1]}\")") }; return .Staged }
+    if a.cached {
+        if n == 0 { return .Staged }
+        if n == 1 && !a.words[1].contains("..") { return .Cached { rev: a.words[1].clone() } }
+        fail bgit.bad_args("--cached takes at most one revision")
+    }
     if n == 0 { return .Checkout }
     if n == 2 { return .Between { from: a.words[1].clone(), to: a.words[2].clone() } }
     if n > 2 { fail bgit.bad_args("unexpected third revision \"${a.words[3]}\". Put paths behind --") }
@@ -33,7 +37,7 @@ fn words(a: Args, least: u64, most: u64) fails { bgit.GitError } {
 }
 
 @derive(Copy)
-struct StatusStyle { relative: bool = true, open: bool = false }
+struct StatusStyle { relative: bool = true, open: bool = false, cli: bool = false, color: bool = false }
 
 fn status_branch(a: Args) -> bool {
     a.json || a.has("--branch") || !(a.has("--porcelain") || a.has("--short") || a.has("--null"))
@@ -42,7 +46,8 @@ fn status_branch(a: Args) -> bool {
 fn status_style(r: bgit.Repo, a: Args) -> StatusStyle needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { bgit.GitError } {
     let style = StatusStyle {}
     let short = a.has("--short") && !a.json
-    if short && std.sys.Stdio.is_tty(1) { fail bgit.unsupported("Git may color short status on a terminal") }
+    let color: str = "auto"
+    let own: Option<str> = .None
     let list = settled(r, "status", { k => tracking_key(k) || k.starts_with("status.") || k.starts_with("color.") || k == "diff.renames" || k == "core.quotepath" })?
     if status_branch(a) { check_tracking(list, r.conf.entries)? }
     for e in list {
@@ -52,7 +57,17 @@ fn status_style(r: bgit.Repo, a: Args) -> StatusStyle needs { std.sys.Env, std.s
         if !short { continue }
         if e.key == "status.relativepaths" { style.relative = bgit.config.truth(e)? }
         if e.key == "status.aheadbehind" && !a.has("--null") && a.has("--branch") { fail bgit.unsupported("Git's status.aheadBehind may change the short branch line") }
-        if e.key == "color.status" || e.key == "color.ui" || e.key == "status.branch" { fail bgit.unsupported("Git's ${e.key} may change short status") }
+        if e.key == "status.branch" { fail bgit.unsupported("Git's status.branch may change short status") }
+        if e.key == "color.status" || e.key == "color.ui" {
+            let v = std.text.ascii_lower_str(e.value)
+            if e.key == "color.status" { own = .Some(v) } else { color = v }
+        }
+    }
+    color = own ?? color
+    if short && !a.has("--null") {
+        if color == "always" { fail bgit.unsupported("forced color needs git status") }
+        let term = std.sys.Env.var("TERM") ?? "dumb"
+        style.color = std.sys.Stdio.is_tty(1) && term != "dumb" && !" never no false off 0 ".contains(" $color ")
     }
     style
 }
@@ -67,10 +82,30 @@ fn answer(mut r: bgit.Repo, a: Args, style: StatusStyle) -> Output needs { std.s
     let w = bgit.json.writer()
     let code: u8 = 0
     let cmd = a.words[0].clone()
-    if cmd == "status" {
+    if cmd == "branch" {
         words(a, 0, 0)?
-        let s = r.status(bgit.StatusOptions { paths: a.paths.clone(), untracked: a.untracked, submodules: !a.has("--ignore-submodules") })?
-        if !a.has("--no-renames") && possible_rename(s.entries) { fail bgit.unsupported("Git may pair staged deletes and adds. Use --no-renames to list them separately") }
+        if !a.has("--show-current") { fail bgit.bad_args("branch needs --show-current") }
+        let branch = r.current_branch()?
+        if a.json {
+            w.open('{'); w.key("branch")
+            if branch is .Some(name) { w.str(name) } else { w.null() }
+            w.close('}')
+        } else if branch is .Some(name) { out.push_str("$name\n") }
+    } else if cmd == "worktree" {
+        if a.words.len() != 2 || a.words[1] != "list" || !a.json { fail bgit.bad_args("use bgit worktree list --json for discovery") }
+        let trees = r.worktrees()?
+        w.open('{'); w.key("worktrees"); w.open('[')
+        for t in trees {
+            w.open('{'); w.kv("path", t.path); w.oid("head", t.head.oid); w.kb("bare", t.bare)
+            w.key("branch")
+            if t.head.branch is .Some(name) { w.str(name) } else { w.null() }
+            w.close('}')
+        }
+        w.close(']'); w.kn("count", trees.len()); w.close('}')
+    } else if cmd == "status" {
+        words(a, 0, 0)?
+        let s = r.status(bgit.StatusOptions { manifest: a.json, paths: a.paths.clone(), untracked: a.untracked, submodules: !a.has("--ignore-submodules") })?
+        if !a.json && !a.has("--no-renames") && possible_rename(s.entries) { fail bgit.unsupported("Git may pair staged deletes and adds. Use --no-renames to list them separately") }
         if a.json { bgit.render.status_json(s, mut w) }
         else {
             if a.has("--short") && !a.has("--null") {
@@ -89,28 +124,35 @@ fn answer(mut r: bgit.Repo, a: Args, style: StatusStyle) -> Output needs { std.s
                     for i in 0..s.untracked.len() { s.untracked[i] = seen_from(s.untracked[i], prefix) }
                 }
             }
-            let f = bgit.render.StatusFormat { branch: status_branch(a), nul: a.has("--null"), open: style.open }
+            let f = bgit.render.StatusFormat { branch: status_branch(a), nul: a.has("--null"), open: style.open, color: style.color }
             if f.branch && f.nul { bgit.render.status_nul(s, mut out) }
-            else if f.branch && !f.open { bgit.render.status_text(s, mut out) }
+            else if f.branch && !f.open && !f.color { bgit.render.status_text(s, mut out) }
             else { bgit.render.status_lines(s, f, mut out) }
         }
     } else if cmd == "log" {
-        words(a, 0, 1)?
+        words(a, 0, 2)?
         let o = bgit.LogOptions { paths: a.paths.clone(), limit: a.limit }
-        if a.words.len() > 1 {
-            let at = a.words[1].find("..") ?? a.words[1].len()
-            if at < a.words[1].len() {
-                o.base = .Some(if at == 0 { "HEAD" } else { a.words[1][..at].clone() })
-                let to: str = a.words[1][at + 2..].clone()
-                if to.starts_with(".") { fail bgit.bad_args("invalid log range \"${a.words[1]}\". Use <base>..<tip>") }
-                if to.len() > 0 { o.tip = to }
-            } else { o.tip = a.words[1].clone() }
+        match range(a)? {
+            .Since { rev } => { o.tip = rev }
+            .Between { from, to } => {
+                o.tip = to
+                if a.words.len() == 3 { o.second = .Some(from) } else { o.base = .Some(from) }
+            }
+            .Fork { from, to } => { o.tip = to; o.second = .Some(from); o.symmetric = true }
+            _ => {}
         }
         let l = r.log(o)?
         if a.json { bgit.render.log_json(l, mut w) }
         else if a.oneline {
             let ids = r.log_ids(l)?
             for i in 0..ids.len() { out.push_str("${ids[i]} ${l.commits[i].subject}\n") }
+        } else if style.cli || a.format is .Some(_) {
+            let ids = r.log_ids(l)?
+            for i in 0..l.commits.len() {
+                let c = l.commits[i]
+                if i > 0 && a.format is .None { out.push_byte('\n') }
+                bgit.render.pretty(c.oid, ids[i], c.parents, r.commit_text(c.oid)?, a.format, mut out)?
+            }
         } else { bgit.render.log_text(l, mut out) }
     } else if cmd == "show" {
         words(a, 0, 1)?
@@ -120,15 +162,27 @@ fn answer(mut r: bgit.Repo, a: Args, style: StatusStyle) -> Output needs { std.s
             let f = r.show_file(if at == 0 { "HEAD" } else { what[..at].clone() }, what[at + 1..].clone())?
             if a.json { bgit.render.file_json(f, mut w) } else { out.push_bytes(f.data) }
         } else {
-            let s = r.show(what)?
-            if a.json { bgit.render.show_json(s, mut w) } else { bgit.render.show_text(s, mut out) }
+            let s = r.show_paths(what, a.paths, a.json && !a.has("--no-patch"))?
+            if a.json {
+                let single = bgit.Range.Single { rev: s.oid.hex() }
+                if a.has("--stat") || a.has("--numstat") { s.stats = .Some(r.diff_stat(single, a.paths)?) }
+                if a.names || a.has("--name-status") { s.files = .Some(r.changed_files(single, a.paths)?) }
+                bgit.render.show_json(s, mut w)
+            }
+            else { show_commit(mut r, s, a, mut out)? }
         }
+    } else if cmd == "diff" && a.has("--check") {
+        let issues = r.diff_check(range(a)?, a.paths)?
+        if issues.len() != 0 { code = 2 }
+        if a.json {
+            w.open('{'); w.kb("clean", code == 0); w.kv("diagnostics", bgit.util.text(issues)); w.close('}')
+        } else { out = move issues }
     } else if cmd == "diff" {
-        let d = r.diff(range(a)?, a.paths)?
+        let d = r.patch_for(range(a)?, a.paths, style.cli && !a.json && !a.has("--full-index"))?
         if a.json { bgit.render.diff_json(d, mut w) } else { bgit.render.diff_text(d, mut out) }
     } else if cmd == "diff-stat" {
         let d = r.diff_stat(range(a)?, a.paths)?
-        if a.json { bgit.render.stat_json(d, mut w) } else { bgit.render.stat_text(d, mut out) }
+        if a.json { bgit.render.stat_json(d, mut w) } else if a.has("--stat") { bgit.render.graph(d, mut out) } else { bgit.render.stat_text(d, mut out) }
     } else if cmd == "changed-files" {
         let list = r.changed_files(range(a)?, a.paths)?
         if a.json { bgit.render.changed_json(list, mut w) }
@@ -181,24 +235,28 @@ pub fn ask(a: Args, settings: str) -> Output needs { std.sys.Fs } fails { bgit.G
     answer(mut r, a, StatusStyle {})?
 }
 
-/// `ask` for a person or an agent at the command line: a path that names nothing is an error, where Git is silent.
-fn checked(a: Args, settings: str) -> Output needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bgit.GitError } {
-    let r = opened(a, settings)?
-    defer bgit.close(move r)
-    if a.words[0] == "status" && a.paths.len() > 0 && (a.has("--short") || a.has("--porcelain") || a.has("--null")) {
-        if below(r, bgit.disk.followed(a.dir))? != "" { fail bgit.unsupported("Git selects status paths relative to this folder") }
+/// Apply CLI path and display rules. Empty history and diff filters are successful.
+fn checked(input: Args, settings: str) -> Output needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { bgit.GitError } {
+    let a = input.clone()
+    let r = opened(a, settings) catch {
+        bgit.GitError { code, message } => {
+            if a.words[0] == "branch" && code == .NotFound && !a.json {
+                return Output { text: std.bytes.Bytes.new(), code: 128, note: "fatal: $NO_REPO" }
+            }
+            fail bgit.GitError { code, message }
+        }
     }
-    let revs: Vec<str> = []
-    for w in a.words[1..] { for part in w.split("..") { let p: str = if part.starts_with(".") { part[1..].clone() } else { part.clone() }; if p.len() > 0 { revs.push(p) } } }
-    for p in a.paths {
-        if !r.absent(p, revs)? { continue }
-        // A file that is long gone still has a history.
-        if a.words[0] == "log" { if r.log(bgit.LogOptions { tip: if revs.len() > 0 { revs[revs.len() - 1].clone() } else { "HEAD" }, paths: [p.clone()], limit: 1 })?.commits.len() > 0 { continue } }
-        fail bgit.not_found("\"$p\" names no file or folder here (paths behind -- are relative to the top of the repository)")
+    defer bgit.close(move r)
+    if " diff diff-stat changed-files log show status ".contains(" ${a.words[0]} ") {
+        select_paths(mut r, mut a)?
+    }
+    if a.words[0] == "status" {
+        for p in a.paths { if r.absent(p, [])? { fail bgit.not_found("$p names no file or folder here") } }
     }
     // The whole checkout is about to be compared.
     if a.paths.len() == 0 && (a.words[0] == "status" || (!a.cached && a.words.len() < 3 && !a.words[a.words.len() - 1].contains("..") && " diff diff-stat changed-files ".contains(" ${a.words[0]} "))) { r.look_ahead()? }
     let style = if a.words[0] == "status" { status_style(r, a)? } else { StatusStyle {} }
+    style.cli = true
     answer(mut r, a, style)?
 }
 
@@ -254,6 +312,7 @@ fn user() -> bgit.ident.User needs { std.sys.Env } fails { bgit.GitError } {
             }
         }
     }
+    config_parameters(std.sys.Env.var("GIT_CONFIG_PARAMETERS") ?? "", mut u.extra)?
     u
 }
 
@@ -330,7 +389,7 @@ fn commit(a: Args, from: u64) -> Output needs { std.sys.Clock, std.sys.Env, std.
     let r = opened(a, settings())?
     defer bgit.close(move r)
     let done = r.commit(bgit.CommitOptions {
-        message: message_of(a)?,
+        message: message_of(a)?, expected_head: a.expected_head.clone(), expected_tree: a.expected_tree.clone(),
         now: bgit.ident.Stamp { at: now.to_u64(), zone: east(now)? / 60 }, amend: a.amend, allow_empty: a.allow_empty, author, env_author: person("AUTHOR")?, committer: person("COMMITTER")?,
         user: user()?, unsigned: a.unsigned, no_edit: a.no_edit,
     })?
@@ -361,6 +420,9 @@ fn plain(text: str, code: u8) -> Output { let b = std.bytes.Bytes.new(); b.push_
 
 /// The answer to every command but `torture-check`.
 fn act(a: Args, from: u64) -> Output needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, bgit.System } fails { bgit.GitError } {
+    for dir in a.directories {
+        if !bgit.disk.is_dir(bgit.disk.followed(dir)) { fail bgit.not_found("-C names no folder: $dir") }
+    }
     match a.words[0] {
         "version" => plain("bgit $VERSION\n", 0),
         "help" => {
@@ -384,41 +446,22 @@ fn act(a: Args, from: u64) -> Output needs { std.sys.Clock, std.sys.Env, std.sys
     }
 }
 
-/// Keep a suggested path one shell argument, even when it contains spaces or quotes.
-fn shell_word(s: str) -> str {
-    let b: [u8] = s
-    for c in b {
-        if !(bgit.util.is_digit(c) || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '/' || c == '.' || c == '-' || c == '_') {
-            return "'${s.replace("'", "'\\''")}'"
-        }
-    }
-    s.clone()
-}
-
-fn next_command(list: Vec<str>, message: str) -> str needs { std.sys.Fs } {
+fn next_command(list: Vec<str>, message: str) -> str {
     let cmd = named(list)
+    if cmd == "worktree" && message.contains("discovery") { return "bsap list ." }
+    if cmd == "remote" && !message.contains("flag") && !message.contains("value") { return "bgit remote --help" }
+    if cmd == "commit" && message.contains("--expected-") { return "bgit status --json" }
     if cmd == "rev-parse" {
         if message.contains("--git-path") { return "git rev-parse --git-path HEAD" }
         if message.contains("has a form") || message.contains("has no flag") || message.contains("--path-format") { return "git rev-parse --help" }
     }
-    if message.ends_with(" names no commit") && (cmd == "diff" || cmd == "log" || cmd == "changed-files" || cmd == "diff-stat") {
-        let a = parse(list) catch { bgit.GitError { .. } => return example(cmd) }
-        let r = opened(a, "") catch { bgit.GitError { .. } => return example(cmd) }
-        defer bgit.close(move r)
-        for word in a.words[1..] {
-            if message != "$word names no commit" || word.starts_with("/") || r.place.top == "" { continue }
-            let path = bgit.util.norm(word)
-            if path == ".." || path.starts_with("../") || bgit.disk.look("${r.place.top}/$path") is .None { continue }
-            let dir = if a.dir == "." { "" } else { " -C ${shell_word(a.dir)}" }
-            let flags = if a.names { " --name-only" } else if cmd == "diff" && a.words[0] == "diff-stat" { " --stat" } else { "" }
-            return "bgit$dir $cmd$flags -- ${shell_word(path)}"
-        }
-    }
+    if cmd == "branch" && message.contains("flag") { return "bgit branch --show-current" }
+    if command(cmd) is .Some(_) { return "bgit $cmd --help" }
     example(cmd)
 }
 
 /// How a failure ends: the message, and for a wrong command line one that works.
-fn failed(list: Vec<str>, code: bgit.Code, message: str) -> (Output, str) needs { std.sys.Fs } {
+fn failed(list: Vec<str>, code: bgit.Code, message: str) -> (Output, str) {
     let said = if exit_code(code) == 2 { "$message. Try: ${next_command(list, message)}" } else { message.clone() }
     let out = Output { text: std.bytes.Bytes.new(), code: exit_code(code) }
     if list.contains("--json") {

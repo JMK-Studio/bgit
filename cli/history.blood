@@ -1,0 +1,72 @@
+namespace bgit.cli
+
+fn rooted(top: str, prefix: str, p: str) -> str fails { bgit.GitError } {
+    if p == "" || p.starts_with(":") { fail bgit.bad_args("expected a literal path: $p") }
+    if p.starts_with("/") {
+        let abs = bgit.util.norm(p)
+        if !bgit.util.inside(abs, top) { fail bgit.bad_args("$p is outside the checkout") }
+        if abs == top { return "." }
+        return abs[top.len() + 1..].clone()
+    }
+    let path = bgit.util.norm("$prefix$p")
+    if path == ".." || path.starts_with("../") { fail bgit.bad_args("$p is outside the checkout") }
+    path
+}
+
+/// Before --, an existing checkout name may also name a revision. Do not silently choose one.
+fn select_paths(mut r: bgit.Repo, mut a: Args) needs { std.sys.Fs } fails { bgit.GitError } {
+    let top = r.place.top.clone()
+    let prefix = if top == "" { "" } else { below(r, bgit.disk.followed(a.dir))? }
+    if !a.separated && a.words[0] != "status" && top != "" {
+        let at = a.words.len()
+        for i in 1..a.words.len() {
+            let word = a.words[i].clone()
+            if word.contains(":") { continue }
+            let p = rooted(top, prefix, word)?
+            if bgit.disk.look("$top/$p") is .None { continue }
+            let rev = try { let _ = r.resolve(word)?; true } catch {
+                bgit.GitError { code, message } => {
+                    if code != .NotFound { fail bgit.GitError { code, message } }
+                    false
+                }
+            }
+            if rev { fail bgit.bad_args("'$word' is both a revision and a filename. Put -- before the path or after the revision") }
+            at = i
+            break
+        }
+        if at < a.words.len() { a.paths = a.words[at..].to_vec(); a.words.truncate(at) }
+    }
+    for i in 0..a.paths.len() {
+        let path = rooted(top, prefix, a.paths[i])?
+        a.paths[i] = path
+    }
+    if a.words[0] != "status" {
+        for i in 1..a.words.len() {
+            let word = a.words[i].clone()
+            let cut = word.find(":") ?? continue
+            let p = word[cut + 1..].clone()
+            if p.starts_with("./") || p.starts_with("../") { a.words[i] = "${word[..cut]}:${rooted(top, prefix, p)?}" }
+        }
+    }
+}
+
+fn show_commit(mut r: bgit.Repo, s: bgit.Shown, a: Args, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { bgit.GitError } {
+    if a.paths.len() > 0 && r.changed_files(.Single { rev: s.oid.hex() }, a.paths)?.len() == 0 { return }
+    bgit.render.pretty(s.oid, r.short_id(s.oid, .None)?, s.parents, s.text, a.format, mut out)?
+    if a.has("--no-patch") { return }
+    let g = bgit.Range.Single { rev: s.oid.hex() }
+    let body = std.bytes.Bytes.new()
+    if a.has("--stat") || a.has("--numstat") {
+        let d = r.diff_stat(g, a.paths)?
+        if a.has("--stat") { bgit.render.graph(d, mut body) } else { bgit.render.stat_text(d, mut body) }
+    } else if a.names || a.has("--name-status") {
+        let list = r.changed_files(g, a.paths)?
+        if a.names { bgit.render.names_text(list, mut body) } else { bgit.render.changed_text(list, mut body) }
+    } else {
+        bgit.render.diff_text(r.patch_for(g, a.paths, !a.has("--full-index"))?, mut body)
+    }
+    if body.len() > 0 {
+        if out.len() > 0 { out.push_byte('\n') }
+        out.push_bytes(body)
+    }
+}

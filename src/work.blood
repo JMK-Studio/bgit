@@ -19,6 +19,7 @@ pub struct Tree {
     /// What `ahead` found in this checkout a moment ago; the next look at the whole index takes it.
     pub seen: Option<Ahead>
     /// Whether a file that is untracked in a submodule makes the submodule differ: for `git status`, not for `git diff`.
+    pub ignored: u64 = 0
     pub news: bool
     /// Whether submodules count at all: `git status --ignore-submodules=all` leaves them out.
     pub modules: bool
@@ -321,10 +322,14 @@ fn empty(o: bgit.util.Oid) -> bool { o.a == 0xe69de29bb2d1d643 && o.b == 0x4b8b2
 /// The names of the index without regard to case, as the checkout of a file system that ignores case needs them.
 struct Folded { files: Set<str>, dirs: Set<str> }
 
-pub struct Hunt { rules: bgit.ignore.Rules, spec: bgit.spec.Spec, out: Vec<str>, folded: Option<Folded>, whole: bool, force: bool }
+pub struct Hunt { rules: bgit.ignore.Rules, spec: bgit.spec.Spec, out: Vec<str>, folded: Option<Folded>, whole: bool, force: bool, skipped: u64 = 0 }
 
 /// Whether the ignore rules leave `path` out. With `force` none does.
-fn Hunt.skips(mut h: Hunt, path: str, dir: bool) -> bool fails { bgit.GitError } { !h.force && h.rules.ignores(path, dir)? }
+fn Hunt.skips(mut h: Hunt, path: str, dir: bool) -> bool fails { bgit.GitError } {
+    if h.force || !h.rules.ignores(path, dir)? { return false }
+    h.skipped += 1
+    true
+}
 
 fn folded(ix: bgit.index.Index) -> Folded {
     let f = Folded { files: Set.new(), dirs: Set.new() }
@@ -454,5 +459,6 @@ pub fn Tree.untracked(mut t: Tree, ix: bgit.index.Index, spec: bgit.spec.Spec, d
     let h = Hunt { rules: bgit.ignore.rules(t.common, t.settings, t.conf.icase)?, spec: bgit.spec.Spec { paths: spec.paths.clone() }, out: [], folded: .None, whole: depth == .Files, force: false }
     let _ = hunt(mut t, mut h, ix, "", 0, ix.rows.len(), false, 0)?
     h.out.sort_by { x, y => std.text.cmp(x, y) }
+    t.ignored = h.skipped
     std.mem.take(mut h.out)
 }

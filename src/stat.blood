@@ -1,0 +1,65 @@
+namespace bgit.render
+
+fn repeat_byte(mut out: std.bytes.Bytes, c: u8, n: u64) { for _ in 0..n { out.push_byte(c) } }
+
+fn scaled(n: u64, width: u64, peak: u64) -> u64 {
+    if n == 0 || peak <= width { return n }
+    1 + n * (width - 1) / peak
+}
+
+/// A non-interactive Git diffstat has 80 columns, including both margins and the separator.
+pub fn graph(d: bgit.DiffStat, mut out: std.bytes.Bytes) {
+    if d.files.len() == 0 { return }
+    let names: Vec<str> = []
+    let longest: u64 = 0
+    let peak: u64 = 0
+    let binary = false
+    for f in d.files {
+        let quoted = std.bytes.Bytes.new()
+        bgit.util.push_quoted(mut quoted, f.path)
+        let name = bgit.util.text(quoted)
+        longest = std.num.max(longest, bgit.util.columns(name))
+        peak = std.num.max(peak, f.added + f.deleted)
+        binary = binary || f.binary
+        names.push(name)
+    }
+    let digits = std.num.max(if binary { 3u64 } else { 1u64 }, "$peak".len())
+    let room = 74u64 - digits
+    let width = std.num.min(longest, std.num.max(room - std.num.min(peak, room), 50u64))
+    let bars = room - width
+    for i in 0..d.files.len() {
+        let f = d.files[i]
+        let name = names[i].clone()
+        if bgit.util.columns(name) > width {
+            let start = name.len() - (width - 3)
+            while !name.is_char_boundary(start) { start += 1 }
+            let slash = name.find_from("/", start) ?? start
+            name = "...${name[slash..]}"
+        }
+        out.push_str(" $name")
+        repeat_byte(mut out, ' ', width - std.num.min(width, bgit.util.columns(name)))
+        out.push_str(" | ")
+        if f.binary { out.push_str("Bin ${f.old_bytes} -> ${f.new_bytes} bytes\n"); continue }
+        if f.withheld is .Some(_) { out.push_str("?\n"); continue }
+        let n = f.added + f.deleted
+        repeat_byte(mut out, ' ', digits - "$n".len())
+        out.push_str("$n")
+        if n > 0 {
+            out.push_byte(' ')
+            let total = scaled(n, bars, peak)
+            let plus = scaled(f.added, bars, peak)
+            let minus = scaled(f.deleted, bars, peak)
+            if plus + minus > total && total > 1 {
+                if f.added >= f.deleted { plus = total - minus } else { minus = total - plus }
+            }
+            repeat_byte(mut out, '+', plus)
+            repeat_byte(mut out, '-', minus)
+        }
+        out.push_byte('\n')
+    }
+    out.push_str(" ${d.files.len()} ${if d.files.len() == 1 { "file" } else { "files" }} changed")
+    let zero = d.insertions == 0 && d.deletions == 0
+    if zero || d.insertions > 0 { out.push_str(", ${d.insertions} ${if d.insertions == 1 { "insertion" } else { "insertions" }}(+)") }
+    if zero || d.deletions > 0 { out.push_str(", ${d.deletions} ${if d.deletions == 1 { "deletion" } else { "deletions" }}(-)") }
+    out.push_byte('\n')
+}

@@ -282,6 +282,8 @@ fn link(r: Repo, mut p: Plan, path: str, commit: bgit.util.Oid) needs { std.sys.
 // ---- commit ------------------------------------------------------------------------------------------------------------------------
 
 pub struct CommitOptions {
+    pub expected_head: Option<str> = .None
+    pub expected_tree: Option<str> = .None
     /// None with `amend`: the old message stays. None in an unfinished merge: the message that `git merge` left counts.
     pub message: Option<str>
     /// The moment of the commit. The library has no clock.
@@ -317,6 +319,7 @@ pub struct Committed {
     /// What differs from the first parent.
     pub files: Vec<Filed>
     /// The hooks of the repository that `git commit` would have run. bgit never runs one.
+    pub trailers: Vec<str> = []
     pub hooks: Vec<str>
 }
 
@@ -387,6 +390,13 @@ fn recorded(mut r: Repo, o: CommitOptions) -> Committed needs { std.sys.Fs, Syst
     r.store.swaps = Map.new()
     let _ = r.store.scan()?
     let head = r.refs.head()?
+    // The index lock spans both comparisons. The ref transaction checks HEAD again at publication.
+    if o.expected_head is .Some(want) {
+        if std.text.ascii_lower_str(want) != (head.oid ?? bgit.util.zero()).hex() { fail bad_args("--expected-head does not match HEAD") }
+    }
+    if o.expected_tree is .Some(want) {
+        if std.text.ascii_lower_str(want) != bgit.record.index_tree(r.index)?.hex() { fail bad_args("--expected-tree does not match the staged tree") }
+    }
     let branch: Option<str> = .None
     if head.branch is .Some(full) { if !full.starts_with("refs/heads/") { fail unsupported("HEAD names $full, which is no branch") }; branch = .Some(full[11..].clone()) }
     let list = bgit.ident.settings(o.user, r.place, r.conf)?
@@ -436,7 +446,7 @@ fn recorded(mut r: Repo, o: CommitOptions) -> Committed needs { std.sys.Fs, Syst
         (oid, tree)
     } catch { GitError { code, message } => { w.abandon(); fail GitError { code, message } } }
     bgit.unfinished.clear(r.place.gitdir)
-    Committed { oid, tree, branch, parents, subject, author, files: [Filed { path: c.path.clone(), status: c.letter(), old: c.old.mode, new: c.new.mode } for c in list2], hooks: hooks(r, o, list) }
+    Committed { trailers: bgit.record.trailers(message), oid, tree, branch, parents, subject, author, files: [Filed { path: c.path.clone(), status: c.letter(), old: c.old.mode, new: c.new.mode } for c in list2], hooks: hooks(r, o, list) }
 }
 
 fn either<T: std.Clone>(a: Option<T>, b: Option<T>) -> Option<T> { if a is .Some(x) { .Some(x.clone()) } else { b.clone() } }

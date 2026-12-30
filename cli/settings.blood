@@ -41,7 +41,6 @@ fn user_and_system() -> (bgit.ident.User, SystemFile) needs { std.sys.Env, std.s
 
 /// Every setting that counts here, for a question that must not miss one: `odd` says which ones the question looks at.
 fn settled(r: bgit.Repo, what: str, odd: fn(str) -> bool) -> Vec<bgit.config.Entry> needs { std.sys.Env, std.sys.Fs } fails { bgit.GitError } {
-    parameters()?
     let (u, own) = user_and_system()?
     if own is .Guess { entries } { for e in entries { if odd(e.key) || including(e.key) { fail unsure(what) } } }
     let list = bgit.ident.settings(u, r.place, r.conf)?
@@ -230,11 +229,13 @@ fn source(a: Args) -> Source needs { std.sys.Env, std.sys.Fs } fails { bgit.GitE
     } else {
         let place: Option<bgit.repo.Place> = try { Option.Some(bgit.repo.find(here)?) } catch { bgit.GitError { code, message } => { if code != .NotFound { fail bgit.GitError { code, message } }; .None } }
         let outside = if place is .Some(p) { fenced_off(here, if p.top.len() > 0 { p.top } else { p.gitdir }) } else { true }
-        if a.has("--local") {
+        if a.has("--local") || a.has("--worktree") {
             if outside { fail bgit.not_found("--local can only be used inside a git repository") }
-            if place is .Some(p) { one = bgit.config.file("${p.common}/config")? }
+            if place is .Some(p) {
+                let per = a.has("--worktree") && bgit.config.load(p.gitdir, p.common)?.per_worktree
+                one = bgit.config.file(if per { "${p.gitdir}/config.worktree" } else { "${p.common}/config" })?
+            }
         } else {
-            parameters()?
             let (u, own) = user_and_system()?
             let nowhere = bgit.repo.Place { top: "", gitdir: "", common: "", root: "" }
             let list: Vec<bgit.config.Entry> = if outside { bgit.ident.settings(u, nowhere, bgit.config.plain())? }
@@ -255,8 +256,8 @@ fn picks(m: Option<regex.Matcher>, how: str, key: str, k: str) -> bool { if m is
 fn config(a: Args) -> Output needs { std.sys.Env, std.sys.Fs } fails { bgit.GitError } {
     lone()?
     if !(std.sys.Env.var("GIT_CONFIG") is .None) { fail bgit.unsupported("GIT_CONFIG is set, and bgit does not follow it") }
-    let scopes: Vec<str> = [f.clone() for f in ["--local", "--global", "--system"] if a.has(f)]
-    if scopes.len() > 1 { fail bgit.bad_args("--local, --global and --system exclude each other") }
+    let scopes: Vec<str> = [f.clone() for f in ["--worktree", "--local", "--global", "--system"] if a.has(f)]
+    if scopes.len() > 1 { fail bgit.bad_args("--worktree, --local, --global and --system exclude each other") }
     if a.has("--bool") && a.has("--int") { fail bgit.bad_args("--bool and --int exclude each other") }
     let asked: Vec<str> = [f.clone() for f in ["--get", "--get-all", "--get-regexp", "--list"] if a.has(f)]
     if asked.len() > 1 { fail bgit.bad_args("${asked[0]} and ${asked[1]} exclude each other") }

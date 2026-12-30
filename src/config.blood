@@ -1,5 +1,20 @@
 namespace bgit.config
 
+/// Git chooses the longest matching URL prefix. A tie keeps the first section.
+pub fn rewrite(entries: Vec<Entry>, url: str, push: bool) -> Option<str> {
+    let tail: str = if push { ".pushinsteadof" } else { ".insteadof" }
+    let best: Option<str> = .None
+    let size: u64 = 0
+    for e in entries {
+        if !e.key.starts_with("url.") || !e.key.ends_with(tail) || e.key.len() < 4 + tail.len() { continue }
+        if url.starts_with(e.value) && (best is .None || e.value.len() > size) {
+            size = e.value.len()
+            best = .Some("${e.key[4..e.key.len() - tail.len()]}${url[size..]}")
+        }
+    }
+    best
+}
+
 // The repository's own Git config. System and user config do not count: an answer depends on the repository alone. A setting
 // that would change an answer in a way that bgit does not follow is an error for the calls that it matters to.
 

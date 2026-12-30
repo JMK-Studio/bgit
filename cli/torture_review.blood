@@ -1,0 +1,195 @@
+namespace bgit.cli.torture
+
+// Each comparison checks both streams and the exit code, including empty and red answers.
+const REVIEW: str = r#"same() {
+    g=0; b=0
+    git "$@" >"$HOME/g" 2>"$HOME/ge" || g=$?
+    "$BGIT" "$@" >"$HOME/b" 2>"$HOME/be" || b=$?
+    if test "$g" != "$b" || ! cmp -s "$HOME/g" "$HOME/b" || ! cmp -s "$HOME/ge" "$HOME/be"; then
+        echo "mismatch $* git=$g bgit=$b" >&2
+        diff -u "$HOME/g" "$HOME/b" >&2 || :
+        diff -u "$HOME/ge" "$HOME/be" >&2 || :
+        exit 1
+    fi
+    echo ok
+}
+git init -q -b main w
+same rev-parse HEAD
+same -C w branch --show-current
+cd w
+mkdir d
+printf 'one\ntwo\n' >d/a
+echo first >b
+git add .
+git commit -qm base
+same show
+same -C d -C .. status --short
+same -C d -C .. log --oneline
+same -C d -C .. show -s --format=%H
+same -C d -C .. config --get core.bare
+same -C d -C .. merge-base HEAD HEAD
+same -C d -C .. branch --show-current
+same rev-parse --verify missing
+same rev-parse --short HEAD
+same show --stat
+same show --name-status HEAD
+same show --no-patch --format='%H %h %s %an %ae %ad %B'
+same -C d -C .. rev-parse --git-dir --git-common-dir --show-toplevel --show-prefix --is-inside-work-tree --is-bare-repository HEAD
+same rev-parse --abbrev-ref HEAD
+same rev-parse --verify --short=10 HEAD
+same rev-parse bad-ref
+same config --get missing.value
+git config extensions.worktreeConfig true
+git config --worktree x.a work
+same config --worktree --get x.a
+git config -f ../global x.a global
+git config x.a local
+(
+    export GIT_CONFIG_GLOBAL="$HOME/global" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=x.a GIT_CONFIG_VALUE_0=count
+    export GIT_CONFIG_PARAMETERS="'x.a'='last value' 'x.b=42' 'x.c'='on'"
+    same config --list
+    same config --get-all x.a
+    same config --get x.a
+    same config --bool x.c
+    same config --int x.b
+    same config --default fallback missing.key
+)
+git remote add origin https://example.invalid/team/p
+git config url.short:.insteadOf https://example.invalid/
+git config url.long:.insteadOf https://example.invalid/team/
+git config url.write:.pushInsteadOf https://example.invalid/
+same remote -v
+same remote get-url origin
+same remote get-url --push origin
+git config remote.origin.pushurl https://example.invalid/explicit
+same remote -v
+git update-ref refs/remotes/origin/main HEAD
+git branch --set-upstream-to=origin/main >/dev/null
+same rev-parse '@{upstream}' refs/heads/main
+printf 'one\nthree\nfour\n' >d/a
+echo second >> b
+git add .
+same diff --cached --stat
+same diff --check --cached
+git commit -qm change -m 'Reviewed-by: Reviewer <r@example.com>'
+same rev-parse HEAD HEAD~1
+same show
+same show --stat HEAD
+same show --numstat HEAD
+same show --name-status HEAD -- d
+same show --no-patch --format=%B
+same show HEAD:d/a
+same diff HEAD~1:d/a HEAD:d/a
+same diff --stat HEAD~1:d/a HEAD:d/a
+same -C d show HEAD:./a
+same log --oneline HEAD~1 HEAD -- d/a
+same log HEAD~1..HEAD -- d
+same log --format='%h %an %ad %s' HEAD~1...HEAD
+git branch side HEAD~1
+git worktree add -q ../side side
+echo other >../side/z
+git -C ../side add z
+git -C ../side commit -qm diverged
+same log --oneline side...HEAD
+same log --oneline HEAD...side
+same log --oneline HEAD side
+same log --oneline side...HEAD -- z
+same -C d log --oneline -- a
+same log --oneline d/a
+same show --stat -- d
+same -C d show --stat -- a
+same show --format= --name-only HEAD
+same show --format=%s --stat HEAD
+same show --format=%s --name-status HEAD
+same show --format=%s --numstat HEAD
+same log --oneline side HEAD
+"$BGIT" worktree list --json | grep -q '"count":2'
+echo '*.tmp' >.gitignore
+touch drop.tmp
+printf 'bad \n \tindent\n<<<<<<< ours\n=======\n>>>>>>> theirs\n\n' >>d/a
+same diff --check
+same diff --check HEAD
+same diff d/a
+same -C d diff --stat -- a
+same -C d status --short -- .
+"$BGIT" -C d -C .. add d/a
+same diff --staged --check
+same diff --cached HEAD~1 --stat
+head=$(git rev-parse HEAD)
+tree=$(git write-tree)
+"$BGIT" status --json >../manifest
+grep -q "\"index_tree\":\"$tree\"" ../manifest
+grep -q '"new_mode":"100644"' ../manifest
+grep -q '"ignored_count":1' ../manifest
+for pair in "--expected-head $tree" "--expected-tree $head"; do
+    c=0; "$BGIT" commit $pair -m wrong >../o 2>../e || c=$?
+    test "$c" = 2 && test ! -s ../o && test ! -e .git/index.lock || exit 1
+    test "$head" = "$(git rev-parse HEAD)"
+    test "$tree" = "$(git write-tree)"
+done
+"$BGIT" -C d -C .. commit --expected-head "$head" --expected-tree "$tree" -m review -m 'Reviewed-by: R' --json >../receipt
+grep -q "\"commit\":\"$(git rev-parse HEAD)\"" ../receipt
+grep -q "\"short_sha\":\"$(git rev-parse --short HEAD)\"" ../receipt
+grep -q '"trailers":\["Reviewed-by: R"\]' ../receipt
+grep -q '"hooks_run":false' ../receipt
+test "$tree" = "$(git rev-parse 'HEAD^{tree}')"
+git fsck --full --strict >/dev/null
+for opt in --stat --numstat --name-only --name-status --check; do
+    same diff "$opt" HEAD~1 HEAD
+    same diff "$opt" HEAD~1..HEAD -- d
+    same diff "$opt" side...HEAD
+done
+printf 'a\000b' >bin
+: >empty
+i=0
+while test "$i" -lt 100; do echo a >>long; i=$((i + 1)); done
+rows() { i=0; while test "$i" -lt "$1"; do echo "$2"; i=$((i + 1)); done; }
+for n in 1 2 3 4 5 7 11 13 17; do rows "$n" old >"mixed$n"; done
+git add bin empty long mixed*
+same diff --cached --stat
+same diff --cached --numstat
+git commit -qm binary
+same show --stat
+same show --no-patch --format='%H %an %ae %ad %B'
+printf 'one\ntwo\nthree\n' >long
+printf 'a\n \tz \n\n' >empty
+for n in 1 2 3 4 5 7 11 13 17; do rows "$n" new >"mixed$n"; done
+same diff --stat
+for n in 1 2 3 4 5 7 11 13 17; do rows "$((18 - n))" new >"mixed$n"; done
+same diff --stat
+same diff --check
+same diff --numstat
+same diff --name-status
+same diff --name-only
+git add long empty mixed*
+git commit -qm shorter
+same show --stat
+same show --format=%s
+same log --format=%B -2
+git branch b
+same diff b --
+same diff -- b
+same log --oneline b --
+same log --oneline -- b
+same show b --
+same show -- b
+same log -- nosuch
+same diff -- nosuch
+same diff --stat HEAD -- nosuch
+same show -- nosuch
+same log HEAD:d/a
+same -C d diff HEAD~3:./a HEAD:./a
+git checkout -q --detach
+same branch --show-current
+"$BGIT" commit --help | grep -q -- --expected-tree
+"$BGIT" remote nonsense 2>../err && exit 1
+grep -q 'Try: bgit remote --help' ../err
+"$BGIT" worktree add 2>../err && exit 1
+grep -q 'Try: bsap list .' ../err
+echo finished"#
+
+fn review_workflow(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Process } fails { bgit.cli.lab.Broken } {
+    let (code, out, err) = bgit.cli.lab.shell(l, REVIEW, [])?
+    need(code == 0 && out.ends_with("finished\n"), "review after ${out.lines().len()} comparisons: $err")?
+    "${out.lines().len() - 1} comparisons with Git plus manifest, stale review, receipt, linked checkout and recovery checks"
+}

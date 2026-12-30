@@ -520,12 +520,19 @@ fn expand(mut g: Graph, mut s: bgit.odb.Store, mut p: Paths, mut q: Queue, i: u3
 
 /// The first `most` commits of `git log <tip>` or `git log <base>..<tip>`, with or without literal paths.
 pub fn Graph.log(mut g: Graph, mut s: bgit.odb.Store, tip: bgit.util.Oid, base: Option<bgit.util.Oid>, paths: Vec<str>, most: u64) -> Vec<bgit.util.Oid> needs { std.sys.Fs } fails { bgit.GitError } {
+    let exclude: Vec<bgit.util.Oid> = []
+    if base is .Some(b) { exclude.push(b) }
+    g.walk(mut s, tip, .None, exclude, paths, most)?
+}
+
+pub fn Graph.walk(mut g: Graph, mut s: bgit.odb.Store, tip: bgit.util.Oid, second: Option<bgit.util.Oid>, exclude: Vec<bgit.util.Oid>, paths: Vec<str>, most: u64) -> Vec<bgit.util.Oid> needs { std.sys.Fs } fails { bgit.GitError } {
     g.fresh()
     let out: Vec<bgit.util.Oid> = []
     let p = Paths { list: paths.clone(), at: Map.new() }
     let q = queue(DULL)
     let top = g.at(mut s, tip)?
-    let .Some(b) = base else {
+    if second is .Some(other) { let more = g.at(mut s, other)?; enqueue(mut g, mut q, more) }
+    if exclude.len() == 0 {
         enqueue(mut g, mut q, top)
         while q.heap.len() > 0 && out.len() < most {
             let i = pop(mut g, mut q)
@@ -534,11 +541,13 @@ pub fn Graph.log(mut g: Graph, mut s: bgit.odb.Store, tip: bgit.util.Oid, base: 
         }
         return out
     }
-    if b == tip { return out }
-    let low = g.at(mut s, b)?
-    g.nodes[low.to_u64()].flags |= DULL | BOTTOM
-    dull_parents(mut g, mut q, low)
-    enqueue(mut g, mut q, low)
+    for b in exclude {
+        if b == tip && second is .None { return out }
+        let low = g.at(mut s, b)?
+        g.nodes[low.to_u64()].flags |= DULL | BOTTOM
+        dull_parents(mut g, mut q, low)
+        enqueue(mut g, mut q, low)
+    }
     enqueue(mut g, mut q, top)
     // limit_list: go on past the base for a while, as dates can lie.
     let found: Vec<u32> = []

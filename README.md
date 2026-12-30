@@ -1,8 +1,8 @@
-# bgit
+# bgit 2.7.0
 
 Git repositories read and written in process: a library, a command line, and the base for a `.bext` extension. Pure Blood
 `0.0.28`. Use it instead of `git` for `init`, `status`, `add`, `commit`, `log`, `show`, `diff`, `blame`, `refs`, `rev-parse`, `merge-base`
-and `merge-tree`, and for reading with `config`, `remote`, `ls-files`, `for-each-ref` and `symbolic-ref`. It never starts `git`, a hook, a filter or any other program, it cannot push, and the library asks for one capability: `.Fs`.
+and `merge-tree`, and for reading with `config`, `remote`, `ls-files`, `for-each-ref` and `symbolic-ref`. It never starts `git`, a hook, a filter or any other program, it cannot push, and the library declares `.Fs` and `.Scheduler`. Only the CLI links telemetry.
 
 ```sh
 blood build --release -o ./bgit
@@ -20,7 +20,10 @@ blood build --release -o ./bgit
 
 ## Commands
 
-Every command takes `-C <dir>`, `--json`, `--no-fence` and `--help`. Paths stand behind `--`; `add` also takes them without it.
+Every command takes `-C <dir>`, `--json`, `--no-fence` and `--help`. Each relative `-C` starts in the preceding directory. An absolute directory resets the base. An empty value leaves it unchanged.
+Use `--` before paths. `diff`, `show` and `log` also recognize unambiguous checkout names without it.
+For a file and a branch both named `topic`, use `diff -- topic` for the file and `diff topic --` for the revision.
+Path filters start in the selected directory. A revision followed by a colon uses a root-relative path unless it begins with `./` or `../`.
 
 Set `BGIT_LOCK_FENCE=1` in the environment to disable `--no-fence` for every CLI command. The flag then returns
 `refused` (exit 3) before bgit opens a repository or reads a commit message. With the variable unset or set to
@@ -31,43 +34,50 @@ Set `BGIT_LOCK_FENCE=1` in the environment to disable `--no-fence` for every CLI
 | `init [-b <branch>] [--bare] [-q] [-c <name>=<value>] [<directory>]` | `git init` |
 | `status [-s\|--short\|--porcelain[=v1]] [-b\|--branch] [-z] [--no-renames] [-uno\|-unormal\|-uall] [--ignore-submodules[=all]]` | `git status --porcelain --branch` by default, or the requested format |
 | `add <path>... \| -A \| -u` `[-f] [-n] [-v]` | `git add` |
-| `commit -m <message> \| -F <file> [--amend] [--no-edit] [--allow-empty] [--author <who>] [--date <when>] [-q]` | `git commit --no-verify`, also to finish a merge; no other hook runs either |
-| `log [--oneline] [-<n>\|-n <count>\|--limit <count>] [<rev>\|<base>..<tip>]` | id, date, author and subject, or short id and subject with `--oneline` |
-| `show <rev>`, `show <rev>:<path>` | `git show`; a merge is compared with its first parent |
-| `diff [--cached] [<rev>\|<a> <b>\|<a>..<b>\|<a>...<b>]` | `git diff --no-renames --full-index` |
-| `diff-stat` or `diff --stat` (same arguments as `diff`) | `git diff --no-renames --numstat` |
+| `commit -m <message> \| -F <file> [--expected-head <sha>] [--expected-tree <sha>] [--amend] [--no-edit] [--allow-empty] [--author <who>] [--date <when>] [-q]` | `git commit --no-verify`, also to finish a merge; no other hook runs either |
+| `log [--oneline] [--format=<fmt>] [-<n>\|-n <count>\|--limit <count>] [<rev>\|<a> <b>\|<a>..<b>\|<a>...<b>]` | Git medium, short id and subject, or formatted commits |
+| `show [--stat\|--numstat\|--name-status\|--name-only\|--no-patch] [--format=<fmt>] [<rev>]`, `show <rev>:<path>` | `git show`; a merge is compared with its first parent |
+| `diff [--cached] [<rev>\|<a> <b>\|<a>..<b>\|<a>...<b>]` | `git diff --no-renames` |
+| `diff-stat` or `diff --numstat` (same arguments as `diff`) | `git diff --no-renames --numstat` |
 | `diff --name-only` (same arguments as `diff`) | `git diff --no-renames --name-only` |
-| `changed-files` (as `diff`) | `git diff --no-renames --name-status` |
+| `diff --name-status` or `changed-files` (as `diff`) | `git diff --no-renames --name-status` |
+| `diff --stat` | Git's graph and totals for a non-interactive 80-column display |
+| `diff --check` | added-line whitespace and conflict markers, exit 2 for issues |
+| `branch --show-current` | the branch, even before a commit, or no output for detached HEAD |
+| `worktree list --json` | main checkout first, then linked checkouts in path order |
 | `refs [<folder>]` | `git show-ref` |
 | `rev-parse [<flag>...] [<rev>...]` | `git rev-parse`, for the flags and revisions below |
 | `merge-base [--all \| --is-ancestor] <a> <b>` | `git merge-base` |
 | `blame [-L <start>,<end>] [<rev>] [--] <file>` | `git blame` |
-| `config [--local\|--global\|--system] [--bool\|--int] [--default <value>] [-z] [--get] <name>`, `--get-all <name>`, `--get-regexp <pattern>`, `--list` | `git config`, reading only |
+| `config [--worktree\|--local\|--global\|--system] [--bool\|--int] [--default <value>] [-z] [--get] <name>`, `--get-all <name>`, `--get-regexp <pattern>`, `--list` | `git config`, reading only |
 | `ls-files [-z] [--cached] [--error-unmatch] [--] [<path>...]` | `git ls-files` |
 | `for-each-ref [--format=<format>] [--count=<n>] [--sort=refname\|-refname] [<pattern>...]` | `git for-each-ref` |
 | `remote [-v]`, `remote get-url [--push] <name>` | `git remote` |
 | `symbolic-ref [--short] [-q] <name>` | `git symbolic-ref`, reading only |
 | `merge-tree [--allow-unrelated-histories] [<base>] <ours> <theirs>` | `git merge-tree --write-tree -X no-renames`: the tree, then a kind and a path for each conflict |
-| `torture-check [--all] [--only <n>] [--seed <n>] [--rounds <n>]` | the 33 checks below |
+| `torture-check [--all] [--only <n>] [--seed <n>] [--rounds <n>]` | the 34 checks below |
 | `call <function> <json>` | what a `.bext` extension answers |
 
 `log -5`, `log -n 5`, `log --limit 5` and `log --limit=5` each show up to five commits. The default is 50.
-Give the count once. Missing, invalid or repeated counts exit 2. `diff --stat` and `diff-stat` share text and JSON output.
-Use `diff --name-only` for paths alone. Its JSON keeps the status fields of `changed-files`. Choose either `--stat` or
-`--name-only`. The `--oneline` option also keeps the full JSON.
+Give the count once. Missing, invalid or repeated counts exit 2. `diff --stat` and `diff --numstat` share the JSON counts of `diff-stat`.
+Choose one diff output mode. `--cached` and `--staged` compare the index with a revision, defaulting to HEAD.
+`diff a...b` starts at a merge base. `log a...b` shows commits unique to either side. `log a b` walks both histories.
+`diff a:file b:file` compares the same path in two commits. `diff` and `show` accept `--full-index` for full patch ids.
+For `show` and `log`, formats include `%H`, `%h`, `%an`, `%ae`, `%ad`, `%aI`, `%at`, `%P`, `%s`, `%B`, `%n`, `%x09` and `%%`.
+`show -s` omits the patch. `--oneline` keeps the full log JSON.
 
 Bare `bgit status` includes the branch. With `--porcelain`, `--porcelain=v1`, `--short`, `-s` or `-z`, add `-b` or `--branch`
 for the `##` line. Porcelain and NUL output use paths from the repository root. Short text uses paths from the current folder
-unless `status.relativePaths=false`. For short output on a terminal or with `color.status`, `color.ui` or `status.branch`,
-bgit exits 4 so Git can apply its display rules. When `status.aheadBehind` is set, `-s -b` also exits 4 with empty stdout.
+unless `status.relativePaths=false`. Short status supports default terminal colors and disabled color. Forced color and `status.branch`
+require Git (exit 4). When `status.aheadBehind` is set, `-s -b` also exits 4 with empty stdout.
 For example, Git can show `[different]` instead of a count. This setting has no effect on `--porcelain -b` or `-s -z -b`.
-Short text also leaves changed submodules to Git. Explicit formats
-leave path selections from subfolders to Git. JSON keeps branch information and root-relative paths.
+Short text also leaves changed submodules to Git.
+JSON keeps branch information and root-relative paths, with separate staged additions and deletions.
 With both staged deletions and additions, bgit exits 4 before printing text so Git can detect renames.
 Use `--no-renames` to see separate deletions and additions. Configured copy detection also needs Git unless
 `--no-renames` is set. Porcelain versions other than v1 exit 2.
 
-When a revision names an existing path, the error shows how to use `--`, as in `bgit diff -- a/b/f`.
+An empty `diff`, `log` or `show` path filter result is successful. A missing file specified as `show HEAD:file` is an error.
 For commands that bgit does not have, such as `stash`, the error points to Git.
 
 On macOS with `core.precomposeunicode`, status composes supported Latin letters, voiced and semi-voiced kana and modern
@@ -80,12 +90,36 @@ Exit codes: 0 done; 1 no (conflicts, no merge base, a failed check); 2 a bad fla
 not exist; 3 refused (the fence, nothing staged, paths in dispute, ignored files); 4 no answer (`index.lock` is held, a broken
 repository, a setting that bgit does not follow). `rev-parse` and `symbolic-ref` also end with 128 where Git does.
 
-A flag that a command does not have, a flag that stands twice and a path that names nothing are errors with exit code 2. The
-message names the word and shows a command that works. Only `-m` and the `-c` of `init` may repeat: each `-m` is a paragraph, as in Git. `-F` stands once.
+Unknown flags and repeated single-use options exit 2. The
+message names the word and shows a command that works. `-C`, `-m`, `init -c` and `rev-parse --git-path` may repeat. Each `-m` adds a paragraph. `-F` stands once.
 
 To make, list or remove worktrees, use `bsap`: `bsap create <repo> <dest> --branch <name>`,
 `bsap list <repo>`, `bsap remove <worktree>`. bgit works inside the worktrees that `bsap` or `git worktree` made. Push, fetch,
-checkout, branch, merge and rebase are Git's.
+checkout, branch changes, merge and rebase are Git's.
+
+### Review and commit
+
+Run `bgit status --json` once. The existing `branch`, `head`, `upstream` (including ahead and behind), `clean`, `entries` and `count` fields stay available.
+`head_tree` identifies the committed tree. `index_id` is the index file checksum or null when absent or disabled.
+`index_tree` is the tree that Git would write for the full index, or null during conflicts. Computing it writes no objects.
+`staged` lists paths with status and six-digit `old_mode` and `new_mode`. A missing side has mode `000000`.
+`withheld` and `withheld_count` describe displayed paths blocked by the name fence.
+`ignored_count` counts ignored entries encountered during untracked discovery. A skipped directory counts once. Use `-uall` to descend into untracked folders.
+A path filter narrows the lists. Review without filters before approving a whole tree.
+
+```sh
+bgit commit --expected-head "$reviewed_head" --expected-tree "$reviewed_index_tree" -m "Fix the parser" --json
+```
+
+Supply full ids from that review. For unborn HEAD use 40 zeros. Both checks run under the index lock before object writes.
+A mismatch exits 2 and leaves refs and index unchanged. The ref transaction checks HEAD again before publication.
+The receipt includes the full `commit`, seven-character `short_sha`, `tree`, `parents`, `author` and final colon-delimited `trailers` in order.
+Amend preserves the original author and date unless overridden. Hooks never run. Check `hooks_run` and `hooks_skipped`.
+
+`worktree list --json` returns `count` and `worktrees` with `path`, `head`, full `branch` or null, and `bare`.
+`log --json` keeps `tip`, `base`, `commits`, `count` and `truncated`. Patch JSON keeps `encoding`, `content` and `withheld`.
+`diff --check --json` reports `clean` and `diagnostics`. Commit JSON from `show` keeps `sha`, `tree`, `parents`, identities, dates, subject, message and `diff`.
+Stat and name modes add `stat` or `changes` to that object.
 
 ### `init`
 
@@ -140,15 +174,15 @@ These print what Git prints, byte for byte, and never write. **Exit code 2 or 4 
 write (`config a.b c`, `remote add`, `symbolic-ref HEAD <ref>`), a flag, a field or a pattern that bgit does not read ends like this.
 `GIT_CEILING_DIRECTORIES` counts. With `GIT_DIR` and its like there is no answer (exit code 4).
 
-- `config` reads the files of the system and the user with their includes, the repository's, `config.worktree` and `GIT_CONFIG_COUNT`;
-  `--local`, `--global` and `--system` read one file without includes. Nobody set it: exit code 1. It works outside a repository.
+- `config` reads the files of the system and the user with their includes, the repository's, `config.worktree` then `GIT_CONFIG_COUNT` with indexed keys and values, then Git-quoted `GIT_CONFIG_PARAMETERS`.
+  `--worktree`, `--local`, `--global` and `--system` read one file without includes. Nobody set it: exit code 1. It works outside a repository.
   `includeIf` works with `gitdir`, `gitdir/i` and `onbranch`; another condition gives exit code 4. `--get-regexp` takes letters,
   digits, `. * + ? ^ $ | ( ) [ ]` and escaped signs.
 - **Git knows since its build where the system's file is; bgit does not.** On macOS, and on Linux with a second Git in `/usr/local` or
   Homebrew, bgit looks at the usual places. When one of these files could change the answer, it ends with exit code 4.
   `GIT_CONFIG_SYSTEM` or `GIT_CONFIG_NOSYSTEM` settles it.
-- `remote -v` and `remote get-url` leave the answer to Git (exit code 2) when `url.<base>.insteadOf` or `pushInsteadOf` is set anywhere,
-  for a remote without a URL, and for a partial clone.
+- `remote -v` and `remote get-url` use the longest matching `insteadOf` and `pushInsteadOf` prefixes. An explicit push URL overrides `pushInsteadOf`.
+  `config --get` still returns the stored value. Missing URLs and partial clone listings can require Git.
 - `ls-files` starts at the folder of `-C`: it lists what is below, and takes and prints paths relative to it. With `--error-unmatch`, a
   path that names nothing gives exit code 1. There is no pathspec magic (`:/a`). `core.quotePath` counts.
 - `for-each-ref --format` knows `%(refname)`, `%(refname:short)`, `%(objectname)`, `%(objectname:short)`, `%(objecttype)` and
@@ -208,7 +242,7 @@ fails, nothing is staged and no object stays behind.
   type and ID. A missing, damaged or non-blob object stops the commit with exit code 4. Submodule entries point to commits
   in other repositories and are exempt.
 
-JSON: `{"commit","tree","branch","parent","parents":[],"files_staged","author","subject","hooks_run":false,"hooks_skipped":[],"elapsed_us"}`. `parent` is the first of `parents`.
+JSON: `{"commit","short_sha","trailers":[],"tree","branch","parent","parents":[],"files_staged","author","subject","hooks_run":false,"hooks_skipped":[],"elapsed_us"}`. `parent` is the first of `parents`.
 
 #### Finish a merge
 
@@ -262,15 +296,15 @@ Package {
     name: "app"
     version: "0.1.0"
     entry: "app.main"
-    caps: [.Fs, .Stdio]
+    caps: [.Fs, .Scheduler, .Stdio]
     deps: [
         Dep {
             name: "bgit"
             source: .Git { url: "https://github.com/vilmerfrost/bgit.git", rev: "<40-digit commit>" }
-            caps: [.Fs]
+            caps: [.Fs, .Scheduler]
         }
     ]
-    grants: [Grant { via: ["bgit", "bsafe"], caps: [.Fs] }]
+    grants: [Grant { source: .Git { url: "https://github.com/vilmerfrost/bsafe.git" }, via: ["bgit", "bsafe"], caps: [.Fs] }]
 }
 ```
 
@@ -319,16 +353,19 @@ All functions say `needs { std.sys.Fs } fails { bgit.GitError }`, unless a line 
 | `r.object(rev) -> Option<Found>`, `r.short_id(oid, least) -> str` | any object as `rev-parse` names it, a tag by its own id; its first digits |
 | `r.log_ids(log) -> Vec<str>` | unique short ids in log order, using the store opened by `r.log` |
 | `r.ref_names(name) -> Vec<str>`, `r.short_ref(full, strict) -> str`, `r.whereabouts(path) -> Where` | full and short ref names; where a folder lies in the repository |
-| `r.log(LogOptions { tip, base, paths, limit }) -> Log` | commits, the newest first |
+| `r.log(LogOptions { tip, base, second, symmetric, paths, limit }) -> Log` | commits, the newest first |
 | `r.merge_bases(a, b) -> Vec<Oid>`, `r.merge_base(a, b) -> Option<Oid>`, `r.ahead_behind(a, b) -> (u64, u64)` | common ancestors and distances |
 | `r.merge_tree(ours, theirs) -> Merge`, `r.merge_tree_over(base, ours, theirs) -> Merge` | the merged tree, its conflicts, the files that merged; `Merge.is_clean()` |
 | `r.merge_tree_unrelated(ours, theirs) -> Merge` | as `merge_tree`, also for commits without a common ancestor, which `merge_tree` refuses |
 | `r.file_in(tree, path) -> Option<File>` | a file of any tree, also of the last merge |
+| `r.current_branch()`, `r.worktrees()` | current branch and checkout records |
+| `r.show_paths(rev, paths, include_patch)`, `r.commit_text(oid)`, `render.pretty` | selected commit, raw message and formatting |
 | `r.show(rev) -> Shown`, `r.show_file(rev, path) -> File` | a commit with its patch; a file |
 | `r.diff(range, paths) -> Diff`, `r.diff_stat(range, paths) -> DiffStat`, `r.changed_files(range, paths) -> Vec<Changed>` | patch text; counts; names |
-| `Range`: `.Checkout`, `.Staged`, `.Since { rev }`, `.Between { from, to }`, `.Fork { from, to }` | the two sides |
-| `r.status(StatusOptions { paths, untracked, submodules }) -> Status` | branch, upstream, changes, untracked files, separate additions and deletions. `Status.is_clean()` |
-| `render.status_lines(s, StatusFormat { branch, nul, open }, mut out)` | optional header, NUL termination and unescaped non-ASCII bytes. `status_text` and `status_nul` keep the header |
+| `r.diff_check(range, paths)`, `r.patch_for(range, paths, short)`, `render.graph` | diagnostics, optional short patch ids and visual stats |
+| `Range`: `.Checkout`, `.Staged`, `.Cached { rev }`, `.Single { rev }`, `.Since { rev }`, `.Between { from, to }`, `.Fork { from, to }` | the two sides |
+| `r.status(StatusOptions { paths, untracked, submodules, manifest }) -> Status` | branch, upstream, changes, untracked files, separate additions and deletions. Set `manifest: true` for staged modes, tree and withheld paths. `Status.is_clean()` |
+| `render.status_lines(s, StatusFormat { branch, nul, open, color }, mut out)` | optional header, NUL termination and unescaped non-ASCII bytes. `status_text` and `status_nul` keep the header |
 | `r.look_ahead()` | look at a large checkout from many threads for the next question; changes no answer. Also needs `std.tasks.Tasks` |
 | `r.blame(BlameOptions { path, rev, lines }) -> Blame` | `pieces` of lines with their commit, path and line there; the `commits`; the text. `r.unique_ids(oids, least)` gives short ids |
 | `r.is_ancestor(old, new) -> bool`, `r.symref(name) -> Symref` | whether one commit leads to another; what a symbolic ref names |
@@ -337,7 +374,7 @@ All functions say `needs { std.sys.Fs } fails { bgit.GitError }`, unless a line 
 | `bgit.config.file(path) -> Option<Vec<Entry>>` | the settings of one file of Git's configuration |
 | `r.absent(path, revs) -> bool` | whether no file or folder of this name is in the checkout, the index, `HEAD` or `revs` |
 | `r.add(AddOptions { paths, all, update, force, dry_run, user }) -> Added` | stage files; `files` that changed, `withheld` ones with the reason. Also needs `bgit.System` |
-| `r.commit(CommitOptions { message, now, amend, allow_empty, author, env_author, committer, user, unsigned, no_edit }) -> Committed` | commit the index, or finish a merge; `oid`, `tree`, `branch`, `parents`, `files`, and the `hooks` that did not run. Also needs `bgit.System` |
+| `r.commit(CommitOptions { expected_head, expected_tree, message, now, amend, allow_empty, author, env_author, committer, user, unsigned, no_edit }) -> Committed` | commit the index, or finish a merge; `oid`, `tree`, `branch`, `parents`, `files`, and the `hooks` that did not run. Also needs `bgit.System` |
 | `r.ref_loads() -> u64` | how often `packed-refs` was read (needs and fails nothing) |
 | `bgit.render.*_text`, `bgit.render.*_json` | every answer as text and as JSON (they need nothing) |
 
@@ -395,6 +432,7 @@ does that; it writes a new file and renames it. Loose objects and packs may have
 
 ## Where it differs from Git
 
+- `diff --check` uses default whitespace rules and seven-character conflict markers. Custom whitespace settings and marker lengths are outside this comparison.
 - **No rename detection, except in `blame`.** Use `status --no-renames` to list both paths. `merge-tree` matches `-X no-renames` and misses a move when
   both sides moved a file.
 - **The library reads repository settings by default.** `settings` adds the
@@ -482,7 +520,7 @@ In an open `Repo`, on the fixtures of the checks: `log` of 50 commits among 50,0
 
 `bgit.bridge.MANIFEST` and `bgit.bridge.call(name, args, options) -> Bytes` are everything except the C entry points. `args` is a JSON
 list with the path of the repository first. They only read. This library exports no symbol, so the extension is a small
-package of its own, with the dependency and the grant as above, `caps: [.Fs]` and `ffi: Ffi { symbols: ["bext_*"] }`:
+package of its own, with the dependency and the grant as above, `caps: [.Fs, .Scheduler]` and `ffi: Ffi { symbols: ["bext_*"] }`:
 
 ```blood
 namespace bext_bgit
@@ -523,7 +561,7 @@ blood build . --release --emit cdylib --rt-prefix bext_bgit -o bext_bgit.bext.dy
 Its functions are `status`, `log`, `refs`, `show`, `show_file`, `diff`, `diff_stat`, `changed_files`, `merge_base` and `merge_tree`.
 `bgit call log '[".","HEAD",5]'` shows an answer without an extension.
 
-## The 33 checks
+## The 34 checks
 
 `bgit torture-check --all` makes its fixtures with stock `git` in the folder for temporary files, and asks stock `git` for the
 right answers. Use a new Git for these comparisons: 2.98.0 on macOS and 2.55.0 and 2.56.1 on Linux pass. Git 2.43.0 prints UTC dates differently,
@@ -565,6 +603,7 @@ No check fails for being slow. A child that hangs for two minutes is stopped.
 | 31 | A checkout of 3,780 files, looked at by many threads, in random states: status and diffs as Git's |
 | 32 | `blame` on random histories with renames, merges and edits that are not committed: Git's text, commits and source lines; secrets are refused. Configured mailmaps and unborn bare HEAD |
 | 33 | A pack cut in place under an open repository: a clean error, and right answers once it is whole again |
+| 34 | Review ids, stale commits, receipts, stacked folders, branch and worktree discovery, configuration, URLs, history, diff formats, whitespace and help |
 
 `--seed` and `--rounds` make checks 11, 17, 25, 31 and 32 fuzzers. The run always removes its folders, also after a failure; the line of a failed
 check says what differed, and `--only` with the same seed makes the case again. Only a run that is killed leaves its

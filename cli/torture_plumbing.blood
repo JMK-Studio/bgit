@@ -180,7 +180,7 @@ fn plumbing(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Process } f
         need(got == code && out == "" && wrong.starts_with("bgit: "), "`$line` ends with $got, not $code: $out$wrong")?
         refused += 1
     }
-    for (env, code) in [("GIT_DIR=x", "4"), ("GIT_TEMPLATE_DIR=t", "4"), ("GIT_DEFAULT_HASH=sha256", "4"), ("GIT_CONFIG_GLOBAL=template", "4"), ("GIT_CONFIG_PARAMETERS='a.b=c'", "4")] {
+    for (env, code) in [("GIT_DIR=x", "4"), ("GIT_TEMPLATE_DIR=t", "4"), ("GIT_DEFAULT_HASH=sha256", "4"), ("GIT_CONFIG_GLOBAL=template", "4"), ("GIT_CONFIG_PARAMETERS='init.templateDir=/t'", "4")] {
         let got = bgit.cli.lab.sh(l, "cd r; c=0; env \"$$1\" \"$$BGIT\" init x > /dev/null 2>&1 || c=$$?; echo $$c", [env.clone()])?.trim().clone()
         need(got == code, "init with $env ends with $got")?
         refused += 1
@@ -189,6 +189,8 @@ fn plumbing(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Process } f
     need(locked == "3\n3\n", "with BGIT_LOCK_FENCE=1, --no-fence ends with $locked")?
     let after = bgit.cli.lab.sums(l, "r")?
     if before != after { fail bgit.cli.lab.broken("a refused init changed something: ${bgit.cli.lab.unlike(before, after)}") }
+    let chosen = bgit.cli.lab.sh(l, r#"GIT_CONFIG_PARAMETERS="'init.defaultBranch=custom'" "$BGIT" init -q custom; git -C custom branch --show-current"#, [])?
+    need(chosen == "custom\n", "init lost a quoted default branch")?
     let (busy, _, why) = bgit.cli.lab.tool(l, "r", ["init", "held"])?
     need(busy == 4 && why.contains("HEAD.lock exists"), "init with a held HEAD.lock ends with $busy: $why")?
     "$asked lines of rev-parse in 18 folders, $made calls of init with every file and mode, as git; $left forms left to git; 40 at once; $refused refusals that change nothing"

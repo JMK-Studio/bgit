@@ -5,7 +5,7 @@ namespace bgit.patch
 const CONTEXT: u64 = 3
 
 /// One side of a file: its mode (0: no such file), the id of its content, and the content.
-pub struct Side { pub mode: u32, pub oid: bgit.util.Oid, pub data: std.bytes.Bytes }
+pub struct Side { pub short: str = "", pub mode: u32, pub oid: bgit.util.Oid, pub data: std.bytes.Bytes }
 
 fn octal(mode: u32) -> str {
     if mode == bgit.tree.EXEC { "100755" } else if mode == bgit.tree.LINK { "120000" } else if mode == bgit.tree.GITLINK { "160000" } else { "100644" }
@@ -94,9 +94,9 @@ fn header(mut out: std.bytes.Bytes, path: str, old: Side, new: Side) {
     else if old.mode != new.mode { out.push_str("old mode ${octal(old.mode)}\nnew mode ${octal(new.mode)}\n") }
     if old.oid == new.oid { return }
     out.push_str("index ")
-    old.oid.push_hex(mut out)
+    if old.short == "" { old.oid.push_hex(mut out) } else { out.push_str(old.short) }
     out.push_str("..")
-    new.oid.push_hex(mut out)
+    if new.short == "" { new.oid.push_hex(mut out) } else { out.push_str(new.short) }
     if old.mode == new.mode { out.push_str(" ${octal(old.mode)}") }
     out.push_byte('\n')
 }
@@ -111,7 +111,7 @@ fn name_line(mut out: std.bytes.Bytes, sign: str, lead: str, path: str, there: b
 pub fn file(mut out: std.bytes.Bytes, path: str, old: Side, new: Side, binary: Option<bool>, algorithm: bgit.xdiff.Algorithm) {
     if old.mode != 0 && new.mode != 0 && old.mode & 61440 != new.mode & 61440 {
         // Another type of file: Git shows the old one deleted and the new one added.
-        let none = Side { mode: 0, oid: bgit.util.zero(), data: std.bytes.Bytes.new() }
+        let none = Side { short: if old.short == "" { "" } else { "0000000" }, mode: 0, oid: bgit.util.zero(), data: std.bytes.Bytes.new() }
         file(mut out, path, old, none, binary, algorithm)
         file(mut out, path, none, new, binary, algorithm)
         return

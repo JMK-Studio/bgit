@@ -1,0 +1,66 @@
+namespace bgit
+
+/// Git checks only inserted lines. A withheld change cannot give a clean result.
+pub fn Repo.diff_check(mut r: Repo, g: Range, paths: Vec<str>) -> std.bytes.Bytes needs { std.sys.Fs } fails { GitError } {
+    begin(mut r)?
+    let t = whole_view(mut r)?
+    let spec = bgit.spec.from_paths(paths)?
+    let out = std.bytes.Bytes.new()
+    for c in changes(mut r, mut t, g, spec)? {
+        if c.new.mode == 0 { continue }
+        match sides(mut r, mut t, c)? {
+            .Err(why) => fail refused("cannot check ${c.path}: $why")
+            .Ok(both) => {
+                let binary = t.attrs.of(t.conf, c.path)?.binary
+                if dark_side(both.0, binary) || dark_side(both.1, binary) { continue }
+                check_added(c.path, both.0.data, both.1.data, algorithm(r), mut out)
+            }
+        }
+    }
+    out
+}
+
+fn blank_tail(b: [u8], at: Vec<u64>) -> u64 {
+    let n = at.len() - 1
+    while n > 0 && bgit.util.trim(b[at[n - 1]..at[n]]).len() == 0 { n -= 1 }
+    at.len() - 1 - n
+}
+
+fn marker(line: [u8]) -> bool {
+    if line.len() < 7 || !(line[0] == '<' || line[0] == '>' || line[0] == '=' || line[0] == '|') { return false }
+    for i in 1u64..7 { if line[i] != line[0] { return false } }
+    line.len() == 7 || bgit.util.is_space(line[7])
+}
+
+fn check_added(path: str, a: [u8], b: [u8], algorithm: bgit.xdiff.Algorithm, mut out: std.bytes.Bytes) {
+    let x = bgit.xdiff.starts(a)
+    let y = bgit.xdiff.starts(b)
+    for h in bgit.xdiff.between(a, b, x, y, algorithm) {
+        for i in h.i2..h.i2 + h.n2 {
+            let raw = b[y[i]..y[i + 1]]
+            let line = raw[..if raw.len() > 0 && raw[raw.len() - 1] == '\n' { raw.len() - 1 } else { raw.len() }]
+            if marker(line) { out.push_str("$path:${i + 1}: leftover conflict marker\n") }
+            let errors: Vec<str> = []
+            if line.len() > 0 && bgit.util.is_space(line[line.len() - 1]) { errors.push("trailing whitespace") }
+            let space = false
+            for c in line {
+                if c == ' ' { space = true }
+                else if c != '\t' { break }
+                else if space { errors.push("space before tab in indent"); break }
+            }
+            if errors.len() > 0 {
+                out.push_str("$path:${i + 1}: ${std.text.join(errors, ", ")}.\n+")
+                out.push_bytes(line)
+                out.push_byte('\n')
+            }
+        }
+    }
+    let tail = blank_tail(b, y)
+    if tail > blank_tail(a, x) { out.push_str("$path:${y.len() - tail}: new blank line at EOF.\n") }
+}
+
+test "check scans additions and keeps the new line numbers" {
+    let out = std.bytes.Bytes.new()
+    check_added("p", "bad \nx\n", "bad \nx\n \tz \n<<<<<<< test\n\n", .Myers, mut out)
+    assert bgit.util.text(out) == "p:3: trailing whitespace, space before tab in indent.\n+ \tz \np:4: leftover conflict marker\np:5: new blank line at EOF.\n"
+}

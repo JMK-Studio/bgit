@@ -1,0 +1,61 @@
+namespace bgit.cli
+
+// Git passes either 'key=value' or 'key'='value'. This is a data format. Never evaluate shell text.
+fn parameter_word(b: [u8], mut at: u64) -> str fails { bgit.GitError } {
+    if at == b.len() || b[at] != 39 { fail bgit.bad_args("invalid GIT_CONFIG_PARAMETERS quoting") }
+    at += 1
+    let out = std.bytes.Bytes.new()
+    while at < b.len() {
+        let c = b[at]
+        at += 1
+        if c != 39 { out.push_byte(c); continue }
+        if at + 2 >= b.len() || b[at] != 92 || (b[at + 1] != 39 && b[at + 1] != '!') || b[at + 2] != 39 { return bgit.util.text(out) }
+        out.push_byte(b[at + 1])
+        at += 3
+    }
+    fail bgit.bad_args("unterminated GIT_CONFIG_PARAMETERS")
+}
+
+fn config_parameters(b: [u8], mut out: Vec<bgit.config.Entry>) fails { bgit.GitError } {
+    let i: u64 = 0
+    while i < b.len() {
+        if bgit.util.is_space(b[i]) { i += 1; continue }
+        let word = parameter_word(b, mut i)?
+        let key = word.clone()
+        let value: str = ""
+        let bare = true
+        if i < b.len() && b[i] == '=' {
+            i += 1
+            if i < b.len() && b[i] == 39 { value = parameter_word(b, mut i)?; bare = false }
+        } else if word.contains("=") {
+            let at = bgit.util.find(word, 0, '=')
+            key = word[..at].clone()
+            value = word[at + 1..].clone()
+            bare = false
+        }
+        if !nameable(key) || (i < b.len() && !bgit.util.is_space(b[i])) { fail bgit.bad_args("invalid GIT_CONFIG_PARAMETERS entry") }
+        out.push(bgit.config.Entry { key: setting_key(key), value, bare })
+    }
+}
+
+test "stacked folders preserve order and an absolute folder resets the base" {
+    let a = parse(["-C", "r", "-C", "sub", "-C", "", "branch", "--show-current"])?
+    assert a.dir == "r/sub" && a.directories == ["r", "r/sub"]
+    assert parse(["-C", "r", "-C", "/next", "log"])?.dir == "/next"
+}
+
+test "review options are single use and diff modes exclude each other" {
+    let a = parse(["commit", "--expected-head=h", "--expected-tree", "t", "-m", "ok"])?
+    assert a.expected_head == .Some("h") && a.expected_tree == .Some("t")
+    assert (try parse(["commit", "--expected-tree=t", "--expected-tree=u"])).is_err()
+    assert (try parse(["diff", "--check", "--numstat"])).is_err()
+    assert (try parse(["show", "-s", "--stat"])).is_err()
+}
+
+test "config parameter quoting and legacy values" {
+    let entries: Vec<bgit.config.Entry> = []
+    config_parameters("'a.b=one two' 'A.C'='can'\\''t' 'a.d'= 'a.e'=''", mut entries)?
+    assert entries.len() == 4 && entries[0].value == "one two" && entries[1].value == "can't"
+    assert entries[1].key == "a.c" && entries[2].bare && !entries[3].bare
+    assert (try config_parameters("'a.b'='unfinished", mut entries)).is_err()
+}

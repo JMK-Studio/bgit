@@ -4,17 +4,12 @@ namespace bgit.cli
 // ends as git does: 128 with git's words where git gives up, 1 for --verify --quiet. Exit code 2 is left for what bgit does not
 // read, and then nothing is on standard output, so that a caller can ask git instead.
 
-/// `git -c` hands its settings to the programs it starts in a form that bgit does not read.
-fn parameters() needs { std.sys.Env } fails { bgit.GitError } {
-    if (std.sys.Env.var("GIT_CONFIG_PARAMETERS") ?? "").len() > 0 { fail bgit.unsupported("GIT_CONFIG_PARAMETERS is set, and bgit does not follow it") }
-}
 
 // ---- init ------------------------------------------------------------------------------------------------------------------------
 
 fn init(a: Args, from: u64) -> Output needs { std.sys.Env, std.sys.Fs } fails { bgit.GitError } {
     words(a, 0, 1)?
     lone()?
-    parameters()?
     // Any of these makes another repository than the one that bgit makes.
     for (name, usual) in [("GIT_TEMPLATE_DIR", ""), ("GIT_DEFAULT_HASH", "sha1"), ("GIT_DEFAULT_REF_FORMAT", "files")] {
         if std.sys.Env.var(name) is .Some(v) { if v != usual { fail bgit.unsupported("$name is set, and bgit does not follow it: unset it") } }
@@ -100,14 +95,12 @@ fn fenced_off(here: str, found: str) -> bool needs { std.sys.Env, std.sys.Fs } {
 
 /// core.warnAmbiguousRefs, which is on unless somebody turned it off.
 fn wary(r: bgit.Repo) -> bool needs { std.sys.Env, std.sys.Fs } fails { bgit.GitError } {
-    parameters()?
     let .Some(v) = r.setting(user()?, "core.warnambiguousrefs")? else { return true }
     bgit.config.truth(bgit.config.Entry { key: "core.warnAmbiguousRefs", value: v, bare: false })?
 }
 
 /// core.abbrev: none for as many digits as the size of the repository asks for; more than 40 for whole ids.
 fn digits(r: bgit.Repo) -> Option<u64> needs { std.sys.Env, std.sys.Fs } fails { bgit.GitError } {
-    parameters()?
     let v = std.text.ascii_lower_str(r.setting(user()?, "core.abbrev")? ?? "auto")
     if v == "auto" { return .None }
     if v == "no" || v == "off" || v == "false" { return .Some(64) }
@@ -179,7 +172,6 @@ fn git_path(r: bgit.Repo, at: bgit.Where, here: str, up: str, path: str, absolut
         else { at.git_dir.clone() }
     let value = if folder == "." { path.clone() } else { "$folder/$path" }
     if bgit.util.inside(path, "hooks") {
-        parameters()?
         let u = user()?
         if r.setting(u, "core.hookspath")? is .Some(setting) {
             let hooks = bgit.ident.path_of(u, setting)

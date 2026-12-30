@@ -9,12 +9,12 @@ Before you write or edit Blood code, run `blood guide`, `blood guide std`, `bloo
 
 Two packages in one workspace:
 
-- `src/` is the library `bgit`. It has `caps: [.Fs]`, starts nothing and provides nothing outside `test` blocks. Only `bgit.init`,
+- `src/` is the library `bgit`. It has `caps: [.Fs, .Scheduler]`, starts nothing and provides nothing outside `test` blocks. Only `bgit.init`,
   `Repo.add` and `Repo.commit` write.
 - `cli/` is the program `bgit.cli`. `cli/main.blood` has the only `provide`: the host, `std.os.Libc` for the owner of a file and the
   telemetry log, threads (`std.tasks.PoolTasks`) for the syncs (`HostSystem`, a layer of `bgit.System`) and for `Repo.look_ahead`, and `btelemetry.TelemetrySys`.
   `cli/torture.blood`, `cli/torture_write.blood`, `cli/torture_merge.blood`, `cli/torture_telemetry.blood`,
-  `cli/torture_plumbing.blood`, `cli/torture_queries.blood` and `cli/lab.blood` are the only files that start other programs.
+  `cli/torture_plumbing.blood`, `cli/torture_queries.blood`, `cli/torture_review.blood` and `cli/lab.blood` are the only files that start other programs.
 
 The public API and every difference from Git stand in [README.md](README.md). Change them together with the code.
 
@@ -60,8 +60,12 @@ The public API and every difference from Git stand in [README.md](README.md). Ch
   from Git's configuration; bgit never makes one up. Do not add a way to push or to move a ref by force.
 - **Every wrong word on the command line ends with exit code 2**, names the word and shows a command that works. A new flag stands in
   `COMMANDS` (`cli/args.blood`) with its help. Never ignore a flag.
-- Keep `log -N`, `-n N`, `--limit N` and `--limit=N` on one count and duplicate check. Route `diff --stat` to
-  `diff-stat` and `--name-only` to `changed-files`. Check 24 covers these, `log --oneline`, status formats and error hints.
+- Keep `log -N`, `-n N`, `--limit N` and `--limit=N` on one count and duplicate check. Keep `diff --stat` graphical.
+  `diff --numstat` uses `diff-stat` and both name modes use `changed-files`. Check 24 covers help and checks 24 and 34 compare output.
+- Since 2.7.0, `cli/history` resolves paths relative to the final `-C`. Keep `--` as the explicit boundary. `cli/parameters` decodes Git's quoted config parameters as data.
+- Keep the review ids stable. Hash the entire selected index snapshot in `record.index_tree` without creating objects. Compare both expected ids under the index lock and verify HEAD again under the ref lock. Preserve author, trailers, and the skipped-hook receipt.
+- `discovery` reads worktree records without following backlinks. `stat`, `check_diff` and `pretty` render from the same object and line engines as the library. Keep CLI effects out of these files.
+- Check 34 compares branch, stacked folders, config overrides, rewritten URLs, revision ranges, paths, show and whitespace diagnostics against Git. A stale reviewed commit must leave the index and HEAD unchanged.
 - Bare status keeps the branch. With porcelain v1, short or NUL output, show it only with `-b` or `--branch`. Short text
   uses the current folder unless `status.relativePaths=false`. Check 30 requires an empty exit 4 for possible staged
   renames unless `--no-renames` is explicit. Check 29 covers external upstream settings and the empty exit 4 for
@@ -122,4 +126,4 @@ blood build --release -o ./bgit
 bsynth scan --repo . --json
 ```
 
-The gate is 0 lint findings, 33/33 checks and 0 hazards. Use a new seed each time you change an answer.
+The gate is 0 lint findings, 34/34 checks and 0 hazards. Use a new seed each time you change an answer.

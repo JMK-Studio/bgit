@@ -745,12 +745,12 @@ fn backslashes(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Fs, std.
 
 // ---- the run --------------------------------------------------------------------------------------------------------------
 
-const NAMES: [str; 33] = ["alternates outside the root", "links among the objects", "links among the refs", "corrupt deltas", "cut index and packs", "repack during reads",
+const NAMES: [str; 34] = ["alternates outside the root", "links among the objects", "links among the refs", "corrupt deltas", "cut index and packs", "repack during reads",
     "wrong object ids", "50,000 packed refs", "criss-cross merges", "names in another case", "random parity with git",
     "unrelated histories", "conflict-marker-size", "names with a backslash",
     "add against git add", "commit against git commit", "random work against git", "commits in linked worktrees", "locks and races", "secrets that add meets", "refusals change nothing",
     "hooks and remotes", "stat data of the index", "help and wrong command lines", "merges against git merge", "telemetry", "init and rev-parse against git",
-    "config against git config", "refs, remotes and revisions against git", "ls-files and status against git", "a large checkout and threads", "blame against git blame", "a pack cut under an open repository"]
+    "config against git config", "refs, remotes and revisions against git", "ls-files and status against git", "a large checkout and threads", "blame against git blame", "a pack cut under an open repository", "review workflow and revisions against git"]
 
 fn check(n: u64, l: bgit.cli.lab.Lab) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { bgit.cli.lab.Broken } {
     if n == 1 { alternates(l)? } else if n == 2 { linked_packs(l)? } else if n == 3 { linked_refs(l)? } else if n == 4 { broken_deltas(l)? } else if n == 5 { cut_files(l)? }
@@ -758,7 +758,7 @@ fn check(n: u64, l: bgit.cli.lab.Lab) -> str needs { std.sys.Clock, std.sys.Env,
     else if n == 12 { unrelated(l)? } else if n == 13 { marker_sizes(l)? } else if n == 14 { backslashes(l)? } else if n == 15 { adding(l)? } else if n == 16 { committing(l)? }
     else if n == 17 { random_work(l)? } else if n == 18 { worktrees(l)? } else if n == 19 { locks(l)? } else if n == 20 { fenced_add(l)? } else if n == 21 { refusals(l)? }
     else if n == 22 { hooks_and_remotes(l)? } else if n == 23 { stat_data(l)? } else if n == 24 { command_line(l)? } else if n == 25 { merging(l)? } else if n == 26 { recording(l)? } else if n == 27 { plumbing(l)? }
-    else if n == 28 { asking_settings(l)? } else if n == 29 { asking_refs(l)? } else if n == 30 { names(l)? } else if n == 31 { large(l)? } else if n == 32 { blaming(l)? } else { cut_open(l)? }
+    else if n == 28 { asking_settings(l)? } else if n == 29 { asking_refs(l)? } else if n == 30 { names(l)? } else if n == 31 { large(l)? } else if n == 32 { blaming(l)? } else if n == 33 { cut_open(l)? } else { review_workflow(l)? }
 }
 
 struct Line { n: u64, ok: bool, note: str, ms: u64 }

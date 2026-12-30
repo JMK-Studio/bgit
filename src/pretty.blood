@@ -1,0 +1,67 @@
+namespace bgit.render
+
+/// The weekday follows the author's day, which may differ from the UTC day.
+pub fn author_date(p: bgit.commit.Person) -> str {
+    let d = p.date.clone()
+    if d.len() != 20 && d.len() != 25 { return d }
+    let month = bgit.util.decimal(d[5..7]) ?? return d
+    let day = bgit.util.decimal(d[8..10]) ?? return d
+    if month == 0 || month > 12 { return d }
+    let zone: str = if d.len() == 20 { "+0000" } else { "${d[19..22]}${d[23..]}" }
+    let h = bgit.util.decimal(zone[1..3]) ?? 0
+    let m = bgit.util.decimal(zone[3..5]) ?? 0
+    let offset = (h * 60 + m) * 60
+    let local = if zone.starts_with("-") { p.at - std.num.min(p.at, offset) } else { p.at + offset }
+    let weekdays = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    "${weekdays[local / 86400 % 7]} ${months[month - 1]} $day ${d[11..19]} ${d[..4]} $zone"
+}
+
+/// Render placeholders in one pass so a percent sign in a commit message stays literal.
+pub fn pretty(oid: bgit.util.Oid, short: str, parents: Vec<bgit.util.Oid>, c: bgit.commit.Shown, format: Option<str>, mut out: std.bytes.Bytes) fails { bgit.GitError } {
+    let .Some(fmt) = format else {
+        out.push_str("commit ${oid.hex()}\n")
+        if parents.len() > 1 {
+            out.push_str("Merge:")
+            for p in parents { out.push_str(" ${p.hex()[..7]}") }
+            out.push_byte('\n')
+        }
+        out.push_str("Author: ${c.author.name} <${c.author.email}>\nDate:   ${author_date(c.author)}\n\n")
+        for line in c.message.lines() {
+            out.push_str("    $line")
+            out.push_byte('\n')
+        }
+        return
+    }
+    if fmt == "" { return }
+    let b: [u8] = fmt
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != '%' { out.push_byte(b[i]); i += 1; continue }
+        i += 1
+        if i >= b.len() { out.push_byte('%'); break }
+        if bgit.util.at(b, i, "an") { out.push_str(c.author.name); i += 2; continue }
+        if bgit.util.at(b, i, "ae") { out.push_str(c.author.email); i += 2; continue }
+        if bgit.util.at(b, i, "ad") { out.push_str(author_date(c.author)); i += 2; continue }
+        if bgit.util.at(b, i, "aI") { out.push_str(c.author.date); i += 2; continue }
+        if bgit.util.at(b, i, "at") { out.push_u64(c.author.at); i += 2; continue }
+        if bgit.util.at(b, i, "x09") { out.push_byte('\t'); i += 3; continue }
+        match b[i] {
+            'H' => oid.push_hex(mut out)
+            'h' => out.push_str(short)
+            's' => out.push_str(c.subject)
+            'B' => out.push_str(c.message)
+            'n' => out.push_byte('\n')
+            '%' => out.push_byte('%')
+            'P' => { for j in 0..parents.len() { if j != 0 { out.push_byte(' ') }; parents[j].push_hex(mut out) } }
+            _ => fail bgit.bad_args("unsupported --format placeholder")
+        }
+        i += 1
+    }
+    out.push_byte('\n')
+}
+
+test "Git medium dates use the local day across midnight" {
+    let p = bgit.commit.Person { at: 86400, name: "", email: "", date: bgit.commit.iso(86400, -130) }
+    assert author_date(p) == "Thu Jan 1 22:30:00 1970 -0130"
+}

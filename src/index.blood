@@ -36,6 +36,7 @@ pub struct Folder { from: u32, to: u32, pub tree: Option<bgit.util.Oid>, first: 
 pub const NONE: u32 = 4294967295
 
 pub struct Index {
+    pub checksum: Option<bgit.util.Oid> = .None
     pub rows: Vec<Row>
     /// Where the entry of each row starts in the file.
     ats: Vec<u32>
@@ -357,6 +358,7 @@ fn load(mut ix: Index, gitdir: str, keep: bool) needs { std.sys.Fs } fails { bgi
         if bare { for c in raw.view_of()[raw.len() - 20..] { if c != 0 { bare = false } } }
         if !bare && !bgit.util.sealed(raw) { fail bgit.corrupt("the index is cut short or damaged (wrong checksum)") }
         parse(raw, mut ix)?
+        ix.checksum = if bare { .None } else { .Some(bgit.util.oid_raw(raw, raw.len() - 20)) }
         if keep {
             // A name of version 4 leans on the one before it, so its entries cannot be moved. Take the long form.
             if bgit.util.be32(raw, 4)? == 4 { raw = flat(raw)?; parse(raw, mut ix)? }

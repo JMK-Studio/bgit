@@ -1,0 +1,38 @@
+namespace bgit
+
+/// A linked checkout's HEAD belongs to its own admin folder. Never open the path from its backlink.
+pub struct Worktree { pub path: str, pub head: bgit.refs.Head, pub bare: bool }
+
+pub fn Repo.current_branch(mut r: Repo) -> Option<str> needs { std.sys.Fs } fails { GitError } {
+    let .Some(name) = r.head()?.branch else { return .None }
+    if !name.starts_with("refs/heads/") { fail unsupported("HEAD points outside refs/heads") }
+    .Some(name[11..].clone())
+}
+
+pub fn Repo.worktrees(r: Repo) -> Vec<Worktree> needs { std.sys.Fs } fails { GitError } {
+    let common = r.place.common.clone()
+    let main = bgit.refs.refs(common, common)
+    let bare = bgit.config.load(common, common)?.bare
+    let path: str = if bare { common.clone() } else if r.place.gitdir == common && r.place.top != "" { r.place.top.clone() } else { bgit.util.dir(common).to_owned() }
+    let out: Vec<Worktree> = [Worktree { path, head: main.head()?, bare }]
+    let dir = "$common/worktrees"
+    let .Some(st) = bgit.disk.look(dir) else { return out }
+    if !(st.kind is .Dir) { fail refused("the worktrees folder is a link or no folder") }
+    let list = std.sys.Fs.list_lossless(dir) catch { std.sys.IoError { .. } => fail io("cannot list worktrees") }
+    if list.invalid.len() != 0 { fail unsupported("non-UTF8 worktree name") }
+    let linked: Vec<Worktree> = []
+    for e in list.entries {
+        if e.name.starts_with(".") { continue }
+        if !(e.kind is .Dir) { fail refused("unexpected worktree record") }
+        let admin = "$dir/${e.name}"
+        let .Some(b) = bgit.disk.admin_file("$admin/gitdir", 65536, .One)? else { fail corrupt("missing worktree backlink") }
+        let back = bgit.util.name(b)?.trim()
+        if !back.ends_with("/.git") { fail corrupt("invalid worktree backlink") }
+        let full = if back.starts_with("/") { back } else { bgit.util.norm("$admin/$back") }
+        let refs = bgit.refs.refs(admin, common)
+        linked.push(Worktree { path: bgit.util.dir(full).to_owned(), head: refs.head()?, bare: false })
+    }
+    linked.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    out.append_move(move linked)
+    out
+}

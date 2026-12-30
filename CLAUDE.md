@@ -2,9 +2,9 @@
 
 1. **Rule #1:** run `blood guide`, `blood guide std`, `blood guide packages`, `blood guide list` and `blood show <symbol>` before you
    write Blood code. Never guess Rust or Zig syntax.
-2. Follow [AGENTS.md](AGENTS.md): 0% Python, the library has `caps: [.Fs]` and starts nothing, `provide { std.sys.Host }` stands in
+2. Follow [AGENTS.md](AGENTS.md): 0% Python, the library has `caps: [.Fs, .Scheduler]` and starts nothing, `provide { std.sys.Host }` stands in
    `cli/main.blood` and `test` blocks only, functions of 450 lines or less, fail closed.
-3. Gate: `blood check && blood lint && blood test`, `blood build --release -o ./bgit`, `./bgit torture-check --all` (`33/33`), then
+3. Gate: `blood check && blood lint && blood test`, `blood build --release -o ./bgit`, `./bgit torture-check --all` (`34/34`), then
    `bsynth scan --repo . --json` (0 hazards).
 4. Stock Git is the judge of every answer and of every byte that `init`, `add` and `commit` write. A difference is a bug or a line in the
    README under "Where it differs from Git".
@@ -19,9 +19,12 @@
    what is there. Check 27 compares both with Git.
 9. `main` records each call with `btelemetry`. Pass it only the names that `label` gives, and keep it out of the library and of `--help`.
 10. `log -N`, `-n N` and both `--limit` forms share a count. Keep `--oneline`, short status flags,
-    `diff --stat`, `diff --name-only` and command hints in check 24. Compact text keeps the original JSON fields.
+    `diff --numstat`, `diff --name-only` and command hints in check 24. Compact text keeps the original JSON fields.
 11. Keep seed 253 round 16 and skewed dates in check 11. Check 10 covers kana and Hangul. Compare upstream and tree ids,
     prefix, cdup, Git directory detection, absolute paths and worktree-specific `--git-path` output with Git in check 27.
 12. `config`, `remote`, `ls-files`, `for-each-ref`, `symbolic-ref`, `blame`, `status -z` and `merge-base --is-ancestor` (since `2.6.0`) only read
     and print Git's bytes. What bgit cannot answer as Git does ends with exit code 2 or 4 and nothing on standard output. Checks 28 to
     33 compare them with Git. `Repo.look_ahead` (threads) and the check of packs once per question must not change an answer.
+13. In 2.7.0 check 34 covers review, discovery, URL and history commands. Preserve all earlier JSON fields. Keep `diff --stat` graphical and compare `--check` diagnostics and exits with Git.
+14. Hash the staged tree without writing it. Check `--expected-head` and `--expected-tree` under the index lock. Keep the final ref check, amend author preservation, trailers and skipped-hook fields.
+15. Keep `-C` stackable, quoted environment overrides in the CLI and worktree discovery read-only. Recovery suggestions must lead to supported help or a working command.

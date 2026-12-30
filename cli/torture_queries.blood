@@ -100,14 +100,14 @@ fn asking_settings(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Proc
     let asked = asked_same(l, "$TELL$ASK_SETTINGS", "config")?
     let _ = bgit.cli.lab.sh(l, "cd c/r; cp .git/config ../kept", [])?
     let left = left_to_git(l, "c/r", ["config", "config a.b c", "config --get a.b c", "config nodot", "config a.", "config .a", "config a.1b", "config a.b_c", "config a_b.c", "config list", "config get a.b", "config set a.b c", "config --add a.b c", "config --unset a.b", "config --replace-all a.b c", "config -e", "config --edit",
-        "config --rename-section a b", "config --remove-section a", "config -f x --list", "config --file x --list", "config --blob HEAD:x --list", "config --type=bool a.b", "config --path a.b", "config --show-origin --list", "config --show-scope --list", "config --name-only --list", "config --worktree --list", "config --bool --int core.bare",
+        "config --rename-section a b", "config --remove-section a", "config -f x --list", "config --file x --list", "config --blob HEAD:x --list", "config --type=bool a.b", "config --path a.b", "config --show-origin --list", "config --show-scope --list", "config --name-only --list", "config --bool --int core.bare",
         "config --bool --list", "config --int remote.o.url", "config --bool remote.o.url", "config --default x --get-all a.b", "config --local --global --list", "config --get-regexp a{2}", "config --get-regexp (", "config --get --list", "config --default maybe --bool a.b"])?
     need(bgit.cli.lab.sh(l, "cd c/r; cmp .git/config ../kept && echo same", [])? == "same\n", "a refused config changed the file")?
     // Conditions and files that git may read in another way end with 4 and nothing on standard output.
     let odd = bgit.cli.lab.sh(l, r#"cd c/r; try() { c=0; out=$("$BGIT" config "$@" 2>/dev/null) || c=$?; echo "$c$out"; }
 git config -f ../h 'includeIf.hasconfig:remote.*.url:https://x/**.path' inc; (export GIT_CONFIG_GLOBAL="$HOME/c/h"; try user.name); ln -s "$HOME/c" "$HOME/way"; git config -f ../w "includeIf.gitdir:$HOME/way/r/.path" inc; (export GIT_CONFIG_GLOBAL="$HOME/c/w"; try user.name)
-(export GIT_CONFIG_PARAMETERS="'a.b=c'"; try a.b); (export GIT_CONFIG=x; try a.b); (export GIT_DIR=.git; try a.b); git config include.path ../../inc; try user.name; cp ../kept .git/config; printf '[a\n' > ../bad; (export GIT_CONFIG_GLOBAL="$HOME/c/bad"; try user.name)"#, [])?
-    need(odd == "4\n4\n4\n4\n4\n4\n4\n", "settings that bgit cannot follow end with ${odd.replace("\n", " ")}")?
+(export GIT_CONFIG_PARAMETERS="'a.b=c"; try a.b); (export GIT_CONFIG=x; try a.b); (export GIT_DIR=.git; try a.b); git config include.path ../../inc; try user.name; cp ../kept .git/config; printf '[a\n' > ../bad; (export GIT_CONFIG_GLOBAL="$HOME/c/bad"; try user.name)"#, [])?
+    need(odd == "4\n4\n2\n4\n4\n4\n4\n", "settings that bgit cannot follow end with ${odd.replace("\n", " ")}")?
     let v = bgit.cli.lab.sh(l, "cd c/r; \"$$BGIT\" --json config --get-all remote.o.fetch", [])?
     need(v == "{\"entries\":[{\"key\":\"remote.o.fetch\",\"value\":\"+refs/heads/*:refs/remotes/o/*\"},{\"key\":\"remote.o.fetch\",\"value\":\"+refs/tags/*:refs/tags/*\"}],\"count\":2}\n", "config --json says $v")?
     "$asked questions with every type, scope, include and environment, as git config; ${left + 7} forms left to git, nothing written"
@@ -263,10 +263,10 @@ export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=branch.ma
     let left = left_to_git(l, "n", ["symbolic-ref", "symbolic-ref HEAD refs/heads/topic", "symbolic-ref -d HEAD", "symbolic-ref -m x HEAD refs/heads/topic", "symbolic-ref --no-recurse HEAD", "for-each-ref --format=%(authorname)", "for-each-ref --format=%(refname:strip=2)", "for-each-ref --format=%(", "for-each-ref --format=%(HEAD)", "for-each-ref --sort=-creatordate",
         "for-each-ref --sort=objectname", "for-each-ref --contains HEAD", "for-each-ref --points-at HEAD", "for-each-ref --shell", "for-each-ref --count=-1", "for-each-ref --stdin", "remote add x y", "remote remove origin", "remote rename origin x", "remote set-url origin x", "remote show origin", "remote prune origin", "remote update", "remote -v show",
         "remote get-url", "remote get-url --all origin", "remote --push", "merge-base --is-ancestor nope main", "merge-base --is-ancestor main", "merge-base --is-ancestor --all main topic", "merge-base --octopus main topic", "merge-base --fork-point main topic", "rev-parse main@{1}", "rev-parse main@{push}", "rev-parse main@{yesterday}", "rev-parse --end-of-options -x", "rev-parse --show-ref-format"])?
-    // A URL that git rewrites, in any file of the config, is git's to tell.
+    // Global rewrites apply to pushes. Missing remote URLs still fail closed.
     let urls = bgit.cli.lab.sh(l, r#"cd n; try() { c=0; out=$("$BGIT" "$@" 2>/dev/null) || c=$?; echo "$c$out"; }; git config -f ../glob url.git@h:.pushInsteadOf https://example.com/
-GIT_CONFIG_GLOBAL=$HOME/glob; export GIT_CONFIG_GLOBAL; try remote -v; try remote get-url origin; try --json remote | cut -c1-9; try remote | tr '\n' ' '; git config remote.lone.fetch x; GIT_CONFIG_GLOBAL=/dev/null; try remote -v; try remote get-url lone; git config --remove-section remote.lone"#, [])?
-    need(urls == "2\n2\n2{\"error\"\n0B origin two up/stream 2\n2\n", "rewritten and missing URLs end with ${urls.replace("\n", " ")}")?
+GIT_CONFIG_GLOBAL=$HOME/glob; export GIT_CONFIG_GLOBAL; try remote get-url --push origin; try remote get-url origin; try --json remote | cut -c1-9; try remote | tr '\n' ' '; git config remote.lone.fetch x; GIT_CONFIG_GLOBAL=/dev/null; try remote -v; try remote get-url lone; git config --remove-section remote.lone"#, [])?
+    need(urls == "0git@h:o.git\n0https://example.com/o.git\n0{\"remote\n0B origin two up/stream 2\n2\n", "rewritten and missing URLs end with ${urls.replace("\n", " ")}")?
     for (words, start) in [("--json symbolic-ref HEAD", "{\"name\":\"HEAD\",\"target\":\"refs/heads/main\"}"), ("--json for-each-ref refs/heads/main", "{\"refs\":[{\"refname\":\"refs/heads/main\",\"short\":\"main\",\"sha\":\""), ("--json remote get-url origin", "{\"name\":\"origin\",\"url\":\"https://example.com/o.git\"}"), ("--json remote", "{\"remotes\":[{\"name\":\"B\",\"fetch\":\"b\",\"push\":[\"b\"]},"), ("--json merge-base --is-ancestor main main", "{\"is_ancestor\":true}")] {
         let (code, out, wrong) = bgit.cli.lab.tool(l, "n", words.split(" "))?
         need(code == 0 && wrong == "" && out.starts_with(start) && out.ends_with("\n") && !out.ends_with("\n\n"), "`$words` says $out$wrong")?
@@ -331,7 +331,7 @@ same --porcelain; same --porcelain=v1; same --porcelain -b; same --porcelain --b
 same -z; same -z -b; same --short; same -s -b; same -s -z; same --short --branch
 git config status.relativePaths false; same -s; git config status.relativePaths true; same --short
 git config color.status always; fallback -s; same --porcelain; git config --unset color.status
-fallback --short -- .; fallback --porcelain -- .
+same --short -- .; same --porcelain -- .
 cd ..; mkdir fresh; echo f > fresh/file; cd fresh; same -s; cd ..
 git mv renamed.txt renamed2.txt
 moves() {
@@ -385,7 +385,7 @@ fn large(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Process } fail
             for _ in 0u64..14 { words.push("${kinds[r.below(12)]}:${r.below(90)}") }
             let _ = bgit.cli.lab.sh(l, STIR, words)?
         }
-        for (git, own) in [("status --porcelain --branch --no-renames", "status --no-renames"), ("status --porcelain --branch --no-renames -uall -z", "status -uall -z -b --no-renames"), ("diff --no-renames --name-status", "changed-files"), ("diff --no-renames --numstat HEAD", "diff-stat HEAD"), ("diff --no-renames --full-index", "diff"), ("status --porcelain --branch --no-renames -- p1 p2", "status --no-renames -- p1 p2")] {
+        for (git, own) in [("status --porcelain --branch --no-renames", "status --no-renames"), ("status --porcelain --branch --no-renames -uall -z", "status -uall -z -b --no-renames"), ("diff --no-renames --name-status", "changed-files"), ("diff --no-renames --numstat HEAD", "diff-stat HEAD"), ("diff --no-renames --full-index", "diff --full-index"), ("diff --no-renames", "diff"), ("status --porcelain --branch --no-renames -- p1 p2", "status --no-renames -- p1 p2")] {
             told_alike(l, "g", git, own) catch { bgit.cli.lab.Broken { what } => fail bgit.cli.lab.broken("seed ${l.seed}, round $round: $what") }
             asked += 1
         }

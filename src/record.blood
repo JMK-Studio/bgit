@@ -12,6 +12,57 @@ pub fn item(mut out: std.bytes.Bytes, e: bgit.tree.Ent, name: [u8]) {
     e.oid.push_raw(mut out)
 }
 
+/// Hash the index without populating the object database. Intent-to-add rows do not make a tree.
+pub fn index_tree(ix: bgit.index.Index) -> bgit.util.Oid fails { bgit.GitError } {
+    if ix.conflicts.len() != 0 { fail bgit.refused("unmerged index") }
+    digest(ix, 0, ix.rows.len(), 0, 0)? ?? bgit.odb.EMPTY_TREE
+}
+
+fn digest(ix: bgit.index.Index, lo: u64, hi: u64, skip: u64, depth: u64) -> Option<bgit.util.Oid> fails { bgit.GitError } {
+    if depth > 400 { fail bgit.unsupported("the folders are nested too deeply") }
+    let out = std.bytes.Bytes.new()
+    let j = lo
+    while j < hi {
+        let path = ix.path(j)
+        let end = bgit.util.find(path, skip, '/')
+        let b: [u8] = path
+        if end == path.len() {
+            if !ix.rows[j].intent { item(mut out, ix.rows[j].ent, b[skip..]) }
+            j += 1
+        } else {
+            let span = ix.span(path[..end].clone(), j, hi)
+            if span.1 <= j { fail bgit.corrupt("the index is out of order") }
+            if digest(ix, j, span.1, end + 1, depth + 1)? is .Some(oid) {
+                item(mut out, bgit.tree.Ent { mode: bgit.tree.DIR, oid }, b[skip..end])
+            }
+            j = span.1
+        }
+    }
+    if out.len() == 0 { .None } else { .Some(bgit.util.object_id("tree", out)) }
+}
+
+test "receipt trailers preserve duplicate keys and continuations" {
+    assert trailers("subject\n\nBody: details\n\nAck: A\nAck: B\n more\n") == ["Ack: A", "Ack: B\n more"]
+    assert trailers("fix: title\n").len() == 0
+    assert trailers("subject\n\nordinary text\n").len() == 0
+}
+
+/// Consecutive trailer lines from the final paragraph, preserving order and duplicates.
+pub fn trailers(message: str) -> Vec<str> {
+    let parts = message.trim().split("\n\n")
+    let out: Vec<str> = []
+    if parts.len() < 2 { return out }
+    for line in parts[parts.len() - 1].split("\n") {
+        if (line.starts_with(" ") || line.starts_with("\t")) && out.len() > 0 { out[out.len() - 1].push("\n$line"); continue }
+        let at = line.find(":") ?? return []
+        if at == 0 { return [] }
+        let key: [u8] = line
+        for c in key[..at] { if c != '-' && !bgit.util.is_digit(c) && !(bgit.util.low(c) >= 'a' && bgit.util.low(c) <= 'z') { return [] } }
+        out.push(line.clone())
+    }
+    out
+}
+
 /// Write the tree of the entries `lo..hi`, which lie below the folder `dir`, and give its id; none when nothing is in it.
 /// `base` is the tree that the folder had before. Only the folders in `news` differ from it, so for every other one its id
 /// is taken from there and nothing is read, hashed or written.
