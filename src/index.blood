@@ -57,6 +57,9 @@ pub fn index() -> Index { Index { rows: [], ats: [], conflicts: [], names: "", f
 
 pub fn Index.path(ix: Index, i: u64) -> view str from { ix } { ix.names[ix.rows[i].from.to_u64()..ix.rows[i].to.to_u64()] }
 
+/// Which version of the file the rows come from.
+pub fn Index.version(ix: Index) -> Option<bgit.disk.Sig> { ix.sig }
+
 fn broken() -> bgit.GitError { bgit.corrupt("the index is not in Git's form") }
 
 /// First conflict at or after this name. The parser checks the order of all stages.

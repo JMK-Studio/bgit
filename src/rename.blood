@@ -1,0 +1,103 @@
+namespace bgit.rename
+
+// Which deleted file a new file was before: Git's rename detection (diffcore-rename.c, diffcore-delta.c) for one new file, with
+// its usual limit of 50 %. That is the question of `git blame`; the comparisons of bgit do not look for renames.
+
+const MAX: u64 = 60000
+const HALF: u64 = 30000
+/// A file that keeps its name needs a closer likeness here, and then wins before the others are looked at.
+const NEAR: u64 = 45000
+const BASE: u64 = 107927
+const LOW32: u64 = 4294967295
+
+/// A file that one side has and the other has not.
+pub struct Gone { pub path: str, pub ent: bgit.tree.Ent }
+
+/// How many bytes of the content stand in pieces of each hash (hash_chars). A piece ends with a line, or after 64 bytes.
+fn pieces(b: [u8]) -> Map<u64, u64> {
+    let out: Map<u64, u64> = Map.new()
+    let text = !bgit.util.is_binary(b)
+    let one: u64 = 0
+    let two: u64 = 0
+    let n: u64 = 0
+    for i in 0..b.len() {
+        let c = b[i]
+        if text && c == '\r' && i + 1 < b.len() && b[i + 1] == '\n' { continue }
+        let old = one
+        one = (((one << 7) & LOW32) ^ (two >> 25)) + c.to_u64()
+        two = ((two << 7) & LOW32) ^ (old >> 25)
+        one = one & LOW32
+        n += 1
+        if n < 64 && c != '\n' { continue }
+        add(mut out, one, two, n)
+        n = 0
+        one = 0
+        two = 0
+    }
+    if n > 0 { add(mut out, one, two, n) }
+    out
+}
+
+fn add(mut out: Map<u64, u64>, one: u64, two: u64, n: u64) {
+    let h = ((one + two * 97) & LOW32) % BASE
+    out.insert(h, (out.lookup(h) ?? 0) + n)
+}
+
+/// estimate_similarity: 0 to 60000. Below `least` the exact number does not count.
+fn likeness(a: [u8], b: [u8], least: u64) -> u64 {
+    let most = std.num.max(a.len(), b.len())
+    let delta = most - std.num.min(a.len(), b.len())
+    if b.len() == 0 || most * (MAX - least) < delta * MAX { return 0 }
+    let x = pieces(a)
+    let y = pieces(b)
+    let kept: u64 = 0
+    for h in x.keys_view() { kept += std.num.min(x.lookup(h) ?? 0, y.lookup(h) ?? 0) }
+    kept * MAX / most
+}
+
+fn regular(mode: u32) -> bool { mode & 61440 == 32768 }
+
+/// The one of `gone`, in the order of a diff, that Git takes for the former `path`; none when the file is new.
+pub fn source(mut s: bgit.odb.Store, path: str, ent: bgit.tree.Ent, gone: Vec<Gone>) -> Option<u64> needs { std.sys.Fs } fails { bgit.GitError } {
+    let leaf = bgit.util.base(path).to_owned()
+    // The same content: one that has the same name too, else the first.
+    let same: Option<u64> = .None
+    for i in 0..gone.len() {
+        if gone[i].ent.oid != ent.oid || ((!regular(ent.mode) || !regular(gone[i].ent.mode)) && gone[i].ent.mode != ent.mode) { continue }
+        if bgit.util.base(gone[i].path) == leaf { return .Some(i) }
+        if same is .None { same = .Some(i) }
+    }
+    if !(same is .None) || !regular(ent.mode) { return same }
+    let new: Vec<u8> = []
+    s.want(ent.oid, bgit.odb.BLOB, mut new)?
+    let old: Vec<u8> = []
+    let named = [i for i in 0..gone.len() if bgit.util.base(gone[i].path) == leaf]
+    if named.len() == 1 && regular(gone[named[0]].ent.mode) {
+        s.want(gone[named[0]].ent.oid, bgit.odb.BLOB, mut old)?
+        if likeness(old, new, NEAR) >= NEAR { return .Some(named[0]) }
+    }
+    let best: u64 = 0
+    let hit: Option<u64> = .None
+    let hit_named = false
+    for i in 0..gone.len() {
+        if !regular(gone[i].ent.mode) { continue }
+        s.want(gone[i].ent.oid, bgit.odb.BLOB, mut old)?
+        let score = likeness(old, new, HALF)
+        let same_leaf = bgit.util.base(gone[i].path) == leaf
+        if score < HALF || score < best || (score == best && (hit_named || !same_leaf)) { continue }
+        best = score
+        hit = .Some(i)
+        hit_named = same_leaf
+    }
+    hit
+}
+
+test "how alike two files are" {
+    assert likeness("a\nb\nc\nd\n", "a\nb\nc\nd\n", HALF) == MAX
+    assert likeness("a\nb\nc\nd\n", "a\nb\nc\nx\n", HALF) == MAX * 6 / 8
+    assert likeness("a\nb\nc\nd\n", "w\nx\ny\nz\n", HALF) == 0 && likeness("a", "", HALF) == 0 && likeness("", "a\n", HALF) == 0
+    // The end of a line does not count in text, and a last line without one is a piece too.
+    assert likeness("a\r\nb\r\n", "a\nb\n", 0) == MAX * 4 / 6 && likeness("one", "one", HALF) == MAX
+    let long = "x".repeat(200)
+    assert likeness(long, "${long}y", HALF) == 192 * MAX / 201
+}

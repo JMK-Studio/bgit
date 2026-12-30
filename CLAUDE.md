@@ -4,7 +4,7 @@
    write Blood code. Never guess Rust or Zig syntax.
 2. Follow [AGENTS.md](AGENTS.md): 0% Python, the library has `caps: [.Fs]` and starts nothing, `provide { std.sys.Host }` stands in
    `cli/main.blood` and `test` blocks only, functions of 450 lines or less, fail closed.
-3. Gate: `blood check && blood lint && blood test`, `blood build --release -o ./bgit`, `./bgit torture-check --all` (`27/27`), then
+3. Gate: `blood check && blood lint && blood test`, `blood build --release -o ./bgit`, `./bgit torture-check --all` (`33/33`), then
    `bsynth scan --repo . --json` (0 hazards).
 4. Stock Git is the judge of every answer and of every byte that `init`, `add` and `commit` write. A difference is a bug or a line in the
    README under "Where it differs from Git".
@@ -18,7 +18,10 @@
    `--verify --quiet`); exit code 2 with nothing on standard output means that the caller has to ask Git. `init` never writes over
    what is there. Check 27 compares both with Git.
 9. `main` records each call with `btelemetry`. Pass it only the names that `label` gives, and keep it out of the library and of `--help`.
-10. In `2.5.4`, `log -N`, `-n N` and both `--limit` forms share a count. Keep `--oneline`, short status flags,
+10. `log -N`, `-n N` and both `--limit` forms share a count. Keep `--oneline`, short status flags,
     `diff --stat`, `diff --name-only` and command hints in check 24. Compact text keeps the original JSON fields.
 11. Keep seed 253 round 16 and skewed dates in check 11. Check 10 covers kana and Hangul. Compare upstream and tree ids,
     prefix, cdup, Git directory detection, absolute paths and worktree-specific `--git-path` output with Git in check 27.
+12. `config`, `remote`, `ls-files`, `for-each-ref`, `symbolic-ref`, `blame`, `status -z` and `merge-base --is-ancestor` (since `2.6.0`) only read
+    and print Git's bytes. What bgit cannot answer as Git does ends with exit code 2 or 4 and nothing on standard output. Checks 28 to
+    33 compare them with Git. `Repo.look_ahead` (threads) and the check of packs once per question must not change an answer.

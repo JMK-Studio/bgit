@@ -1,0 +1,497 @@
+namespace bgit.cli.torture
+
+// The checks of the questions that scripts ask: config, symbolic-ref, for-each-ref, remote, ls-files, status -z, blame. Both
+// programs get the same words in the same folders. Standard output and the exit code have to be the same, byte for byte.
+
+/// `$T` asks and `Q` is the command; a NUL byte is shown as \001. With `E`, standard error counts too. `P` names the files of a
+/// folder, because all folders are asked at once.
+const TELL: str = r#"T=$1; W=$2; P=0; E=; q() { echo "== $PWD: $Q $*" | sed "s|$HOME|HOME|g"; c=0; "$T" $Q "$@" > "$HOME/out.$W$P" 2> "$HOME/err.$W$P" || c=$?; tr '\000' '\001' < "$HOME/out.$W$P"; echo "= $c"; if [ -n "$E" ]; then cat "$HOME/err.$W$P"; fi; }
+all() { P=0; for at in "$@"; do P=$((P+1)); (cd "$HOME/$at"; one) > "$HOME/part.$W$P" 2>&1 & done; wait; P=0; for at in "$@"; do P=$((P+1)); cat "$HOME/part.$W$P"; done; P=0; }
+"#
+
+/// What bgit leaves to git: each line ends with 2 or 4, says why, and prints nothing.
+fn left_to_git(l: bgit.cli.lab.Lab, at: str, lines: Vec<str>) -> u64 needs { std.sys.Env, std.sys.Process } fails { bgit.cli.lab.Broken } {
+    for line in lines {
+        let (code, out, wrong) = bgit.cli.lab.tool(l, at, [w.clone() for w in line.split(" ")])?
+        need((code == 2 || code == 4) && out == "" && wrong.starts_with("bgit: "), "`$line` in $at ends with $code: $out$wrong")?
+    }
+    lines.len()
+}
+
+// ---- 28: config -------------------------------------------------------------------------------------------------------------------
+
+const SETTINGS: str = r#"mkdir c; cd c; git init -q -b main r; mkdir -p r/d plain; g() { git config -f "$@"; }
+g glob user.name 'Some One'; g glob --add a.k 1; g glob --add a.k 2k; g glob a.no false; g glob a.empty ''; g glob a.oct 010; g glob a.hex 0x1F; g glob a.neg -3m; g glob a.Sub.X.key 'With Case'; g glob a.word perhaps; g glob a.sp '  lead; and # more "q" \ back  '; printf '[a]\n\tflag\n\tcut = one two   ; gone\n[A "Two.Dots"]\n\tName = x\n[a.old]\n\tstyle = y\n' >> glob
+g glob include.path inc; g inc in.cluded yes; g inc --add a.k 3; g glob includeIf.gitdir:r/.path cond1; g cond1 c.one 1; g glob "includeIf.gitdir:$PWD/r/.git.path" cond2; g cond2 c.two 2; g glob 'includeIf.gitdir:~/c/.path' cond3; g cond3 c.three 3; g glob 'includeIf.onbranch:ma*.path' cond4; g cond4 c.four 4; g glob includeIf.onbranch:other.path cond5; g cond5 c.five 5; g glob includeIf.gitdir/i:C/R/.path cond6; g cond6 c.six 6; g glob --add include.path missing
+g glob core.excludesFile '~/ignore'; g glob branch.Main.x Upper; g glob url.git@x:.insteadOf https://x/
+g sys a.k 0; g sys only.system here; g sys a.word sys
+cd r; git config user.name Local; git config --add a.k 9; git config core.thing 5; git config remote.o.url 'https://x/y?a=b&c'; git config --add remote.o.fetch '+refs/heads/*:refs/remotes/o/*'; git config --add remote.o.fetch '+refs/tags/*:refs/tags/*'; git config branch.main.merge refs/heads/main"#
+
+const ASK_SETTINGS: str = r#"Q=config; export GIT_CONFIG_GLOBAL="$HOME/c/glob"
+one() { while IFS= read -r line; do q $line; done <<'END'
+user.name
+--get user.name
+--get USER.Name
+--get a.k
+--get-all a.k
+--get-all a.none
+--get a.none
+--get-all --int a.k
+--int a.oct
+--int --get a.hex
+--int a.neg
+--bool a.no
+--bool a.empty
+--bool a.flag
+--bool --get a.oct
+a.flag
+a.empty
+a.sp
+a.cut
+a.Sub.X.key
+a.sub.X.key
+a.two.dots.name
+A.Two.Dots.NAME
+a.old.style
+-z a.k
+--null --get-all a.k
+-z a.flag
+--default x a.none
+--default=0x10 --int a.none
+--default yes --bool --get a.none
+--default x a.k
+in.cluded
+c.one
+c.two
+c.three
+c.four
+c.five
+c.six
+--list
+-l
+-z --list
+--get-regexp ^a\.
+--get-regexp ^A\.K$
+--get-regexp fetch
+--get-regexp ^remote\..*\.(url|fetch)$
+--get-regexp nothing.here
+--get-regexp [ck]$
+-z --get-regexp ^(a|c)\.
+--get-regexp --bool ^a\.(flag|no|empty)$
+--global --get-all a.k
+--global in.cluded
+--global --get include.path
+--global --list
+--global --get-regexp include
+branch.Main.x
+branch.main.x
+core.bare
+core.thing
+END
+}
+all c/r c/r/d c/r/.git c/plain
+cd "$HOME/c/r"; q --local --list; q --local a.k; q --local --get-all a.k; q --local a.none; cd d; q --local a.k; cd ..
+export GIT_CONFIG_NOSYSTEM=0 GIT_CONFIG_SYSTEM="$HOME/c/sys"; q --get-all a.k; q only.system; q --system only.system; q --system --list; q --list; q --local only.system
+export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=A.k GIT_CONFIG_VALUE_0=env GIT_CONFIG_KEY_1=e.V GIT_CONFIG_VALUE_1=; q a.k; q e.v; q --list; q --local a.k; unset GIT_CONFIG_COUNT
+unset GIT_CONFIG_GLOBAL; export XDG_CONFIG_HOME="$HOME/xdg"; mkdir -p "$XDG_CONFIG_HOME/git"; git config -f "$XDG_CONFIG_HOME/git/config" x.dg 1; q x.dg; q --global x.dg; q --global --list; git config -f "$HOME/.gitconfig" h.ome 1; q x.dg; q h.ome; q --global x.dg; q --global h.ome; rm "$HOME/.gitconfig" "$XDG_CONFIG_HOME/git/config"; q --global h.ome"#
+
+fn asking_settings(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Process } fails { bgit.cli.lab.Broken } {
+    let _ = bgit.cli.lab.sh(l, SETTINGS, [])?
+    let asked = asked_same(l, "$TELL$ASK_SETTINGS", "config")?
+    let _ = bgit.cli.lab.sh(l, "cd c/r; cp .git/config ../kept", [])?
+    let left = left_to_git(l, "c/r", ["config", "config a.b c", "config --get a.b c", "config nodot", "config a.", "config .a", "config a.1b", "config a.b_c", "config a_b.c", "config list", "config get a.b", "config set a.b c", "config --add a.b c", "config --unset a.b", "config --replace-all a.b c", "config -e", "config --edit",
+        "config --rename-section a b", "config --remove-section a", "config -f x --list", "config --file x --list", "config --blob HEAD:x --list", "config --type=bool a.b", "config --path a.b", "config --show-origin --list", "config --show-scope --list", "config --name-only --list", "config --worktree --list", "config --bool --int core.bare",
+        "config --bool --list", "config --int remote.o.url", "config --bool remote.o.url", "config --default x --get-all a.b", "config --local --global --list", "config --get-regexp a{2}", "config --get-regexp (", "config --get --list", "config --default maybe --bool a.b"])?
+    need(bgit.cli.lab.sh(l, "cd c/r; cmp .git/config ../kept && echo same", [])? == "same\n", "a refused config changed the file")?
+    // Conditions and files that git may read in another way end with 4 and nothing on standard output.
+    let odd = bgit.cli.lab.sh(l, r#"cd c/r; try() { c=0; out=$("$BGIT" config "$@" 2>/dev/null) || c=$?; echo "$c$out"; }
+git config -f ../h 'includeIf.hasconfig:remote.*.url:https://x/**.path' inc; (export GIT_CONFIG_GLOBAL="$HOME/c/h"; try user.name); ln -s "$HOME/c" "$HOME/way"; git config -f ../w "includeIf.gitdir:$HOME/way/r/.path" inc; (export GIT_CONFIG_GLOBAL="$HOME/c/w"; try user.name)
+(export GIT_CONFIG_PARAMETERS="'a.b=c'"; try a.b); (export GIT_CONFIG=x; try a.b); (export GIT_DIR=.git; try a.b); git config include.path ../../inc; try user.name; cp ../kept .git/config; printf '[a\n' > ../bad; (export GIT_CONFIG_GLOBAL="$HOME/c/bad"; try user.name)"#, [])?
+    need(odd == "4\n4\n4\n4\n4\n4\n4\n", "settings that bgit cannot follow end with ${odd.replace("\n", " ")}")?
+    let v = bgit.cli.lab.sh(l, "cd c/r; \"$$BGIT\" --json config --get-all remote.o.fetch", [])?
+    need(v == "{\"entries\":[{\"key\":\"remote.o.fetch\",\"value\":\"+refs/heads/*:refs/remotes/o/*\"},{\"key\":\"remote.o.fetch\",\"value\":\"+refs/tags/*:refs/tags/*\"}],\"count\":2}\n", "config --json says $v")?
+    "$asked questions with every type, scope, include and environment, as git config; ${left + 7} forms left to git, nothing written"
+}
+
+// ---- 29: refs, remotes and revisions ------------------------------------------------------------------------------------------------
+
+const REFS: str = r#"git init -q -b main n; cd n; mkdir -p d/e; for i in 1 2 3 4 5; do echo $i > a; echo $i > d/f; git add .; git commit -qm $i; done; git tag light HEAD~1; git tag -a -m t ann; git tag -a -m t2 far ann; git tag tree HEAD^{tree}; git tag blob HEAD:a; git branch topic HEAD~2; git tag topic HEAD~3; git branch a/b; git branch a/c HEAD~1; git branch x-y
+git update-ref refs/remotes/origin/main HEAD~1; git update-ref refs/remotes/origin/topic HEAD~2; git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main; git update-ref refs/remotes/up/stream/deep HEAD; git update-ref refs/other/z HEAD; git symbolic-ref refs/heads/alias refs/heads/main; git symbolic-ref CHAIN refs/heads/alias; git symbolic-ref LOST refs/heads/none
+git config remote.origin.url https://example.com/o.git; git config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'; git config remote.up/stream.url ../up; git config remote.up/stream.fetch '+refs/heads/*:refs/remotes/up/stream/*'; git config --add remote.up/stream.pushurl p1; git config --add remote.up/stream.pushurl p2; git config remote.two.url one; git config --add remote.two.url two; git config remote.B.url b; git config remote.pushDefault origin
+git config branch.main.remote origin; git config branch.main.merge refs/heads/main; git config branch.topic.remote .; git config branch.topic.merge refs/heads/main; git config branch.a/b.remote origin; git config branch.a/b.merge refs/heads/gone; git config branch.a/c.remote up/stream; git config branch.a/c.merge refs/heads/deep; git config branch.x-y.merge refs/heads/main
+git checkout -q -b side HEAD~3; echo s > s; git add s; git commit -qm s; git checkout -q main; git merge -q --no-ff -m m side; git branch merged; git pack-refs --all; git branch late; cd ..
+git clone -q --bare n b.git; cp -R n det; git -C det checkout -q --detach; git init -q -b main none; git -C n worktree add -q -b wtb ../wt; mkdir plain
+git init -q -b main super; git -C super commit -q --allow-empty -m s; git -C super -c protocol.file.allow=always submodule --quiet add ../n lib/sub 2>/dev/null; mkdir super/in; git init -q super/in/other"#
+
+const ASK_REFS: str = r#"one() { E=1; Q=symbolic-ref; while IFS= read -r line; do q $line; done <<'END'
+HEAD
+--short HEAD
+-q HEAD
+--quiet --short HEAD
+refs/remotes/origin/HEAD
+--short refs/remotes/origin/HEAD
+CHAIN
+LOST
+--short LOST
+main
+refs/heads/main
+-q refs/heads/main
+nope
+-q nope
+a..b
+-q a..b
+END
+E=; Q=for-each-ref; while IFS= read -r line; do q $line; done <<'END'
+
+refs/heads
+refs/heads/
+refs/heads/a
+refs/hea
+refs/heads/*
+refs/heads/a/*
+refs/**/main
+refs/tags refs/heads/main
+refs/heads/main refs/heads
+--count=2
+--count=0
+--count 3 refs/tags
+--sort=refname
+--sort=-refname refs/heads
+--sort=-refname --count=2
+--format=%(refname)
+--format=%(refname:short)
+--format=%(objectname:short)|%(objecttype)
+--format=%(refname:short)>%(upstream:short) refs/heads
+--format=%%%41%zz%(objectname)%
+--format=x
+nothing
+END
+q "--format='%(refname:short)' %(objectname) %(objecttype)%0a--%00" refs/tags; q --format "%(refname)	%(upstream:short)" 'refs/heads/[a-m]*'; q ''
+Q=merge-base; { while IFS= read -r line; do q $line; done <<'END'
+--is-ancestor HEAD HEAD
+--is-ancestor HEAD~1 HEAD
+--is-ancestor HEAD HEAD~1
+END
+} | sed 's/^= 128$/= 2/' # no such commit
+E=1; Q=rev-parse; while IFS= read -r line; do q $line; done <<'END'
+main@{u}
+main@{upstream}
+topic@{U} a/c@{UPSTREAM}
+a/b@{u}
+x-y@{u}
+nope@{u}
+refs/heads/main@{u}
+HEAD@{u}
+@{u}
+--verify main@{u}
+--verify -q a/b@{u}
+--verify -q nope@{u}
+main@{u}~1 main@{u}^{tree} main@{u}:a
+--abbrev-ref main@{u}
+--abbrev-ref topic@{u} a/c@{u}
+--abbrev-ref a/b@{u}
+--symbolic-full-name main@{u} topic@{u}
+--short main@{u}
+--symbolic HEAD main HEAD~0 HEAD:a main@{u}
+--symbolic --symbolic-full-name main
+--symbolic-full-name --symbolic main
+--symbolic --abbrev-ref main
+--symbolic --short main
+--symbolic --verify main
+--symbolic nope
+--end-of-options HEAD
+--end-of-options
+--verify --end-of-options HEAD
+--short --end-of-options HEAD
+-q --end-of-options HEAD
+--verify -q --end-of-options nope
+--git-dir --end-of-options main
+--git-path=HEAD
+--git-path=
+--verify --git-path=HEAD
+--git-path=objects --show-toplevel
+--show-superproject-working-tree
+--show-superproject-working-tree --show-toplevel
+END
+}
+all n n/d wt b.git det none super super/lib/sub super/lib/sub/d super/in/other n/.git
+E=; Q=merge-base; cd "$HOME/n"; while IFS= read -r line; do q $line; done <<'END'
+--is-ancestor main main
+--is-ancestor side main
+--is-ancestor main side
+--is-ancestor topic late
+--is-ancestor ann light
+--all side late
+-a main topic
+END"#
+
+const ASK_REMOTES: str = r#"Q=remote; one() { q; q -v; q --verbose; q get-url origin; q get-url --push origin; q get-url --push up/stream; q get-url two; q get-url nope; }; all n n/d b.git none
+cd "$HOME/n"; for i in 1 2 3 4 5 6 7 8 9 10 11 12; do git config remote.r$i.url u$i; git config --add remote.r$i.pushurl p$i; git config --add remote.r$i.pushurl q$i; done; q; q -v; for i in 1 2 3 4 5 6 7 8 9 10 11 12; do git config --remove-section remote.r$i; done
+git config url.git@h:.insteadOf https://example.com/; q; git config --remove-section url.git@h:
+Q=for-each-ref; git config core.warnAmbiguousRefs false; q '--format=%(refname:short)'; git config --unset core.warnAmbiguousRefs; for v in 5 12 no; do git config core.abbrev $v; q '--format=%(objectname:short)'; done; git config --unset core.abbrev"#
+
+fn asking_refs(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Process } fails { bgit.cli.lab.Broken } {
+    let _ = bgit.cli.lab.sh(l, REFS, [])?
+    let asked = asked_same(l, "$TELL$ASK_REFS", "refs and revisions")? + asked_same(l, "$TELL$ASK_REMOTES", "remotes")?
+    let left = left_to_git(l, "n", ["symbolic-ref", "symbolic-ref HEAD refs/heads/topic", "symbolic-ref -d HEAD", "symbolic-ref -m x HEAD refs/heads/topic", "symbolic-ref --no-recurse HEAD", "for-each-ref --format=%(authorname)", "for-each-ref --format=%(refname:strip=2)", "for-each-ref --format=%(", "for-each-ref --format=%(HEAD)", "for-each-ref --sort=-creatordate",
+        "for-each-ref --sort=objectname", "for-each-ref --contains HEAD", "for-each-ref --points-at HEAD", "for-each-ref --shell", "for-each-ref --count=-1", "for-each-ref --stdin", "remote add x y", "remote remove origin", "remote rename origin x", "remote set-url origin x", "remote show origin", "remote prune origin", "remote update", "remote -v show",
+        "remote get-url", "remote get-url --all origin", "remote --push", "merge-base --is-ancestor nope main", "merge-base --is-ancestor main", "merge-base --is-ancestor --all main topic", "merge-base --octopus main topic", "merge-base --fork-point main topic", "rev-parse main@{1}", "rev-parse main@{push}", "rev-parse main@{yesterday}", "rev-parse --end-of-options -x", "rev-parse --show-ref-format"])?
+    // A URL that git rewrites, in any file of the config, is git's to tell.
+    let urls = bgit.cli.lab.sh(l, r#"cd n; try() { c=0; out=$("$BGIT" "$@" 2>/dev/null) || c=$?; echo "$c$out"; }; git config -f ../glob url.git@h:.pushInsteadOf https://example.com/
+GIT_CONFIG_GLOBAL=$HOME/glob; export GIT_CONFIG_GLOBAL; try remote -v; try remote get-url origin; try --json remote | cut -c1-9; try remote | tr '\n' ' '; git config remote.lone.fetch x; GIT_CONFIG_GLOBAL=/dev/null; try remote -v; try remote get-url lone; git config --remove-section remote.lone"#, [])?
+    need(urls == "2\n2\n2{\"error\"\n0B origin two up/stream 2\n2\n", "rewritten and missing URLs end with ${urls.replace("\n", " ")}")?
+    for (words, start) in [("--json symbolic-ref HEAD", "{\"name\":\"HEAD\",\"target\":\"refs/heads/main\"}"), ("--json for-each-ref refs/heads/main", "{\"refs\":[{\"refname\":\"refs/heads/main\",\"short\":\"main\",\"sha\":\""), ("--json remote get-url origin", "{\"name\":\"origin\",\"url\":\"https://example.com/o.git\"}"), ("--json remote", "{\"remotes\":[{\"name\":\"B\",\"fetch\":\"b\",\"push\":[\"b\"]},"), ("--json merge-base --is-ancestor main main", "{\"is_ancestor\":true}")] {
+        let (code, out, wrong) = bgit.cli.lab.tool(l, "n", words.split(" "))?
+        need(code == 0 && wrong == "" && out.starts_with(start) && out.ends_with("\n") && !out.ends_with("\n\n"), "`$words` says $out$wrong")?
+    }
+    "$asked questions in 11 places, as git symbolic-ref, for-each-ref, merge-base, remote and rev-parse; ${left + 5} forms left to git"
+}
+
+// ---- 30: ls-files and status --------------------------------------------------------------------------------------------------------
+
+const NAMES_IN: str = r#"git init -q -b main up; git -C up commit -q --allow-empty -m 1; git -C up commit -q --allow-empty -m 2; git init -q -b main w; cd w; mkdir -p d/e ab/c 'sp ace' '[x]' empty; for f in a b.c d/f d/g.c d/e/h ab/c/i 'sp ace/j' '[x]/k.c' é ab/é 'd*' -dash .dot; do echo "$f" > "./$f"; done; echo t > "$(printf 'tab\there')"; echo q > 'quo"te'; echo b > 'back\slash'
+git add -A; git -c protocol.file.allow=always submodule --quiet add ../up sub 2>/dev/null; git -c protocol.file.allow=always submodule --quiet add ../up d/mod 2>/dev/null; git commit -qm 1; echo n > new; git add new; git rm -q --cached a; rm b.c; echo i > i; git add -N i; cd ..
+git init -q -b main x; cd x; mkdir d; echo 1 > d/f; echo 1 > a; echo 1 > z; git add .; git commit -qm 1; git checkout -q -b s; echo 2 > d/f; git rm -q a; git commit -qam 2; git checkout -q main; echo 3 > d/f; echo 3 > a; git commit -qam 3; git merge -q s > /dev/null 2>&1 || :; cd ..; cp -R w nq; git -C nq config core.quotePath false; git clone -q --bare up b.git; git init -q -b main none"#
+
+const ASK_NAMES: str = r#"Q=ls-files; one() { E=1; while IFS= read -r line; do q $line; done <<'END'
+
+--cached
+-z
+-z --cached
+a
+d
+d/
+./d/
+.
+./
+d/f a
+d/f d
+*.c
+d/*
+*/*
+[ad]
+?
+--error-unmatch a
+--error-unmatch d/f nope
+--error-unmatch d d/f
+--error-unmatch d/f d/f *f
+--error-unmatch nope
+--error-unmatch nope other/x a
+-z --error-unmatch f
+sub
+sub/
+d/mod/
+a/
+nope
+-- a
+-- -dash
+--error-unmatch -- new i
+d//f
+d/../a
+END
+q 'sp ace'; q '[x]'; q '[x]/*.c'; q é; q 'd*'; q 'd\*'; case $at in *'['*) ;; *) q "$PWD"; q "$PWD/f";; esac; q "$HOME/${at%%/*}/a"; case $at in */*) q ..; q ../d; q ../a ../nope; q '../*.c';; esac; }
+set -f; all w w/d w/ab w/empty x x/d nq nq/ab none; all 'w/sp ace' 'w/[x]'; cd "$HOME/w/d/e"; q; q ../..; q ../f ../../a; q h"#
+
+fn names(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Process } fails { bgit.cli.lab.Broken } {
+    let _ = bgit.cli.lab.sh(l, NAMES_IN, [])?
+    let asked = asked_same(l, "$TELL$ASK_NAMES", "ls-files")?
+    let left = left_to_git(l, "w", ["ls-files -o", "ls-files -s", "ls-files --stage", "ls-files -m", "ls-files -d", "ls-files -u", "ls-files --others --exclude-standard", "ls-files --full-name", "ls-files --deduplicate", "ls-files :/a", "ls-files :!a", "ls-files *.c/", "ls-files ../..", "ls-files --with-tree=HEAD"])? + left_to_git(l, "b.git", ["ls-files"])? + left_to_git(l, "w/.git", ["ls-files"])?
+    let states: u64 = 0
+    let _ = bgit.cli.lab.sh(l, "cp -R w staged; git -C staged/sub checkout -q HEAD~1; git -C staged add sub; cp -R w moved; git -C moved/sub checkout -q HEAD~1; cp -R w dirty; echo x > dirty/sub/x; cp -R moved plainsub; rm plainsub/.gitmodules", [])?
+    for at in ["w", "x", "nq", "staged", "moved", "dirty", "plainsub", "none"] {
+        for (git, own) in [("-z", "-z"), ("-z -uall", "--null -uall"), ("--ignore-submodules", "--ignore-submodules"), ("--ignore-submodules=all", "--ignore-submodules=all"), ("--ignore-submodules=all -z -uno", "-uno -z --ignore-submodules=all")] { told_alike(l, at, "status --porcelain --branch --no-renames $git", "status $own")?; states += 1 }
+    }
+    // A new commit of a submodule that is staged is seen, also with a .gitmodules. With a setting that may hide what is not staged, git is asked.
+    let seen = bgit.cli.lab.sh(l, "\"$$BGIT\" -C staged status | grep ' sub$$'; \"$$BGIT\" -C plainsub status | grep ' sub$$'; for at in moved dirty staged; do git -C $$at config -f .gitmodules submodule.sub.ignore all; c=0; \"$$BGIT\" -C $$at status > out 2>/dev/null || c=$$?; echo $$c; done", [])?
+    need(seen == "M  sub\n M sub\n4\n4\n0\n", "submodules show as ${seen.replace("\n", "|")}")?
+    "$asked questions about odd names in 12 folders, as git ls-files; $states views of 8 checkouts, as git status -z and --ignore-submodules; $left forms left to git"
+}
+
+/// Both programs in the same folder, with words of their own. Unlike `lab.same` this starts bgit, so that its threads take part.
+fn told_alike(l: bgit.cli.lab.Lab, at: str, git: str, own: str) needs { std.sys.Env, std.sys.Process } fails { bgit.cli.lab.Broken } {
+    let script = "cd \"$$at\"; c=0; \"$$p\" $$w > ../said 2>/dev/null || c=$$?; tr '\\000' '\\001' < ../said; echo \"= $$c\""
+    let want = bgit.cli.lab.sh(l, "at=$$1; p=git; w=$$2; $script", [at.clone(), git.clone()])?
+    let got = bgit.cli.lab.sh(l, "at=$$1; p=$$BGIT; w=$$2; $script", [at.clone(), own.clone()])?
+    if want != got { fail bgit.cli.lab.broken("in $at, `git $git` and `bgit $own`: ${bgit.cli.lab.unlike(want, got)}") }
+}
+
+// ---- 31: a large checkout ------------------------------------------------------------------------------------------------------------
+
+const LARGE: str = r#"git init -q -b main g; cd g; i=0; while [ $i -lt 90 ]; do mkdir -p "p$i/q" "p$i.x"; for j in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do echo "$i $j" > "p$i/f$j"; echo "$j $i" > "p$i/q/g$j"; done; echo "$i" > "p$i.x/h"; echo "$i" > "top$i"; i=$((i+1)); done; git add .; git commit -qm 1; sleep 1.1; git update-index -q --refresh"#
+
+const STIR: str = r#"cd g; for w in "$@"; do k=${w%%:*}; n=${w#*:}; p="p$n"; case $k in
+edit) echo more >> "$p/f3";; same) printf X | dd of="$p/f4" bs=1 conv=notrunc 2>/dev/null;; touch) touch "$p/f5" "$p/f10";; gone) rm -f "$p/q/g1";; folder) rm -rf "$p/q";; mode) chmod +x "$p/f6";; link) rm -f "$p/f7"; ln -s f8 "$p/f7";; swap) rm -rf "$p.x"; ln -s "$p" "$p.x";; file) rm -rf "$p.x"; echo f > "$p.x";; new) echo n > "$p/n$n";; into) rm -rf "$p/f9"; mkdir -p "$p/f9"; echo z > "$p/f9/z";; stage) git add -A "$p" 2>/dev/null || :;; esac; done"#
+
+fn large(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Process } fails { bgit.cli.lab.Broken } {
+    let _ = bgit.cli.lab.sh(l, LARGE, [])?
+    let r = std.rand.seeded(l.seed * 7919 + 31)
+    let kinds: Vec<str> = ["edit", "same", "touch", "gone", "folder", "mode", "link", "swap", "file", "new", "into", "stage"]
+    let asked: u64 = 0
+    for round in 0..l.rounds + 1 {
+        if round > 0 {
+            let words: Vec<str> = []
+            for _ in 0u64..14 { words.push("${kinds[r.below(12)]}:${r.below(90)}") }
+            let _ = bgit.cli.lab.sh(l, STIR, words)?
+        }
+        for (git, own) in [("status --porcelain --branch --no-renames", "status"), ("status --porcelain --branch --no-renames -uall -z", "status -uall -z"), ("diff --no-renames --name-status", "changed-files"), ("diff --no-renames --numstat HEAD", "diff-stat HEAD"), ("diff --no-renames --full-index", "diff"), ("status --porcelain --branch --no-renames -- p1 p2", "status -- p1 p2")] {
+            told_alike(l, "g", git, own) catch { bgit.cli.lab.Broken { what } => fail bgit.cli.lab.broken("seed ${l.seed}, round $round: $what") }
+            asked += 1
+        }
+    }
+    "$asked views of a checkout of 3,780 files, looked at by several threads, on ${l.rounds} random states (seed ${l.seed}): as git's"
+}
+
+// ---- 32: blame ------------------------------------------------------------------------------------------------------------------------
+
+const WHO: [str; 5] = ["A U Thor <a@example.com> 1700000000 +0000", "Åsa Öberg <asa@example.com> 1710000000 +0130", "日本 太郎 <t@example.com> 1720000000 +0900", "Bo ✅ é <bo@example.com> 1600000000 -0330", "Old Name <old@example.com> 1500000000 -0800"]
+
+/// `lines` with those from `at` to `end` replaced.
+fn spliced(lines: Vec<str>, at: u64, end: u64, by: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = lines[..at].to_vec()
+    for x in by { out.push(x.clone()) }
+    for x in lines[end..] { out.push(x.clone()) }
+    out
+}
+
+/// Random history of one file with a twin: edits, renames, branches, and merges that take lines of both sides. Gives the stream
+/// and the path of the file in each commit.
+fn tangle(mut r: std.rand.Rng, n: u64) -> (std.bytes.Bytes, Vec<str>) {
+    let out = std.bytes.Bytes.new()
+    let texts: Vec<Vec<str>> = []
+    let paths: Vec<str> = []
+    for k in 0..n {
+        let lines: Vec<str> = []
+        let path: str = "file.txt"
+        let from: u64 = 0
+        let other: Option<u64> = .None
+        if k == 0 { for i in 0u64..50 { lines.push(if i % 6 == 0 { "" } else if i % 6 == 1 { "}" } else { "line $i of the first text" }) } }
+        else {
+            from = if r.below(3) == 0 { r.below(k) } else { k - 1 }
+            path = paths[from].clone()
+            lines = texts[from].clone()
+            if k > 3 && r.below(4) == 0 {
+                let o = r.below(k)
+                if o != from {
+                    other = .Some(o)
+                    let b = texts[o].clone()
+                    let at = r.below(b.len() + 1)
+                    let end = std.num.min(at + r.below(20), b.len())
+                    lines = spliced(lines, std.num.min(at, lines.len()), std.num.min(end, lines.len()), b[at..end].to_vec())
+                }
+            }
+            for _ in 0..r.below(4) {
+                let at = r.below(lines.len() + 1)
+                let what = r.below(4)
+                if what == 0 { let fresh: Vec<str> = []; for j in 0..1 + r.below(3) { fresh.push("new $k.$j") }; lines = spliced(lines, at, at, fresh) }
+                else if what == 1 { lines = spliced(lines, at, std.num.min(at + r.below(4), lines.len()), []) }
+                else if at < lines.len() { lines[at] = if what == 2 { "changed in $k" } else { "}" } }
+            }
+            if r.below(6) == 0 { path = if path == "file.txt" { "d/moved $k.txt" } else if r.below(2) == 0 { "file.txt" } else { "d/é$k" } }
+        }
+        let text = std.text.join(lines, "\n")
+        if lines.len() > 0 && r.below(8) != 0 { text.push("\n") }
+        let twin = "$text and the twin\n"
+        out.push_str("commit refs/heads/b$k\nmark :${k + 1}\nauthor ${WHO[r.below(5)]}\ncommitter C <c@example.com> ${1700000000 + k * (r.below(3) * 50)} +0000\ndata 1\nm\n")
+        if k > 0 { out.push_str("from :${from + 1}\n") }
+        if other is .Some(o) { out.push_str("merge :${o + 1}\n") }
+        out.push_str("deleteall\nM 100644 inline \"$path\"\ndata ${text.len()}\n$text\n")
+        if r.below(3) != 0 { out.push_str("M 100644 inline twin\ndata ${twin.len()}\n$twin\n") }
+        texts.push(lines)
+        paths.push(path)
+    }
+    (out, paths)
+}
+
+const ASK_BLAME: str = r#"Q=blame; while IFS='|' read -r rev lines path; do set --; if [ -n "$lines" ]; then set -- -L "$lines"; fi; if [ -n "$rev" ]; then set -- "$@" "$rev"; fi; q "$@" -- "$path"; done < ../questions"#
+
+/// Lines that are not committed carry the time of the call.
+const NOW: str = r#" | sed -E 's/(Not Committed Yet +)[0-9]{4}-[0-9-]+ [0-9:]+ /\1NOW /'"#
+
+/// Which line of which commit each line was, from git and from the JSON of bgit.
+fn sources(l: bgit.cli.lab.Lab, at: str, rev: str, path: str) needs { std.sys.Env, std.sys.Process } fails { bgit.cli.lab.Broken } {
+    let want = bgit.cli.lab.sh(l, r#"cd "$1"; git -c core.quotePath=false blame --line-porcelain "$2" -- "$3" | awk 'head == 0 { id = $1 " " $2 " " $3; head = 1; next } /^\t/ { print id " " name; head = 0; next } $1 == "filename" { name = substr($0, 10) }'"#, [at.clone(), rev.clone(), path.clone()])?
+    let (code, out, wrong) = bgit.cli.lab.tool(l, at, ["--json", "blame", rev.clone(), "--", path.clone()])?
+    need(code == 0, "blame --json $rev -- $path ends with $code: $wrong")?
+    let v = std.json.Value.parse(out) catch { std.json.Bad { .. } => fail bgit.cli.lab.broken("blame --json is no JSON") }
+    let got = std.bytes.Bytes.new()
+    let list = bgit.cli.lab.part(v, "ranges")?
+    for i in 0..list.len() {
+        let .Some(x) = list.at_view(i) else { break }
+        let source = bgit.cli.lab.part(x, "source_line")?.as_u64() ?? 0
+        let line = bgit.cli.lab.part(x, "line")?.as_u64() ?? 0
+        let id = bgit.cli.lab.part(x, "commit")?.as_str() ?? ""
+        let name = bgit.cli.lab.part(x, "path")?.as_str() ?? ""
+        for k in 0..bgit.cli.lab.part(x, "count")?.as_u64() ?? 0 { got.push_str("$id ${source + k} ${line + k} $name\n") }
+    }
+    if want != bgit.util.text(got) { fail bgit.cli.lab.broken("the sources of $rev -- $path: ${bgit.cli.lab.unlike(want, bgit.util.text(got))}") }
+}
+
+fn blaming(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { bgit.cli.lab.Broken } {
+    let asked: u64 = 0
+    // git before 2.56 prints one digit more than bgit when no commit without a parent is there. Then four digits have to do.
+    let old = bgit.cli.lab.sh(l, "git init -q -b main v; cd v; echo 1 > a; git add a; git commit -qm 1; echo 2 >> a; git commit -qam 2; git blame -L 2,2 a | cut -d ' ' -f 1 | tr -d '\\n' | wc -c", [])?.trim() != "7"
+    let ids: str = if old { " | sed -E 's/^(\\^?[0-9a-f]{4})[0-9a-f]* /\\1 /'" } else { "" }
+    for i in 0..l.rounds {
+        let r = std.rand.seeded(l.seed * 1000003 + 500 + i)
+        asked += blame_round(l, "h$i", ids, mut r, i % 2 == 1) catch { bgit.cli.lab.Broken { what } => fail bgit.cli.lab.broken("seed ${l.seed}, round $i: $what") }
+    }
+    let _ = bgit.cli.lab.sh(l, r#"git init -q -b main o; cd o; mkdir -p d/e; printf 'one\r\ntwo\n\nno end' > d/f; : > empty; ln -s d/f link; printf 'a\0b\n' > bin; echo x > 'sp ace'; git add .; git commit -qm 1; printf 'one\r\ntwo\nthree\nno end' > d/f; git commit -qam 2; echo key > .env; git add -f .env; git commit -qm s; git tag -a -m t v1; git clone -q --bare . ../ob.git; git clone -q --depth 1 "file://$PWD" ../shallow"#, [])?
+    let odd_files = r#"Q=blame; cd o; q d/f; q -L 2,3 d/f; q -L2 d/f; q -L ,2 -- d/f; q HEAD d/f; q HEAD~1 -- d/f; q v1 d/f; q ./d//f; q empty; q link; q bin; q 'sp ace'; cd d; q f; q ../link; q ../d/f; q "$HOME/o/d/f"; cd "$HOME/ob.git"; q HEAD -- d/f; q main -- 'sp ace'; cd ../shallow; q d/f; cd ../o; for v in 5 12 39 40 no; do git config core.abbrev $v; q d/f; done; git config --unset core.abbrev; git config diff.algorithm myers; q d/f; git config --unset diff.algorithm"#
+    asked += asked_same(l, "{ $TELL$odd_files; }$ids", "blame of odd files")?
+    let left = left_to_git(l, "o", ["blame", "blame nope", "blame d", "blame HEAD nope", "blame -L 9,12 d/f", "blame -L 0,1 d/f", "blame -L /x/ d/f", "blame -L :f d/f", "blame -w d/f", "blame -M d/f", "blame -C d/f", "blame -s d/f", "blame -e d/f", "blame --porcelain d/f", "blame --root d/f", "blame --reverse HEAD~1..HEAD d/f", "blame HEAD~1.. -- d/f", "blame nope -- d/f", "blame ../x"])?
+    let odd = bgit.cli.lab.sh(l, r#"cd o; try() { c=0; out=$("$BGIT" blame "$@" 2>/dev/null) || c=$?; echo "$c$out" | cut -c1-40; }
+for s in 'blame.date short' 'blame.showEmail true' 'diff.algorithm histogram' 'diff.indentHeuristic false' 'diff.x.textconv cat'; do set -- $s; git config "$1" "$2"; try d/f; git config --unset "$1"; done; try .env; try HEAD -- .env; git config -f ../g blame.showRoot true; (export GIT_CONFIG_GLOBAL="$HOME/g"; try d/f)"#, [])?
+    need(odd == "4\n4\n4\n4\n4\n3\n3\n4\n", "blame with settings and secrets ends with ${odd.replace("\n", " ")}")?
+    "$asked questions on ${l.rounds} random histories with renames and merges (seed ${l.seed}) and on odd files: the lines, commits and sources are those of git blame; ${left + 6} forms left to git, 2 secrets refused"
+}
+
+fn blame_round(l: bgit.cli.lab.Lab, at: str, ids: str, mut r: std.rand.Rng, staged: bool) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { bgit.cli.lab.Broken } {
+    let n: u64 = 30
+    let (stream, paths) = tangle(mut r, n)
+    bgit.cli.lab.write(l, "$at.txt", stream)?
+    let _ = bgit.cli.lab.sh(l, "git init -q -b main $at; cd $at; git fast-import --quiet < ../$at.txt; git checkout -q -B main b${n - 1}; case $$1 in 0) git repack -adq;; 1) git repack -adq; git commit-graph write --reachable 2>/dev/null;; 2) printf 'New Name <new@example.com> <old@example.com>\\nBo Real <bo@example.com>\\n' > .mailmap;; esac", ["${r.below(4)}"])?
+    let list = std.bytes.Bytes.new()
+    for _ in 0u64..12 {
+        let k = r.below(n)
+        let a = 1 + r.below(30)
+        let form = r.below(5)
+        let lines: str = if form == 0 { "" } else if form == 1 { "$a,${a + r.below(8)}" } else if form == 2 { "$a,+${1 + r.below(9)}" } else if form == 3 { "$a,-${1 + r.below(9)}" } else { ",$a" }
+        list.push_str("b$k|$lines|${paths[k]}\n")
+    }
+    bgit.cli.lab.write(l, "questions", list)?
+    // Behind the end of the file git ends with 128 and bgit with 2.
+    let asked = asked_same(l, "{ ${TELL}cd $at; $ASK_BLAME; } | sed 's/^= 128$$/= 2/'$ids", "blame")?
+    for _ in 0u64..4 { let k = r.below(n); sources(l, at, "b$k", paths[k])?; asked += 1 }
+    // The checkout, as it is and after an edit, staged or not.
+    let last = paths[n - 1].clone()
+    bgit.cli.lab.write(l, "questions", "||$last\n|3,9|$last\n|,4|$last\n")?
+    let checkout = "{ ${TELL}cd $at; $ASK_BLAME; }$NOW$ids"
+    asked += asked_same(l, checkout, "blame of the checkout")?
+    let _ = bgit.cli.lab.sh(l, "cd $at; { echo first; cat \"$$1\"; echo last; } > ../t; sed 7d ../t > \"$$1\"${if staged { "; git add ." } else { "" }}", [last])?
+    asked + asked_same(l, checkout, "blame of an edited checkout")?
+}
+
+// ---- 33: a pack that is cut under an open repository -------------------------------------------------------------------------------------
+
+fn file_of(mut r: bgit.Repo, rev: str) -> str needs { std.sys.Fs } { try { if r.show_file(rev, "f")?.data.len() > 0 { "read" } else { "empty" } } catch { bgit.GitError { code, .. } => code.slug().clone() } }
+
+fn cut_open(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { bgit.cli.lab.Broken } {
+    let _ = bgit.cli.lab.sh(l, "git init -q -b main k; cd k; i=0; while [ $$i -lt 60 ]; do echo \"$$i $$(echo $$i | git hash-object --stdin) $$i\" >> f; git add f; git commit -qm $$i; i=$$((i+1)); done; git gc -q; chmod u+w .git/objects/pack/*", [])?
+    let pack = bgit.cli.lab.sh(l, "ls k/.git/objects/pack/*.pack", [])?.trim().clone()
+    let whole = bgit.cli.lab.read(l, pack)?
+    let cuts: u64 = 0
+    for part in [0u64, 1, 12, 32, 500, 4000] {
+        let r = bgit.open("${l.dir}/k", bgit.Options {}) catch { bgit.GitError { message, .. } => fail bgit.cli.lab.broken("the repository does not open: $message") }
+        defer bgit.close(move r)
+        need(file_of(mut r, "HEAD~30") == "read", "a whole pack is not read")?
+        // In place, under the map of the open repository: the next question has to see it before it reads.
+        bgit.cli.lab.write(l, pack, whole[..std.num.min(part, whole.len() - 1)])?
+        let after = file_of(mut r, "HEAD~7")
+        need(after == "corrupt" || after == "busy", "a pack cut to $part bytes gives $after")?
+        bgit.cli.lab.write(l, pack, whole)?
+        let again = file_of(mut r, "HEAD~7")
+        need(again == "read", "the pack is whole again, but the answer is $again")?
+        cuts += 1
+    }
+    "a pack cut in place $cuts times under an open repository: a clean error, and right answers once it is whole again"
+}

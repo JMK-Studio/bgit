@@ -12,9 +12,9 @@ Two packages in one workspace:
 - `src/` is the library `bgit`. It has `caps: [.Fs]`, starts nothing and provides nothing outside `test` blocks. Only `bgit.init`,
   `Repo.add` and `Repo.commit` write.
 - `cli/` is the program `bgit.cli`. `cli/main.blood` has the only `provide`: the host, `std.os.Libc` for the owner of a file and the
-  telemetry log, threads for the syncs (`HostSystem`, a layer of `bgit.System`), and `btelemetry.TelemetrySys`.
+  telemetry log, threads (`std.tasks.PoolTasks`) for the syncs (`HostSystem`, a layer of `bgit.System`) and for `Repo.look_ahead`, and `btelemetry.TelemetrySys`.
   `cli/torture.blood`, `cli/torture_write.blood`, `cli/torture_merge.blood`, `cli/torture_telemetry.blood`,
-  `cli/torture_plumbing.blood` and `cli/lab.blood` are the only files that start other programs.
+  `cli/torture_plumbing.blood`, `cli/torture_queries.blood` and `cli/lab.blood` are the only files that start other programs.
 
 The public API and every difference from Git stand in [README.md](README.md). Change them together with the code.
 
@@ -28,6 +28,7 @@ The public API and every difference from Git stand in [README.md](README.md). Ch
 |---|---|
 | `api`, `api_write`, `render`, `json`, `bridge`, `error` | the public side; `api_write` has `add` and `commit` |
 | `api_init`, `api_parse` | making a repository; what `rev-parse` asks: where a folder lies, which object a revision names, short ids |
+| `api_query`, `blame`, `rename`, `mailmap` | refs, symbolic refs, tracked files and ancestry for scripts; who wrote a line, with Git's search for a renamed file |
 | `repo`, `disk`, `config` | finding the repository; reading its files without following links |
 | `odb`, `midx`, `cgraph` | objects, packs, multi-pack-index, commit-graph |
 | `refs`, `graph`, `commit`, `tree` | refs, history, merge bases, revisions |
@@ -37,11 +38,12 @@ The public API and every difference from Git stand in [README.md](README.md). Ch
 | `write`, `stage`, `record`, `ident` | locks, loose objects and logs; the next index file; trees and commits; who and when |
 | `unfinished` | the merge that `git merge` left open: `MERGE_HEAD`, `MERGE_MODE`, `MERGE_MSG`, and their end |
 | `cli/args`, `cli/message`, `cli/main`, `cli/plumbing` | flags, help and the names for telemetry; the message of `-m` and `-F`; the commands; `init` and `rev-parse` |
+| `cli/settings`, `cli/queries` | `config` and the search for the system's file; `symbolic-ref`, `for-each-ref`, `remote`, `ls-files` and `blame` |
 
 ## Rules for changes
 
 - **Stock Git is the judge.** A new answer gets a comparison in `cli/torture.blood`. What writes gets a case in
-  `cli/torture_write.blood`, a merge one in `cli/torture_merge.blood`, `init` and `rev-parse` in `cli/torture_plumbing.blood`: Git and bgit do the same work in twin repositories, and the
+  `cli/torture_write.blood`, a merge one in `cli/torture_merge.blood`, `init` and `rev-parse` in `cli/torture_plumbing.blood`, the other questions of scripts in `cli/torture_queries.blood`: Git and bgit do the same work in twin repositories, and the
   ids have to be the same, and so have the names of the files in the Git folder. Compare with Git's global configuration masked.
   Require a successful `git fsck --full --strict` on both sides of each write comparison.
 - **Fail closed.** What bgit cannot read as Git would is a typed error, never a guess. Damage is `Corrupt`, a way out of the
@@ -58,7 +60,7 @@ The public API and every difference from Git stand in [README.md](README.md). Ch
   from Git's configuration; bgit never makes one up. Do not add a way to push or to move a ref by force.
 - **Every wrong word on the command line ends with exit code 2**, names the word and shows a command that works. A new flag stands in
   `COMMANDS` (`cli/args.blood`) with its help. Never ignore a flag.
-- In 2.5.4, keep `log -N`, `-n N`, `--limit N` and `--limit=N` on one count and duplicate check. Route `diff --stat` to
+- Keep `log -N`, `-n N`, `--limit N` and `--limit=N` on one count and duplicate check. Route `diff --stat` to
   `diff-stat` and `--name-only` to `changed-files`. Check 24 covers these, `log --oneline`, the status aliases and error hints.
 - Check 11 always covers seed 253 round 16. Use corrected dates for merge bases only if all layers have GDA2.
   Compare each candidate with the remaining bases by reachability. Keep the date slack for ahead and behind counts.
@@ -77,6 +79,17 @@ The public API and every difference from Git stand in [README.md](README.md). Ch
   counts for what follows it. Never answer from another HEAD than the one of the folder.
   Check 27 compares `--path-format=absolute`, repeatable `--git-path <path>` (including hook settings), `--show-prefix`,
   `--show-cdup`, `--is-inside-git-dir`, upstream refs and tree paths with Git.
+- **The questions of scripts are byte for byte Git's (since 2.6.0)**: `config`, `remote`, `ls-files`, `for-each-ref`, `symbolic-ref`, `blame`.
+  A shim asks Git next after exit code 2 or 4 with an empty standard output. So refuse before the first byte is printed, and never
+  guess. They read only: a form that would write is exit code 2.
+- **Where the system's config file is, only Git knows.** `system_file` (`cli/settings.blood`) gives `Known` or `Guess`. With a `Guess`, a setting
+  in one of the files that could change the answer is `Unsupported`.
+- **Files of the store are checked once per question.** `Store.scan` raises `gen`; `whole` runs for a pack, index or multi-pack-index only when
+  its `gen` is older. After a failed bound or inflate, `stored` raises `gen` and tries once more. Check 33 cuts a pack under an open `Repo`.
+- **Threads change no answer.** `Repo.look_ahead` only makes `lstat` calls ahead (`work.ahead`, 1,024 rows or more, cut between folders). `examine`
+  uses them for the same index and settings and for one second. The library's other functions need no `Tasks`, because callers rely on it.
+- `blame` follows `blame.c` and `diffcore-rename.c`: `trimmed` leaves the equal end out as `xdi_diff` does, and `rename.source` scores as Git does.
+  Run check 32 with new seeds after each change.
 - **Telemetry stays in `main`.** Only `bgit.cli` depends on `btelemetry`, never the library. `main` starts one span and finishes it on
   its one way out. `label` (`cli/args.blood`) gives a word of `COMMANDS`, `help`, `version` or nothing: never pass on a word of the
   user. It changes no answer and no exit code, and `--help` does not speak of it. The torture children run with
@@ -99,7 +112,9 @@ blood build --release -o ./bgit
 ./bgit torture-check --only 11 --seed 7 --rounds 20
 ./bgit torture-check --only 17 --seed 7 --rounds 20
 ./bgit torture-check --only 25 --seed 7 --rounds 20
+./bgit torture-check --only 31 --seed 253 --rounds 8
+./bgit torture-check --only 32 --seed 25429 --rounds 20
 bsynth scan --repo . --json
 ```
 
-The gate is 0 lint findings, 27/27 checks and 0 hazards. Use a new seed each time you change an answer.
+The gate is 0 lint findings, 33/33 checks and 0 hazards. Use a new seed each time you change an answer.

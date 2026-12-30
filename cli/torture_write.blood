@@ -463,7 +463,7 @@ fn read_aliases(l: bgit.cli.lab.Lab) -> u64 needs { std.sys.Env, std.sys.Process
         need(jc == 0 && oc == 0 && json == full, "$line changed JSON fields")?
         asked += 2
     }
-    for (line, hint) in [("ls-files", "git ls-files"), ("rev-parse --git-path", "git rev-parse --git-path HEAD"), ("diff src/app.blood", "bgit diff -- src/app.blood")] {
+    for (line, hint) in [("ls-files -o", "bgit ls-files"), ("branch -a", "git branch"), ("rev-parse --git-path", "git rev-parse --git-path HEAD"), ("diff src/app.blood", "bgit diff -- src/app.blood")] {
         let (code, out, err) = bgit.cli.lab.tool(l, "w", line.split(" "))?
         need(code == 2 && out == "" && err.contains("Try: $hint"), "wrong hint for $line: $err")?
         asked += 1
@@ -473,7 +473,7 @@ fn read_aliases(l: bgit.cli.lab.Lab) -> u64 needs { std.sys.Env, std.sys.Process
 
 fn command_line(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Process } fails { bgit.cli.lab.Broken } {
     let _ = bgit.cli.lab.sh(l, "git init -q -b main w; cd w; mkdir src; echo 1 > src/app.blood; echo r > README.md; git add .; git commit -qm 1; echo 2 >> README.md; git commit -qam 2; echo 3 >> README.md; git commit -qam 3; git branch topic; echo x >> src/app.blood", [])?
-    let commands: Vec<str> = ["init", "rev-parse", "status", "add", "commit", "log", "show", "diff", "diff-stat", "changed-files", "refs", "merge-base", "merge-tree", "call", "torture-check"]
+    let commands: Vec<str> = ["init", "rev-parse", "status", "add", "commit", "log", "show", "diff", "diff-stat", "changed-files", "refs", "merge-base", "merge-tree", "config", "remote", "ls-files", "for-each-ref", "symbolic-ref", "blame", "call", "torture-check"]
     let asked: u64 = 0
     // Help works everywhere, also outside a repository and behind other words, and says how to go on.
     for words in ["--help", "-h", "help"] {

@@ -1,0 +1,225 @@
+namespace bgit.blame
+
+// Which commit a line comes from, as `git blame` finds it (blame.c). Only the lines that somebody asked for are followed, from
+// the newest commit back: a commit that has the file as its parent has it costs a look at the trees, and one that changed it a
+// line diff. The walk ends as soon as every line has its commit.
+
+/// Lines of the final text that still look for their commit: `n` of them from line `at`, which stand from line `src` on in the
+/// file of the suspect. All count from 0.
+@derive(Copy)
+struct Run { at: u64, src: u64, n: u64 }
+
+/// A file in a commit that some lines may come from. The zero id stands for what is not committed.
+struct Suspect { commit: bgit.util.Oid, date: u64, path: str, ent: bgit.tree.Ent, runs: Vec<Run> }
+
+/// Lines that one commit has written: `count` from line `line` of the final text on, which were lines `source`... of `path` in
+/// `oid`. Both count from 1.
+pub struct Piece { pub oid: bgit.util.Oid, pub path: str, pub source: u64, pub line: u64, pub count: u64 }
+
+/// Content by id: the older side of one comparison is the newer side of the next.
+struct Held { a: (bgit.util.Oid, Vec<u8>), b: (bgit.util.Oid, Vec<u8>) }
+
+struct Walk { open: Vec<Suspect>, done: Vec<Piece>, trails: Map<str, bgit.tree.Trail>, held: Held }
+
+/// What the lines are of, before any commit is asked.
+pub struct Start { pub commit: bgit.util.Oid, pub path: str, pub ent: bgit.tree.Ent, pub data: Vec<u8> }
+
+fn blob(mut w: Walk, mut s: bgit.odb.Store, o: bgit.util.Oid) -> Vec<u8> needs { std.sys.Fs } fails { bgit.GitError } {
+    if w.held.a.0 == o { return w.held.a.1.clone() }
+    if w.held.b.0 == o { return w.held.b.1.clone() }
+    let out: Vec<u8> = []
+    s.want(o, bgit.odb.BLOB, mut out)?
+    w.held.b = std.mem.replace(mut w.held.a, (o, out.clone()))
+    out
+}
+
+/// The file at `path` in a commit.
+fn entry(mut w: Walk, mut g: bgit.graph.Graph, mut s: bgit.odb.Store, commit: bgit.util.Oid, path: str) -> Option<bgit.tree.Ent> needs { std.sys.Fs } fails { bgit.GitError } {
+    let tree = g.tree(mut s, commit)?
+    let t = w.trails.remove(path) ?? bgit.tree.trail(path)
+    let out = t.at(mut s, tree)?
+    w.trails.insert(path.clone(), t)
+    out
+}
+
+/// The lines of a suspect, added to what is known to be open for the same file of the same commit.
+fn push(mut w: Walk, mut g: bgit.graph.Graph, mut s: bgit.odb.Store, commit: bgit.util.Oid, path: str, ent: bgit.tree.Ent, runs: Vec<Run>) needs { std.sys.Fs } fails { bgit.GitError } {
+    if runs.len() == 0 { return }
+    for i in 0..w.open.len() { if w.open[i].commit == commit && w.open[i].path == path { w.open[i].runs.append_move(runs.clone()); return } }
+    let at = g.at(mut s, commit)?
+    w.open.push(Suspect { commit, date: g.nodes[at.to_u64()].date, path: path.clone(), ent, runs: runs.clone() })
+}
+
+/// xdi_diff without context leaves the equal end of both texts out, in steps of 1024 bytes, before it looks for the script. So
+/// a hunk near that end can lie elsewhere than in `git diff`. Gives the lengths that are left.
+fn trimmed(a: [u8], b: [u8]) -> (u64, u64) {
+    let least = std.num.min(a.len(), b.len())
+    let cut: u64 = 0
+    while cut + 1024 <= least && bgit.util.same(a[a.len() - cut - 1024..a.len() - cut], b[b.len() - cut - 1024..b.len() - cut]) { cut += 1024 }
+    let back: u64 = 0
+    while back < cut { back += 1; if a[a.len() - cut + back - 1] == '\n' { break } }
+    (a.len() - (cut - back), b.len() - (cut - back))
+}
+
+/// Split the lines of `runs` by the script that turns `old` into `new`: those that `old` has, with their places there, and the
+/// others. `runs` are in the order of `src`.
+fn passed(old: [u8], new: [u8], runs: Vec<Run>) -> (Vec<Run>, Vec<Run>) {
+    let (n1, n2) = trimmed(old, new)
+    let a = old[..n1]
+    let b = new[..n2]
+    let script = bgit.xdiff.between(a, b, bgit.xdiff.starts(a), bgit.xdiff.starts(b), .Myers)
+    let theirs: Vec<Run> = []
+    let ours: Vec<Run> = []
+    let first: u64 = 0
+    for r in runs {
+        let from = r.src
+        let end = r.src + r.n
+        // The changes before this run are behind the ones after it too.
+        while first < script.len() && script[first].i2 + script[first].n2 <= from { first += 1 }
+        let k = first
+        while from < end {
+            // The equal lines up to the next change, counted from the end of the last one.
+            let (base1, base2) = if k == 0 { (0u64, 0u64) } else { (script[k - 1].i1 + script[k - 1].n1, script[k - 1].i2 + script[k - 1].n2) }
+            let to = if k < script.len() { std.num.min(script[k].i2, end) } else { end }
+            if from < to {
+                theirs.push(Run { at: r.at + (from - r.src), src: base1 + (from - base2), n: to - from })
+                from = to
+            }
+            if from >= end || k >= script.len() { break }
+            let stop = std.num.min(script[k].i2 + script[k].n2, end)
+            if from < stop { ours.push(Run { at: r.at + (from - r.src), src: from, n: stop - from }); from = stop }
+            k += 1
+        }
+    }
+    (theirs, ours)
+}
+
+fn kind(mode: u32) -> u32 { mode & 61440 }
+
+/// The files that a commit has no more, for the search of a renamed file. For what is not committed the index is compared.
+fn removed(mut g: bgit.graph.Graph, mut s: bgit.odb.Store, ix: bgit.index.Index, parent: bgit.util.Oid, commit: bgit.util.Oid) -> Vec<bgit.rename.Gone> needs { std.sys.Fs } fails { bgit.GitError } {
+    let before = g.tree(mut s, parent)?
+    let all = bgit.spec.Spec { paths: [] }
+    let list: Vec<bgit.delta.Change> = if commit.is_zero() { bgit.delta.cached(mut s, .Some(before), ix, all)? } else { let after = g.tree(mut s, commit)?; bgit.delta.between(mut s, before, after, all)? }
+    [bgit.rename.Gone { path: c.path.clone(), ent: c.old } for c in list if c.new.mode == 0 && c.old.mode != bgit.tree.GITLINK]
+}
+
+/// pass_blame: hand each line of a suspect to the first parent that has it; the rest is the suspect's own.
+fn judge(mut w: Walk, mut g: bgit.graph.Graph, mut s: bgit.odb.Store, ix: bgit.index.Index, move x: Suspect, parents: Vec<bgit.util.Oid>, data: Option<Vec<u8>>) needs { std.sys.Fs } fails { bgit.GitError } {
+    let from: Vec<Option<(str, bgit.tree.Ent)>> = []
+    for p in parents {
+        let e = entry(mut w, mut g, mut s, p, x.path)?
+        let same = if e is .Some(y) { kind(y.mode) == kind(x.ent.mode) } else { false }
+        if !same { from.push(.None); continue }
+        let .Some(y) = e else { continue }
+        // Nothing has changed since this parent: every line is older.
+        if y.oid == x.ent.oid { push(mut w, mut g, mut s, p, x.path, y, x.runs)?; return }
+        from.push(.Some((x.path.clone(), y)))
+    }
+    for i in 0..parents.len() {
+        if !(from[i] is .None) { continue }
+        let gone = removed(mut g, mut s, ix, parents[i], x.commit)?
+        // What is not committed has no blob that could be read; without a deleted file there is nothing to compare it with.
+        if gone.len() == 0 { continue }
+        if data is .Some(_) { fail bgit.unsupported("a file that is not committed may have been renamed: commit it first") }
+        let .Some(k) = bgit.rename.source(mut s, x.path, x.ent, gone)? else { continue }
+        if gone[k].ent.oid == x.ent.oid { push(mut w, mut g, mut s, parents[i], gone[k].path, gone[k].ent, x.runs)?; return }
+        from[i] = .Some((gone[k].path.clone(), gone[k].ent))
+    }
+    let left = x.runs.clone()
+    left.sort_by { a, b => std.Ord.cmp(a.src, b.src) }
+    let new: Vec<u8> = []
+    let tried: Vec<bgit.util.Oid> = []
+    for i in 0..parents.len() {
+        let .Some((path, e)) = from[i].clone() else { continue }
+        // Another parent with the same content has nothing to add.
+        if tried.contains(e.oid) || left.len() == 0 { continue }
+        if tried.len() == 0 { new = if data is .Some(d) { d.clone() } else { blob(mut w, mut s, x.ent.oid)? } }
+        tried.push(e.oid)
+        let old = blob(mut w, mut s, e.oid)?
+        let (theirs, ours) = passed(old, new, left)
+        push(mut w, mut g, mut s, parents[i], path, e, theirs)?
+        left = ours
+    }
+    for r in left { w.done.push(Piece { oid: x.commit, path: x.path.clone(), source: r.src + 1, line: r.at + 1, count: r.n }) }
+}
+
+/// The commits of `count` lines from line `first` on (from 0), in the order of the lines. When `at.commit` is zero, the text is
+/// not committed: `head` is then the commit that it is compared with, and `ix` the index.
+pub fn lines(mut g: bgit.graph.Graph, mut s: bgit.odb.Store, at: Start, head: Option<bgit.util.Oid>, ix: bgit.index.Index, first: u64, count: u64) -> Vec<Piece> needs { std.sys.Fs } fails { bgit.GitError } {
+    let none: Vec<u8> = []
+    let w = Walk { open: [], done: [], trails: Map.new(), held: Held { a: (bgit.util.zero(), none.clone()), b: (bgit.util.zero(), none) } }
+    let all: Vec<Run> = [Run { at: first, src: first, n: count }]
+    if count == 0 { return [] }
+    if at.commit.is_zero() {
+        let parents: Vec<bgit.util.Oid> = if head is .Some(h) { [h] } else { [] }
+        judge(mut w, mut g, mut s, ix, Suspect { commit: at.commit, date: std.u64.MAX, path: at.path.clone(), ent: at.ent, runs: all }, parents, .Some(at.data.clone()))?
+    } else { push(mut w, mut g, mut s, at.commit, at.path, at.ent, all)? }
+    while w.open.len() > 0 {
+        // The newest first: then a commit that two ways lead to is asked once.
+        let k: u64 = 0
+        for i in 1..w.open.len() { if w.open[i].date > w.open[k].date { k = i } }
+        let last = w.open.len() - 1
+        w.open.swap(k, last)
+        let x = w.open.pop() catch { std.NotFound { .. } => break }
+        let node = g.at(mut s, x.commit)?
+        let parents: Vec<bgit.util.Oid> = [g.nodes[p.to_u64()].oid for p in g.nodes[node.to_u64()].parents]
+        judge(mut w, mut g, mut s, ix, x, parents, .None)?
+    }
+    w.done.sort_by { a, b => std.Ord.cmp(a.line, b.line) }
+    let out: Vec<Piece> = []
+    for p in w.done {
+        if out.len() > 0 {
+            let z = out.len() - 1
+            if out[z].oid == p.oid && out[z].path == p.path && out[z].line + out[z].count == p.line && out[z].source + out[z].count == p.source { out[z].count += p.count; continue }
+        }
+        out.push(Piece { oid: p.oid, path: p.path.clone(), source: p.source, line: p.line, count: p.count })
+    }
+    out
+}
+
+/// Which lines somebody asks for: `-L` with numbers.
+@derive(Copy, Eq)
+pub struct Span { pub first: u64, pub last: u64 }
+
+/// `<a>,<b>`, `<a>,+<n>`, `<a>,-<n>`, `<a>`, `<a>,` or `,<b>` (parse_range_arg), for a file of `total` lines. Patterns are Git's.
+pub fn span(text: str, total: u64) -> Span fails { bgit.GitError } {
+    let bad = bgit.bad_args("-L takes numbers, such as 10,20 or 10,+5, not \"$text\"")
+    let cut = text.find(",") ?? text.len()
+    let one: str = text[..cut].clone()
+    let two: str = if cut < text.len() { text[cut + 1..].clone() } else { "" }
+    if one == "" && two == "" { fail bad }
+    let a: u64 = if one == "" { 0 } else { bgit.util.decimal(one) ?? fail bad }
+    let b: u64 = 0
+    if two.starts_with("+") || two.starts_with("-") {
+        let n = bgit.util.decimal(two[1..]) ?? fail bad
+        if n == 0 || a == 0 { fail bad }
+        b = if two.starts_with("+") { a + std.num.min(n, 1 << 40) - 1 } else if a >= n { a - n + 1 } else { 1 }
+    } else if two != "" { b = bgit.util.decimal(two) ?? fail bad; if b == 0 { fail bad } }
+    if (one != "" && a == 0) || a > 1 << 40 { fail bad }
+    if a > 0 && b > 0 && b < a { let x = a; a = b; b = x }
+    if (total == 0 && (a > 0 || b > 0)) || total < a { fail bgit.bad_args("the file has only $total line${if total == 1 { "" } else { "s" }}, so -L $text names none") }
+    Span { first: std.num.max(a, 1), last: if b == 0 || b > total { total } else { b } }
+}
+
+test "ranges of lines" {
+    for (text, first, last) in [("2,4", 2u64, 4u64), ("4,2", 2, 4), ("3", 3, 9), ("3,", 3, 9), (",3", 1, 3), ("3,+2", 3, 4), ("3,-2", 2, 3), ("3,-9", 1, 3), ("3,+999999999999999", 3, 9), ("8,99", 8, 9), ("9,+1", 9, 9)] { assert span(text, 9)? == Span { first, last } }
+    for bad in ["", ",", "0", "0,3", "3,0", "3,+0", "10", "10,12", "a,b", "/x/,3", ":f", "3,4,5", ",+3", "-1,2", "1 ,2"] { assert try { let _ = span(bad, 9)?; false } catch { bgit.GitError { code, .. } => code == .BadArgs } }
+}
+
+test "lines pass to the older text" {
+    let old = "a\nb\nc\nd\ne\n"
+    let new = "a\nX\nc\nd\nY\nZ\ne\n"
+    let (theirs, ours) = passed(old, new, [Run { at: 10, src: 0, n: 7 }])
+    let text = std.text.join(["${r.at}:${r.src}+${r.n}" for r in theirs], " ")
+    assert text == "10:0+1 12:2+2 16:4+1" && std.text.join(["${r.at}:${r.src}+${r.n}" for r in ours], " ") == "11:1+1 14:4+2"
+    // Two runs in one file, the second behind a change.
+    let (a, b) = passed(old, new, [Run { at: 0, src: 1, n: 1 }, Run { at: 5, src: 3, n: 1 }, Run { at: 7, src: 6, n: 1 }])
+    assert a.len() == 2 && a[0].src == 3 && a[0].at == 5 && a[1].src == 4 && b.len() == 1 && b[0].src == 1
+}
+
+test "the equal end is left out in steps" {
+    let tail = "0123456789abcde\n".repeat(200)
+    let (a, b) = trimmed("one\n$tail", "other\n$tail")
+    assert a + 2 == b && a == 4 + 3200 - 3072 + 16 && trimmed("x", "y") == (1, 1) && trimmed("", "") == (0, 0)
+}

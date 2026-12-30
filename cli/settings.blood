@@ -1,0 +1,303 @@
+namespace bgit.cli
+
+// `config`: Git's settings, read only. git knows at build time where the system's file is; bgit does not. Where a file that may
+// be the system's could change an answer, there is no answer (exit 4), and the caller asks git.
+
+/// The system's configuration file as far as it is known.
+enum SystemFile {
+    /// The environment says so, or it is the only place on this system: a path, or none.
+    Known { path: Option<str> },
+    /// One of these, or another git's: their settings together.
+    Guess { entries: Vec<bgit.config.Entry> },
+}
+
+fn system_file() -> SystemFile needs { std.sys.Env, std.sys.Fs } fails { bgit.GitError } {
+    let skip = std.text.ascii_lower_str(std.sys.Env.var("GIT_CONFIG_NOSYSTEM") ?? "0")
+    if !(skip == "0" || skip == "false" || skip == "no" || skip == "off" || skip == "") { return .Known(.None) }
+    if std.sys.Env.var("GIT_CONFIG_SYSTEM") is .Some(p) { return .Known(.Some(p.clone())) }
+    let mac = std.os.target() is .MacOs
+    let others = false
+    for p in ["/usr/local/bin/git", "/home/linuxbrew/.linuxbrew/bin/git"] { if !(bgit.disk.see(p) is .Gone) { others = true } }
+    if !mac && !others { return .Known(.Some("/etc/gitconfig")) }
+    let all: Vec<bgit.config.Entry> = []
+    for p in ["/etc/gitconfig", "/usr/local/etc/gitconfig", "/opt/homebrew/etc/gitconfig", "/home/linuxbrew/.linuxbrew/etc/gitconfig",
+              "/Library/Developer/CommandLineTools/usr/share/git-core/gitconfig", "/Applications/Xcode.app/Contents/Developer/usr/share/git-core/gitconfig"] {
+        if bgit.config.file(p)? is .Some(list) { for e in list { all.push(e.clone()) } }
+    }
+    .Guess(all)
+}
+
+/// `user()` without the system's file, and that file.
+fn user_and_system() -> (bgit.ident.User, SystemFile) needs { std.sys.Env, std.sys.Fs } fails { bgit.GitError } {
+    let u = user()?
+    let own = system_file()?
+    // `user` puts the system's file first, unless it is switched off.
+    match own {
+        .Known { path } => { if !(path is .None) { return (u, .Known(.None)) } }
+        .Guess { .. } => { if u.files.len() > 0 { u.files = u.files[1..].to_vec() } }
+    }
+    (u, own)
+}
+
+/// Every setting that counts here, for a question that must not miss one: `odd` says which ones the question looks at.
+fn settled(r: bgit.Repo, what: str, odd: fn(str) -> bool) -> Vec<bgit.config.Entry> needs { std.sys.Env, std.sys.Fs } fails { bgit.GitError } {
+    parameters()?
+    let (u, own) = user_and_system()?
+    if own is .Guess { entries } { for e in entries { if odd(e.key) || including(e.key) { fail unsure(what) } } }
+    let list = bgit.ident.settings(u, r.place, r.conf)?
+    judged(list)?
+    list
+}
+
+fn including(key: str) -> bool { key == "include.path" || (key.starts_with("includeif.") && key.ends_with(".path")) }
+
+fn unsure(what: str) -> bgit.GitError { bgit.unsupported("bgit does not know which system configuration file git reads, and it could change $what: ask git, or set GIT_CONFIG_SYSTEM or GIT_CONFIG_NOSYSTEM") }
+
+/// Conditions of an include that bgit may see in another way than git.
+fn judged(list: Vec<bgit.config.Entry>) needs { std.sys.Fs } fails { bgit.GitError } {
+    for e in list {
+        if !e.key.starts_with("includeif.") || !e.key.ends_with(".path") || e.key.len() < 16 { continue }
+        let cond: str = e.key[10..e.key.len() - 5].clone()
+        if cond.starts_with("onbranch:") { continue }
+        let at = if cond.starts_with("gitdir:") { 7u64 } else if cond.starts_with("gitdir/i:") { 9u64 } else { fail bgit.unsupported("Git's config includes a file on a condition that bgit does not follow: $cond") }
+        // git also tries the folder as the shell names it. Only a pattern that leads through a link can tell the two apart.
+        let b: [u8] = cond
+        let end = at
+        let cut = at
+        while end < b.len() && !bgit.wild.special(b[end]) { end += 1; if b[end - 1] == '/' { cut = end - 1 } }
+        if b.len() <= at || b[at] != '/' || cut == at { continue }
+        let folder: str = cond[at..cut].clone()
+        if bgit.disk.followed(folder) != folder { fail bgit.unsupported("Git's config includes a file for a folder behind a link: $folder") }
+    }
+}
+
+// ---- values ----------------------------------------------------------------------------------------------------------------------
+
+/// git_parse_signed: a sign, base 8, 10 or 16, and k, m or g behind it. None for what git refuses, or takes in a way of its own.
+fn whole(text: str, most: u64) -> Option<i64> {
+    let b: [u8] = text
+    let i: u64 = 0
+    let minus = false
+    if b.len() > 0 && (b[0] == '-' || b[0] == '+') { minus = b[0] == '-'; i = 1 }
+    let base: u64 = 10
+    let from = i
+    if i + 2 < b.len() && b[i] == '0' && bgit.util.low(b[i + 1]) == 'x' && digit(b[i + 2]) < 16 { base = 16; i += 2; from = i }
+    else if i < b.len() && b[i] == '0' { base = 8 }
+    let n: u64 = 0
+    while i < b.len() && digit(b[i]) < base {
+        if n > (most - digit(b[i])) / base { return .None }
+        n = n * base + digit(b[i])
+        i += 1
+    }
+    if i == from { return .None }
+    let unit: u64 = 1
+    if i < b.len() { unit = match bgit.util.low(b[i]) { 'k' => 1 << 10, 'm' => 1 << 20, 'g' => 1 << 30, _ => return .None }; i += 1 }
+    if i != b.len() || n > most / unit { return .None }
+    let v = (n * unit).to_i64()
+    .Some(if minus { 0 - v } else { v })
+}
+
+fn digit(c: u8) -> u64 {
+    let l = bgit.util.low(c)
+    if bgit.util.is_digit(l) { (l - '0').to_u64() } else if l >= 'a' && l <= 'f' { (l - 'a').to_u64() + 10 } else { 99 }
+}
+
+/// One value as --bool or --int print it.
+fn typed(a: Args, e: bgit.config.Entry) -> str fails { bgit.GitError } {
+    if a.has("--bool") {
+        if e.bare { return "true" }
+        let low = std.text.ascii_lower_str(e.value)
+        if low == "true" || low == "yes" || low == "on" { return "true" }
+        if low == "false" || low == "no" || low == "off" || low == "" { return "false" }
+        let n = whole(e.value, 2147483647) ?? fail bgit.bad_args("\"${e.value}\" is no boolean (${e.key})")
+        return if n == 0 { "false" } else { "true" }
+    }
+    if a.has("--int") {
+        if e.bare { fail bgit.bad_args("${e.key} has no value, so it is no number") }
+        let n = whole(e.value, 9223372036854775807) ?? fail bgit.bad_args("\"${e.value}\" is no number (${e.key})")
+        return "$n"
+    }
+    // An old git turns these into spaces when they stand between words, a new one keeps them.
+    if e.value.contains("\t") || e.value.contains("\r") { fail bgit.unsupported("the value of ${e.key} has a tab or a carriage return, which versions of git read in different ways") }
+    e.value.clone()
+}
+
+/// git_config_parse_key: whether a name can be one of a setting.
+fn nameable(k: str) -> bool {
+    let b: [u8] = k
+    let first = k.find(".") ?? return false
+    let last = std.text.rfind(k, ".") ?? first
+    if first == 0 || last + 1 == b.len() { return false }
+    let start = bgit.util.low(b[last + 1])
+    if start < 'a' || start > 'z' { return false }
+    for i in 0..b.len() {
+        let c = bgit.util.low(b[i])
+        if i >= first && i <= last { if c == '\n' { return false }; continue }
+        if !(bgit.util.is_digit(c) || (c >= 'a' && c <= 'z') || c == '-') { return false }
+    }
+    true
+}
+
+fn one_of(c: u8, signs: str) -> bool { let b: [u8] = signs; for x in b { if x == c { return true } }; false }
+
+/// A pattern of --get-regexp. Only what every regular expression library reads alike goes through.
+fn pattern(text: str) -> regex.Matcher fails { bgit.GitError } {
+    let no = bgit.bad_args("--get-regexp takes a simple pattern of letters, digits, . * + ? ^ $$ | ( ) [ ] and an escaped sign, not \"$text\"")
+    let p = setting_key(text)
+    let b: [u8] = p
+    let open: u64 = 0
+    // Whether something stands before this place that a star can repeat.
+    let atom = false
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        i += 1
+        if bgit.util.is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || one_of(c, "-_/:@=, #~%&;<>!'\".") { atom = true; continue }
+        match c {
+            '\\' => { if i >= b.len() || !one_of(b[i], ".*+?^$$|()[]/-") { fail no }; i += 1; atom = true }
+            '*' | '+' | '?' => { if !atom { fail no }; atom = false }
+            '^' => { if i > 1 && b[i - 2] != '(' && b[i - 2] != '|' { fail no }; atom = false }
+            '$' => { if i < b.len() && b[i] != ')' && b[i] != '|' { fail no }; atom = false }
+            '(' => { open += 1; atom = false; if i < b.len() && (b[i] == ')' || b[i] == '|') { fail no } }
+            ')' => { if open == 0 { fail no }; open -= 1; atom = true }
+            '|' => { if i == 1 || i >= b.len() || b[i] == ')' || b[i] == '|' { fail no }; atom = false }
+            '[' => {
+                if i < b.len() && b[i] == '^' { i += 1 }
+                let from = i
+                while i < b.len() && b[i] != ']' {
+                    let ok = bgit.util.is_digit(b[i]) || (b[i] >= 'a' && b[i] <= 'z') || (b[i] >= 'A' && b[i] <= 'Z') || b[i] == '-' || b[i] == '.' || b[i] == '_' || b[i] == '/'
+                    if !ok { fail no }
+                    i += 1
+                }
+                if i >= b.len() || i == from { fail no }
+                i += 1
+                atom = true
+            }
+            _ => fail no
+        }
+    }
+    if open != 0 || b.len() == 0 { fail no }
+    regex.Matcher.compile(p, regex.CompileOptions { dialect: .PosixEre, unicode: false }) catch { regex.Refused { .. } => fail no }
+}
+
+// ---- the command -------------------------------------------------------------------------------------------------------------------
+
+/// The settings that the flags pick, in their order; `sure` says of a key whether the system's file cannot matter for it.
+struct Source { list: Vec<bgit.config.Entry>, guesses: Vec<bgit.config.Entry> }
+
+fn source(a: Args) -> Source needs { std.sys.Env, std.sys.Fs } fails { bgit.GitError } {
+    let here = bgit.disk.followed(a.dir)
+    if !bgit.disk.is_dir(here) { fail bgit.not_found("-C names no folder: ${a.dir}") }
+    let one: Option<Vec<bgit.config.Entry>> = .None
+    if a.has("--system") {
+        match system_file()? {
+            .Known { path } => { let p = path ?? fail bgit.unsupported("the system's configuration file is switched off"); one = bgit.config.file(p)? }
+            .Guess { .. } => fail unsure("this answer")
+        }
+    } else if a.has("--global") {
+        if std.sys.Env.var("GIT_CONFIG_GLOBAL") is .Some(g) { if g == "" { fail bgit.unsupported("GIT_CONFIG_GLOBAL is empty") }; one = bgit.config.file(g)? }
+        else {
+            let home = std.sys.Env.var("HOME") ?? fail bgit.unsupported("HOME is not set")
+            one = bgit.config.file("$home/.gitconfig")?
+            if one is .None { let own = settings(); if own.len() > 0 { one = bgit.config.file("$own/git/config")? } }
+        }
+    } else {
+        let place: Option<bgit.repo.Place> = try { Option.Some(bgit.repo.find(here)?) } catch { bgit.GitError { code, message } => { if code != .NotFound { fail bgit.GitError { code, message } }; .None } }
+        let outside = if place is .Some(p) { fenced_off(here, if p.top.len() > 0 { p.top } else { p.gitdir }) } else { true }
+        if a.has("--local") {
+            if outside { fail bgit.not_found("--local can only be used inside a git repository") }
+            if place is .Some(p) { one = bgit.config.file("${p.common}/config")? }
+        } else {
+            parameters()?
+            let (u, own) = user_and_system()?
+            let nowhere = bgit.repo.Place { top: "", gitdir: "", common: "", root: "" }
+            let list: Vec<bgit.config.Entry> = if outside { bgit.ident.settings(u, nowhere, bgit.config.plain())? }
+                else if place is .Some(p) { bgit.ident.settings(u, p, bgit.config.load(p.gitdir, p.common)?)? } else { [] }
+            judged(list)?
+            return Source { list, guesses: if own is .Guess { entries } { entries } else { [] } }
+        }
+    }
+    let .Some(list) = one else {
+        if a.has("--list") { fail bgit.not_found("there is no such configuration file") }
+        return Source { list: [], guesses: [] }
+    }
+    Source { list, guesses: [] }
+}
+
+fn picks(m: Option<regex.Matcher>, how: str, key: str, k: str) -> bool { if m is .Some(x) { x.is_match_bytes_at(k, 0) } else { how == "--list" || k == key } }
+
+fn config(a: Args) -> Output needs { std.sys.Env, std.sys.Fs } fails { bgit.GitError } {
+    lone()?
+    if !(std.sys.Env.var("GIT_CONFIG") is .None) { fail bgit.unsupported("GIT_CONFIG is set, and bgit does not follow it") }
+    let scopes: Vec<str> = [f.clone() for f in ["--local", "--global", "--system"] if a.has(f)]
+    if scopes.len() > 1 { fail bgit.bad_args("--local, --global and --system exclude each other") }
+    if a.has("--bool") && a.has("--int") { fail bgit.bad_args("--bool and --int exclude each other") }
+    let asked: Vec<str> = [f.clone() for f in ["--get", "--get-all", "--get-regexp", "--list"] if a.has(f)]
+    if asked.len() > 1 { fail bgit.bad_args("${asked[0]} and ${asked[1]} exclude each other") }
+    let how: str = if asked.len() == 1 { asked[0].clone() } else { "--get" }
+    let many = how != "--get"
+    if a.default is .Some(_) { if many { fail bgit.bad_args("--default only goes with --get") } }
+    let given = a.words.len() - 1
+    if how == "--list" {
+        if given > 0 { fail bgit.bad_args("--list takes no name (\"${a.words[1]}\")") }
+        if a.has("--bool") || a.has("--int") { fail bgit.bad_args("--list takes no --bool and no --int: versions of git differ there") }
+    } else if given != 1 {
+        fail bgit.bad_args(if given == 0 { "config needs the name of a setting" } else if asked.len() == 0 { "bgit only reads settings: write \"${a.words[1]}\" with git config" } else { "$how takes one name; a pattern for the value (\"${a.words[2]}\") is git's" })
+    }
+    let key: str = if how == "--list" { "" } else { setting_key(a.words[1]) }
+    if (how == "--get" || how == "--get-all") && !nameable(key) { fail bgit.bad_args("\"${a.words[1]}\" is no name of a setting, such as user.name") }
+    let m: Option<regex.Matcher> = if how == "--get-regexp" { .Some(pattern(a.words[1])?) } else { .None }
+    let s = source(a)?
+    let hits = [e.clone() for e in s.list if picks(m, how, key, e.key)]
+    for g in s.guesses {
+        // The last value counts, and the system's file comes first. git checks the type of each value, though.
+        if !many && hits.len() > 0 && !a.has("--bool") && !a.has("--int") { break }
+        if including(g.key) || picks(m, how, key, g.key) { fail unsure(if key == "" { "this answer" } else { key }) }
+    }
+    let shown: Vec<(str, str, bool)> = []
+    for e in hits { shown.push((e.key.clone(), typed(a, e)?, e.bare && !a.has("--bool"))) }
+    if !many && shown.len() > 1 { let z = shown.len() - 1; shown = [shown[z].clone()] }
+    if shown.len() == 0 { if a.default is .Some(d) { shown.push((key.clone(), typed(a, bgit.config.Entry { key: key.clone(), value: d.clone(), bare: false })?, false)) } }
+    let code: u8 = if shown.len() == 0 && how != "--list" { 1 } else { 0 }
+    if a.json {
+        let w = bgit.json.writer()
+        w.open('{')
+        w.key("entries")
+        w.open('[')
+        for (k, v, bare) in shown { w.open('{'); w.kv("key", k); w.key("value"); if bare { w.null() } else { w.str(v) }; w.close('}') }
+        w.close(']')
+        w.kn("count", shown.len())
+        w.close('}')
+        return Output { text: ended(mut w), code }
+    }
+    let nul = a.has("--null")
+    let out = std.bytes.Bytes.new()
+    for (k, v, bare) in shown {
+        if how == "--list" || how == "--get-regexp" {
+            out.push_str(k)
+            if !bare { out.push_byte(if nul { '\n' } else if how == "--list" { '=' } else { ' ' }) }
+        }
+        if !bare { out.push_str(v) }
+        out.push_byte(if nul { 0 } else { '\n' })
+    }
+    Output { text: out, code }
+}
+
+/// What a JSON writer has, with its line end.
+fn ended(mut w: bgit.json.Writer) -> std.bytes.Bytes { w.b.push_byte('\n'); std.mem.take(mut w.b) }
+
+test "numbers of the config" {
+    for (s, want) in [("2k", 2048i64), ("010", 8), ("0x1F", 31), ("-1m", -1048576), ("+7", 7), ("0", 0), ("1G", 1073741824), ("-0", 0)] { assert whole(s, 9223372036854775807) is .Some(v) && v == want }
+    for bad in ["", "k", "-", "1x", "1kk", "08", "0x", "9223372036854775808", "9007199254740993k", " 1", "1 ", "0b1"] { assert whole(bad, 9223372036854775807) is .None }
+    assert whole("2147483647", 2147483647) is .Some(_) && whole("2147483648", 2147483647) is .None && whole("2g", 2147483647) is .None
+}
+
+test "names of settings" {
+    for good in ["a.b", "a.B.c", "a-1.x y.z.c-2", "a..b", "remote.o.url"] { assert nameable(good) }
+    for bad in ["", "a", ".", "a.", ".a", "a.1b", "a.b_c", "a_b.c", "a.x\ny.c", "é.b"] { assert !nameable(bad) }
+}
+
+test "patterns of --get-regexp" {
+    for (p, key, want) in [("^remote\\..*\\.url$$", "remote.o.url", true), ("^remote\\..*\\.url$$", "remote.o.urls", false), ("USER", "user.name", true), ("^branch\\.(main|x)\\.", "branch.main.merge", true), ("a[b-d]+\\.x", "abcd.x", true), ("Sub", "a.Sub.b", false), ("a.Sub.B", "a.Sub.b", true), ("[^a]\\.b", "a.b", false)] { assert "$p ${pattern(p)?.is_match_bytes_at(key, 0)}" == "$p $want" }
+    for bad in ["", "*a", "a**", "(", ")", "()", "a{2}", "[[:alpha:]]", "a\\w", "a||b", "|a", "é", "a^b", "[]", "[a", "a\\", "(?:a)", "$$a"] { assert try { let _ = pattern(bad)?; false } catch { bgit.GitError { code, .. } => code == .BadArgs } }
+}

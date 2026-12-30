@@ -38,8 +38,8 @@ fn answer(mut r: bgit.Repo, a: Args) -> Output needs { std.sys.Fs } fails { bgit
     let cmd = a.words[0].clone()
     if cmd == "status" {
         words(a, 0, 0)?
-        let s = r.status(bgit.StatusOptions { paths: a.paths.clone(), untracked: a.untracked })?
-        if a.json { bgit.render.status_json(s, mut w) } else { bgit.render.status_text(s, mut out) }
+        let s = r.status(bgit.StatusOptions { paths: a.paths.clone(), untracked: a.untracked, submodules: !a.has("--ignore-submodules") })?
+        if a.json { bgit.render.status_json(s, mut w) } else if a.has("--null") { bgit.render.status_nul(s, mut out) } else { bgit.render.status_text(s, mut out) }
     } else if cmd == "log" {
         words(a, 0, 1)?
         let o = bgit.LogOptions { paths: a.paths.clone(), limit: a.limit }
@@ -87,6 +87,12 @@ fn answer(mut r: bgit.Repo, a: Args) -> Output needs { std.sys.Fs } fails { bgit
         if a.json { bgit.render.refs_json(r.head()?, list, mut w) } else { bgit.render.refs_text(list, mut out) }
     } else if cmd == "merge-base" {
         words(a, 2, 2)?
+        if a.has("--is-ancestor") {
+            if a.all { fail bgit.bad_args("--is-ancestor and --all exclude each other") }
+            let yes = r.is_ancestor(a.words[1], a.words[2])?
+            if a.json { w.open('{'); w.kb("is_ancestor", yes); w.close('}'); w.b.push_byte('\n') }
+            return Output { text: std.mem.take(mut w.b), code: if yes { 0 } else { 1 } }
+        }
         let list = r.merge_bases(a.words[1], a.words[2])?
         if list.len() == 0 { code = 1 }
         if a.json { bgit.render.bases_json(list, mut w) } else { if !a.all && list.len() > 1 { list.truncate(1) }; bgit.render.bases_text(list, mut out) }
@@ -122,7 +128,7 @@ pub fn ask(a: Args, settings: str) -> Output needs { std.sys.Fs } fails { bgit.G
 }
 
 /// `ask` for a person or an agent at the command line: a path that names nothing is an error, where Git is silent.
-fn checked(a: Args, settings: str) -> Output needs { std.sys.Fs } fails { bgit.GitError } {
+fn checked(a: Args, settings: str) -> Output needs { std.sys.Fs, std.tasks.Tasks } fails { bgit.GitError } {
     let r = opened(a, settings)?
     defer bgit.close(move r)
     let revs: Vec<str> = []
@@ -133,6 +139,8 @@ fn checked(a: Args, settings: str) -> Output needs { std.sys.Fs } fails { bgit.G
         if a.words[0] == "log" { if r.log(bgit.LogOptions { tip: if revs.len() > 0 { revs[revs.len() - 1].clone() } else { "HEAD" }, paths: [p.clone()], limit: 1 })?.commits.len() > 0 { continue } }
         fail bgit.not_found("\"$p\" names no file or folder here (paths behind -- are relative to the top of the repository)")
     }
+    // The whole checkout is about to be compared.
+    if a.paths.len() == 0 && (a.words[0] == "status" || (!a.cached && a.words.len() < 3 && !a.words[a.words.len() - 1].contains("..") && " diff diff-stat changed-files ".contains(" ${a.words[0]} "))) { r.look_ahead()? }
     answer(mut r, a)?
 }
 
@@ -283,7 +291,7 @@ fn call(a: Args) -> Output needs { std.sys.Env, std.sys.Fs } fails { bgit.GitErr
 fn plain(text: str, code: u8) -> Output { let b = std.bytes.Bytes.new(); b.push_str(text); Output { text: b, code } }
 
 /// The answer to every command but `torture-check`.
-fn act(a: Args, from: u64) -> Output needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, bgit.System } fails { bgit.GitError } {
+fn act(a: Args, from: u64) -> Output needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, bgit.System } fails { bgit.GitError } {
     match a.words[0] {
         "version" => plain("bgit $VERSION\n", 0),
         "help" => {
@@ -297,6 +305,12 @@ fn act(a: Args, from: u64) -> Output needs { std.sys.Clock, std.sys.Env, std.sys
         "init" => init(a, from)?,
         "rev-parse" => rev_parse(a)?,
         "call" => call(a)?,
+        "config" => config(a)?,
+        "symbolic-ref" => symbolic_ref(a)?,
+        "for-each-ref" => for_each_ref(a)?,
+        "remote" => remote(a)?,
+        "ls-files" => ls_files(a)?,
+        "blame" => blame(a)?,
         _ => checked(a, settings())?,
     }
 }
@@ -349,7 +363,7 @@ fn failed(list: Vec<str>, code: bgit.Code, message: str) -> (Output, str) needs 
 }
 
 /// One command line from its words to the text, the exit code and the line for standard error.
-pub fn run(list: Vec<str>) -> (Output, str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, bgit.System } {
+pub fn run(list: Vec<str>) -> (Output, str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, bgit.System } {
     let from = std.perf.now_ns()
     try {
         let a = parse_cli(list)?

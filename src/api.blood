@@ -14,6 +14,10 @@ pub struct Options {
 pub linear struct Repo {
     pub place: bgit.repo.Place
     options: Options
+    /// The policy of `options`, compiled once for all the paths that are to come.
+    fence: Option<bsafe.fence.CompiledFence>
+    /// What `look_ahead` found, for the next question about the checkout.
+    seen: Option<bgit.work.Ahead>
     store: bgit.odb.Store
     graph: bgit.graph.Graph
     refs: bgit.refs.Refs
@@ -28,11 +32,12 @@ pub fn open(path: str, move options: Options) -> Repo needs { std.sys.Fs } fails
 pub fn open_at(move place: bgit.repo.Place, move options: Options) -> Repo needs { std.sys.Fs } fails { GitError } {
     let conf = bgit.config.load(place.gitdir, place.common)?
     Repo { store: bgit.odb.store(place.root, place.common), graph: bgit.graph.graph(), refs: bgit.refs.refs(place.gitdir, place.common),
-           index: bgit.index.index(), conf: move conf, options: move options, place: move place }
+           index: bgit.index.index(), conf: move conf, seen: .None,
+           fence: if options.fence is .Some(p) { .Some(bsafe.fence.CompiledFence.new(p)) } else { .None }, options: move options, place: move place }
 }
 
 pub fn close(move r: Repo) {
-    let Repo { place: _, options: _, store, graph, refs: _, index: _, conf: _ } = move r
+    let Repo { place: _, options: _, fence: _, seen: _, store, graph, refs: _, index: _, conf: _ } = move r
     bgit.odb.close(move store)
     bgit.graph.close(move graph)
 }
@@ -59,7 +64,23 @@ fn checkout(r: Repo) fails { GitError } { if r.place.top.len() == 0 { fail bad_a
 
 fn view_of(mut r: Repo) -> bgit.work.Tree needs { std.sys.Fs } fails { GitError } {
     r.index.open(r.place.gitdir)?
-    bgit.work.tree(r.place.top, r.place.common, r.options.settings, r.conf.clone(), r.options.fence, r.index, mut r.store)?
+    bgit.work.tree(r.place.top, r.place.common, r.options.settings, r.conf.clone(), r.fence, r.index, mut r.store)?
+}
+
+/// `view_of` for a question that compares the whole checkout.
+fn whole_view(mut r: Repo) -> bgit.work.Tree needs { std.sys.Fs } fails { GitError } {
+    let t = view_of(mut r)?
+    t.seen = std.mem.replace(mut r.seen, .None)
+    t
+}
+
+/// Look at the files of a large checkout from many threads at once, right before `status` or a comparison with the checkout:
+/// that question then only waits for what differs. It changes no answer. With fewer than 1,024 files, and without threads, it
+/// does nothing; what it found counts for one second.
+pub fn Repo.look_ahead(mut r: Repo) needs { std.sys.Fs, std.tasks.Tasks } fails { GitError } {
+    if r.place.top.len() == 0 { return }
+    r.index.open(r.place.gitdir)?
+    r.seen = bgit.work.ahead(r.place.top, r.conf, r.index)
 }
 
 fn algorithm(r: Repo) -> bgit.xdiff.Algorithm { if r.conf.histogram { .Histogram } else { .Myers } }
@@ -212,12 +233,12 @@ fn one_path(path: str) -> str fails { GitError } {
 /// Why the content of `path` must not be shown, by its name. A merge that moves a file aside calls it `name~branch`, so the
 /// name before the tilde counts too.
 fn barred(r: Repo, path: str) -> Option<str> {
-    let .Some(policy) = r.options.fence else { return .None }
-    if bsafe.fence.check_path(policy, path) is .Deny { reason } { return .Some(reason.clone()) }
+    let .Some(fence) = r.fence else { return .None }
+    if fence.check_path(path) is .Deny { reason } { return .Some(reason.clone()) }
     if !path.contains("~") { return .None }
     let plain: str = ""
     for part in path.split("/") { if plain.len() > 0 { plain.push("/") }; plain.push(part[..part.find("~") ?? part.len()]) }
-    if bsafe.fence.check_path(policy, plain) is .Deny { reason } { return .Some(reason.clone()) }
+    if fence.check_path(plain) is .Deny { reason } { return .Some(reason.clone()) }
     .None
 }
 
@@ -313,7 +334,7 @@ pub struct Changed { pub path: str, pub status: str }
 pub fn Repo.changed_files(mut r: Repo, g: Range, paths: Vec<str>) -> Vec<Changed> needs { std.sys.Fs } fails { GitError } {
     begin(mut r)?
     let spec = bgit.spec.from_paths(paths)?
-    let t = view_of(mut r)?
+    let t = whole_view(mut r)?
     [Changed { path: c.path.clone(), status: c.letter() } for c in changes(mut r, mut t, g, spec)?]
 }
 
@@ -358,7 +379,7 @@ pub struct DiffStat { pub files: Vec<FileStat>, pub insertions: u64, pub deletio
 pub fn Repo.diff_stat(mut r: Repo, g: Range, paths: Vec<str>) -> DiffStat needs { std.sys.Fs } fails { GitError } {
     begin(mut r)?
     let spec = bgit.spec.from_paths(paths)?
-    let t = view_of(mut r)?
+    let t = whole_view(mut r)?
     let out = DiffStat { files: [], insertions: 0, deletions: 0 }
     let how = algorithm(r)
     for c in changes(mut r, mut t, g, spec)? {
@@ -409,7 +430,7 @@ fn patch(mut r: Repo, mut t: bgit.work.Tree, list: Vec<bgit.delta.Change>) -> Di
 pub fn Repo.diff(mut r: Repo, g: Range, paths: Vec<str>) -> Diff needs { std.sys.Fs } fails { GitError } {
     begin(mut r)?
     let spec = bgit.spec.from_paths(paths)?
-    let t = view_of(mut r)?
+    let t = whole_view(mut r)?
     let list = changes(mut r, mut t, g, spec)?
     patch(mut r, mut t, list)?
 }
@@ -420,7 +441,15 @@ pub fn Repo.diff(mut r: Repo, g: Range, paths: Vec<str>) -> Diff needs { std.sys
 @derive(Copy, Eq)
 pub enum Untracked { None, Folders, Files }
 
-pub struct StatusOptions { pub paths: Vec<str> = [], pub untracked: Untracked = Untracked.Folders }
+pub struct StatusOptions {
+    pub paths: Vec<str> = []
+    pub untracked: Untracked = Untracked.Folders
+    /// False leaves submodules out, also one whose new commit is staged: `--ignore-submodules=all`.
+    pub submodules: bool = true
+}
+
+/// Whether a change is one of a submodule alone.
+fn of_module(c: bgit.delta.Change) -> bool { (c.old.mode == bgit.tree.GITLINK || c.old.mode == 0) && (c.new.mode == bgit.tree.GITLINK || c.new.mode == 0) }
 
 /// `code` is the XY pair of `git status --porcelain`: the index against HEAD, then the checkout against the index.
 pub struct StatusEntry { pub code: str, pub path: str }
@@ -485,12 +514,13 @@ pub fn Repo.status(mut r: Repo, o: StatusOptions) -> Status needs { std.sys.Fs }
     checkout(r)?
     let spec = bgit.spec.from_paths(o.paths)?
     let head = r.refs.head()?
-    let t = view_of(mut r)?
+    let t = whole_view(mut r)?
     t.news = o.untracked != .None
+    t.modules = o.submodules
     let codes: Vec<StatusEntry> = [StatusEntry { code: dispute(c), path: c.path.clone() } for c in r.index.conflicts if spec.covers(c.path)]
     let tree: Option<bgit.util.Oid> = if head.oid is .Some(h) { .Some(r.graph.tree(mut r.store, h)?) } else { .None }
     // A path in dispute has no plain entry in the index, but it is not deleted.
-    let staged = [c.clone() for c in bgit.delta.cached(mut r.store, tree, r.index, spec)? if !r.index.conflicts.any { x => x.path == c.path }]
+    let staged = [c.clone() for c in bgit.delta.cached(mut r.store, tree, r.index, spec)? if !r.index.conflicts.any { x => x.path == c.path } && (o.submodules || !of_module(c))]
     let i: u64 = 0
     for d in dirty(mut r, mut t, spec)? {
         let path = r.index.path(d.row).to_owned()

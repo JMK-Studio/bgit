@@ -1,0 +1,277 @@
+namespace bgit
+
+// The small questions that scripts ask Git: which refs there are and what they follow, what a symbolic ref names, which files
+// the index has, whether one commit leads to another, and who wrote a line. Nothing here writes.
+
+// ---- commits ------------------------------------------------------------------------------------------------------------------
+
+/// `git merge-base --is-ancestor`: whether `old` is `new` or can be reached from it.
+pub fn Repo.is_ancestor(mut r: Repo, old: str, new: str) -> bool needs { std.sys.Fs } fails { GitError } {
+    begin(mut r)?
+    let a = commit(mut r, old)?
+    let b = commit(mut r, new)?
+    let bases = r.graph.merge_bases(mut r.store, a, b)?
+    bases.len() == 1 && bases[0] == a
+}
+
+// ---- refs ---------------------------------------------------------------------------------------------------------------------
+
+/// What `git symbolic-ref` finds under a name.
+pub enum Symref {
+    /// The full name of the ref that it leads to in the end; that one need not exist.
+    To { name: str },
+    /// A ref with an id of its own, or none at all.
+    Plain,
+    /// No name for a ref.
+    Bad,
+}
+
+pub fn Repo.symref(mut r: Repo, name: str) -> Symref needs { std.sys.Fs } fails { GitError } {
+    if !bgit.refs.valid(name) { return .Bad }
+    let (last, _) = r.refs.follow(name)?
+    if last == name { .Plain } else { .To(last) }
+}
+
+/// A row of `git for-each-ref`. What was not asked for is empty.
+pub struct RefRow { pub name: str, pub oid: bgit.util.Oid, pub short: str, pub id: str, pub kind: str, pub upstream: str }
+
+pub struct RefQuery {
+    /// Full names, folders of refs, or patterns in which a star stops at a slash; every ref when there are none.
+    pub patterns: Vec<str> = []
+    /// 0: all.
+    pub limit: u64 = 0
+    pub descending: bool = false
+    /// Which fields to fill beside `name` and `oid`.
+    pub short: bool = false
+    pub id: bool = false
+    pub kind: bool = false
+    pub upstream: bool = false
+    /// core.warnAmbiguousRefs: a short name stands for nothing else.
+    pub strict: bool = true
+    /// core.abbrev: at least this many digits.
+    pub least: Option<u64> = .None
+}
+
+fn wanted(name: str, patterns: Vec<str>, mut fuel: u64) -> bool fails { GitError } {
+    if patterns.len() == 0 { return true }
+    for p in patterns {
+        if name.starts_with(p) && (name.len() == p.len() || p.ends_with("/") || std.text.byte(name, p.len()) == '/') { return true }
+        if bgit.wild.matches(p, name, bgit.wild.Mode { path: true, fold: false }, mut fuel)? { return true }
+    }
+    false
+}
+
+/// `git for-each-ref`, sorted by name.
+pub fn Repo.ref_rows(mut r: Repo, q: RefQuery) -> Vec<RefRow> needs { std.sys.Fs } fails { GitError } {
+    let _ = objects(mut r)?
+    let fuel: u64 = 100000000
+    let list: Vec<bgit.refs.Named> = []
+    for n in r.refs.all("refs")? { if wanted(n.name, q.patterns, mut fuel)? { list.push(n.clone()) } }
+    if q.descending { list.reverse() }
+    if q.limit > 0 && list.len() > q.limit { list.truncate(q.limit) }
+    let least = if q.id { q.least ?? digits_for(r.store.packed_count()?) } else { 0 }
+    let kinds: Map<bgit.util.Oid, u8> = Map.new()
+    let b: Vec<u8> = []
+    let out: Vec<RefRow> = []
+    for n in list {
+        let row = RefRow { name: n.name.clone(), oid: n.oid, short: "", id: "", kind: "", upstream: "" }
+        if q.short { row.short = r.short_ref(n.name, q.strict)? }
+        if q.id { row.id = abbreviate(mut r, n.oid, .Some(least))? }
+        if q.kind {
+            let kind = kinds.lookup(n.oid) ?? r.store.read(n.oid, mut b)?
+            if kind == 0 { fail corrupt("${n.name} names an object that is missing") }
+            kinds.insert(n.oid, kind)
+            row.kind = bgit.odb.kind_name(kind).clone()
+        }
+        if q.upstream && n.name.starts_with("refs/heads/") { if followed(r.conf, n.name[11..].clone()) is .Some(to) { if bgit.refs.valid(to) { row.upstream = r.short_ref(to, q.strict)? } } }
+        out.push(row)
+    }
+    out
+}
+
+// ---- the index ------------------------------------------------------------------------------------------------------------------
+
+/// A path of a caller of `tracked`, from the top of the checkout.
+pub struct Pick {
+    /// "" for the whole checkout.
+    pub text: str
+    /// It was written with a slash at its end: only a folder or a submodule has this name.
+    pub folder: bool = false
+    /// It holds a wildcard. The first `literal` bytes stand for themselves; a star behind them also takes slashes.
+    pub glob: bool = false
+    pub literal: u64 = 0
+}
+
+pub struct Tracked {
+    /// From the top of the checkout, in the order of the index. A path in dispute stands there once for each side.
+    pub files: Vec<str>
+    /// For each pick, whether it named something.
+    pub hits: Vec<bool>
+}
+
+fn Pick.takes(p: Pick, path: str, module: bool, mut fuel: u64) -> bool fails { GitError } {
+    if p.text.len() == 0 { return true }
+    if path.starts_with(p.text) {
+        if path.len() == p.text.len() { if !p.folder || module { return true } }
+        else if std.text.byte(path, p.text.len()) == '/' { return true }
+    }
+    if !p.glob || !path.starts_with(p.text[..p.literal]) { return false }
+    bgit.wild.matches(p.text[p.literal..], path[p.literal..], bgit.wild.Mode { path: false, fold: false }, mut fuel)?
+}
+
+/// `git ls-files`: the paths that the index has. With `once`, a pick that has found the file of its name takes no more, as git
+/// does it for --error-unmatch: a path in dispute then stands there only once.
+pub fn Repo.tracked(mut r: Repo, picks: Vec<Pick>, once: bool) -> Tracked needs { std.sys.Fs } fails { GitError } {
+    checkout(r)?
+    r.index.open(r.place.gitdir)?
+    let out = Tracked { files: [], hits: Vec.filled(picks.len(), false) }
+    // The file that a pick names, once it was found.
+    let found: Vec<str> = Vec.filled(picks.len(), "")
+    let fuel: u64 = 1000000000
+    let i: u64 = 0
+    let k: u64 = 0
+    let n = r.index.rows.len()
+    while i < n || k < r.index.conflicts.len() {
+        // Both lists are in the order of the names, and no name stands in both.
+        let row = k >= r.index.conflicts.len() || (i < n && std.text.cmp(r.index.path(i), r.index.conflicts[k].path) is .Less)
+        let path: str = if row { r.index.path(i).to_owned() } else { r.index.conflicts[k].path.clone() }
+        let times: u64 = 1
+        let module = false
+        if row { module = r.index.rows[i].ent.mode == bgit.tree.GITLINK; i += 1 }
+        else { times = 0; for s in r.index.conflicts[k].stages { if s.mode != 0 { times += 1 }; if s.mode == bgit.tree.GITLINK { module = true } }; k += 1 }
+        for _ in 0..times {
+            let hit = picks.len() == 0
+            for j in 0..picks.len() {
+                if (once && out.hits[j] && picks[j].text == found[j]) || !picks[j].takes(path, module, mut fuel)? { continue }
+                hit = true
+                out.hits[j] = true
+                if picks[j].text == path && !picks[j].folder { found[j] = path.clone() }
+            }
+            if hit { out.files.push(path.clone()) }
+        }
+    }
+    out
+}
+
+/// Whether the index has a submodule at `path`.
+pub fn Repo.has_module(mut r: Repo, path: str) -> bool needs { std.sys.Fs } fails { GitError } {
+    r.index.open(r.place.gitdir)?
+    if r.index.find(path) is .Some(i) { return r.index.rows[i].ent.mode == bgit.tree.GITLINK }
+    for c in r.index.conflicts { if c.path == path { for s in c.stages { if s.mode != 0 { return s.mode == bgit.tree.GITLINK } } } }
+    false
+}
+
+// ---- blame ------------------------------------------------------------------------------------------------------------------------
+
+pub struct BlameOptions {
+    /// From the top of the checkout.
+    pub path: str
+    /// The commit to start from. Without one, the file of the checkout.
+    pub rev: Option<str> = .None
+    /// `-L`: "10,20", "10,+5" and the like; "" for every line.
+    pub lines: str = ""
+}
+
+/// Of a commit that wrote some of the lines. The zero id stands for what is not committed; it has no author and no date.
+pub struct BlameCommit { pub oid: bgit.util.Oid, pub author: str, pub email: str, pub date: str, pub subject: str,
+    /// It has no parent (or a shallow clone does not have it), so the lines may be older.
+    pub boundary: bool }
+
+pub struct Blame {
+    pub path: str
+    /// In the order of the lines.
+    pub pieces: Vec<bgit.blame.Piece>
+    pub commits: Vec<BlameCommit>
+    /// The text that was asked about, and how many lines it has.
+    pub data: Vec<u8>
+    pub total: u64
+}
+
+fn blob_kind(mode: u32) -> bool { mode == bgit.tree.FILE || mode == bgit.tree.EXEC || mode == bgit.tree.LINK }
+
+/// The file of the checkout as a start, and the commit under it. When it is as HEAD has it, HEAD is the start.
+fn live_start(mut r: Repo, at: str) -> (bgit.blame.Start, Option<bgit.util.Oid>) needs { std.sys.Fs } fails { GitError } {
+    checkout(r)?
+    let t = view_of(mut r)?
+    if bgit.unfinished.waits(r.place.gitdir) || r.index.disputed(at) { fail unsupported("a merge is not finished: name a commit to ask about") }
+    let .Some(head) = r.refs.head()?.oid else { fail not_found("there is no commit yet") }
+    let tree = r.graph.tree(mut r.store, head)?
+    let old = bgit.tree.lookup(mut r.store, tree, at)?
+    let row = r.index.find(at)
+    if old is .None && row is .None { fail not_found("there is no file $at in HEAD") }
+    let mode: u32 = match bgit.disk.see("${r.place.top}/$at") {
+        .Here(st) => if st.kind is .Symlink { bgit.tree.LINK } else if !(st.kind is .File) { fail bad_args("$at is no file") } else if row is .Some(i) { r.index.rows[i].ent.mode } else { bgit.tree.FILE }
+        _ => fail not_found("$at is not in the checkout: name a commit to ask about")
+    }
+    let known = if row is .Some(i) { r.index.rows[i].ent.oid } else { bgit.util.zero() }
+    let data = std.bytes.Bytes.new()
+    t.content(mut r.store, known, at, mode, true, mut data)?
+    let oid = bgit.util.object_id("blob", data)
+    let commit = if old is .Some(e) { if e.oid == oid && e.mode & 61440 == mode & 61440 { head } else { bgit.util.zero() } } else { bgit.util.zero() }
+    (bgit.blame.Start { commit, path: at.clone(), ent: bgit.tree.Ent { mode, oid }, data: std.bytes.Bytes.into_vec(move data) }, .Some(head))
+}
+
+/// `git blame`: which commit wrote each of the lines. It follows renames of the whole file as Git does, and stops as soon as every
+/// line has its commit, so that a few lines of a long file are cheap. A path behind the fence is refused.
+pub fn Repo.blame(mut r: Repo, o: BlameOptions) -> Blame needs { std.sys.Fs } fails { GitError } {
+    begin(mut r)?
+    let at = one_path(o.path)?
+    if barred(r, at) is .Some(why) { fail refused("behind the fence: $why") }
+    let no_head: Option<bgit.util.Oid> = .None
+    let (start, head) = if o.rev is .Some(rev) {
+        let c = commit(mut r, rev)?
+        let tree = r.graph.tree(mut r.store, c)?
+        let .Some(e) = bgit.tree.lookup(mut r.store, tree, at)? else { fail not_found("there is no file $at in $rev") }
+        if !blob_kind(e.mode) { fail bad_args("$at is no file in $rev") }
+        let b: Vec<u8> = []
+        r.store.want(e.oid, bgit.odb.BLOB, mut b)?
+        (bgit.blame.Start { commit: c, path: at.clone(), ent: e, data: move b }, no_head)
+    } else { live_start(mut r, at)? }
+    let total = bgit.xdiff.starts(start.data).len() - 1
+    let span = if o.lines == "" { bgit.blame.Span { first: 1, last: total } } else { bgit.blame.span(o.lines, total)? }
+    let count = if span.last < span.first { 0 } else { span.last - span.first + 1 }
+    let pieces = bgit.blame.lines(mut r.graph, mut r.store, start, head, r.index, span.first - 1, count)?
+    let people = bgit.mailmap.parse("")
+    if r.place.top.len() > 0 { people = bgit.mailmap.read(r.place.top)? }
+    else {
+        // Without a checkout, git takes the .mailmap of HEAD.
+        let c = commit(mut r, "HEAD")?
+        let tree = r.graph.tree(mut r.store, c)?
+        if r.file_in(tree, ".mailmap")? is .Some(f) { people = bgit.mailmap.parse(f.data) }
+    }
+    let commits: Vec<BlameCommit> = []
+    let known: Set<bgit.util.Oid> = Set.new()
+    let b: Vec<u8> = []
+    for p in pieces {
+        if !known.insert(p.oid) { continue }
+        if p.oid.is_zero() { commits.push(BlameCommit { oid: p.oid, author: "", email: "", date: "", subject: "", boundary: false }); continue }
+        r.store.want(p.oid, bgit.odb.COMMIT, mut b)?
+        let c = bgit.commit.shown(b)
+        let (author, email) = people.of(c.author.name, c.author.email)
+        let node = r.graph.at(mut r.store, p.oid)?
+        commits.push(BlameCommit { oid: p.oid, author, email, date: c.author.date.clone(), subject: c.subject.clone(), boundary: r.graph.nodes[node.to_u64()].parents.len() == 0 })
+    }
+    Blame { path: at, pieces, commits, data: std.mem.take(mut start.data), total }
+}
+
+/// `log_ids` for the commits of a blame: the digits that tell them apart.
+pub fn Repo.unique_ids(mut r: Repo, list: Vec<bgit.util.Oid>, least: Option<u64>) -> Vec<str> needs { std.sys.Fs } fails { GitError } {
+    let _ = objects(mut r)?
+    let n = least ?? digits_for(r.store.packed_count()?)
+    let out: Vec<str> = []
+    for o in list { out.push(abbreviate(mut r, o, .Some(n))?) }
+    out
+}
+
+test "patterns for refs and files" {
+    let fuel: u64 = 100000
+    for (p, name, want) in [("refs/heads", "refs/heads/a", true), ("refs/heads/", "refs/heads/a", true), ("refs/hea", "refs/heads/a", false), ("refs/heads/*", "refs/heads/a/b", false), ("refs/heads/**", "refs/heads/a/b", true), ("refs/*/a", "refs/tags/a", true)] {
+        assert wanted(name, [p.clone()], mut fuel)? == want
+    }
+    let plain = Pick { text: "a/b" }
+    assert plain.takes("a/b", false, mut fuel)? && plain.takes("a/b/c", false, mut fuel)? && !plain.takes("a/bc", false, mut fuel)?
+    let folder = Pick { text: "a/b", folder: true }
+    assert !folder.takes("a/b", false, mut fuel)? && folder.takes("a/b", true, mut fuel)? && folder.takes("a/b/c", false, mut fuel)?
+    let glob = Pick { text: "[x]/*.c", glob: true, literal: 4 }
+    assert glob.takes("[x]/d/e.c", false, mut fuel)? && !glob.takes("x/e.c", false, mut fuel)?
+}

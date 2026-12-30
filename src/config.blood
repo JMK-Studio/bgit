@@ -168,6 +168,15 @@ fn judge(e: Entry, mut c: Conf) fails { bgit.GitError } {
     if k == "include.path" || k.starts_with("includeif.") { c.odd.push("the config includes another file") }
 }
 
+/// The settings of one file, as they are written there; none when there is no such file. Links are followed, because a user's
+/// dotfiles often are links.
+pub fn file(path: str) -> Option<Vec<Entry>> needs { std.sys.Fs } fails { bgit.GitError } {
+    let .Some(raw) = bgit.disk.admin_file(bgit.disk.followed(path), 1 << 22, .Any)? else { return .None }
+    let out: Vec<Entry> = []
+    parse(raw, mut out)?
+    .Some(out)
+}
+
 pub fn load(gitdir: str, common: str) -> Conf needs { std.sys.Fs } fails { bgit.GitError } {
     let c = plain()
     let raw = bgit.disk.admin_file("$common/config", 1 << 22, .Any)?

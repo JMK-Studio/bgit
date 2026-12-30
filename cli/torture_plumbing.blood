@@ -155,7 +155,7 @@ fn plumbing(l: bgit.cli.lab.Lab) -> str needs { std.sys.Env, std.sys.Process } f
         need(code == 2 && out == "" && wrong.starts_with("bgit: bad_args: "), "bad handoff for $word: $code $out$wrong")?
         left += 1
     }
-    for line in [":a", "@{2}", "HEAD@{1}", "main..topic", "^HEAD", "HEAD^@", "HEAD^{/x}", "HEAD --", "--git-path=HEAD", "--all", "--short=x HEAD", "--abbrev-ref=loose HEAD", "--path-format=relative --git-dir", "HEAD :a", "ann-0-g0123456", "a --git-dir", "*"] {
+    for line in [":a", "@{2}", "HEAD@{1}", "main..topic", "^HEAD", "HEAD^@", "HEAD^{/x}", "HEAD --", "--all", "--short=x HEAD", "--abbrev-ref=loose HEAD", "--path-format=relative --git-dir", "HEAD :a", "ann-0-g0123456", "a --git-dir", "*"] {
         let all: Vec<str> = ["rev-parse"]
         for w in line.split(" ") { all.push(w.clone()) }
         let (code, out, wrong) = bgit.cli.lab.tool(l, "n", all)?

@@ -31,9 +31,12 @@ linear struct Pack {
     count: u64
     /// The index was mapped, not read: a file that is cut short must not be touched behind its end.
     far: bool
+    /// The generation of the store in which the size of the index and of the pack was compared with the file.
+    idx_gen: u64
+    data_gen: u64
 }
 
-linear struct Multi { map: std.ReadMap, far: bool, at: bgit.midx.Layout, path: str, packs: Vec<u64> }
+linear struct Multi { map: std.ReadMap, far: bool, at: bgit.midx.Layout, path: str, packs: Vec<u64>, checked_gen: u64 }
 
 struct Kept { kind: u8, data: Vec<u8> }
 
@@ -68,6 +71,9 @@ pub linear struct Store {
     common: str
     packs: Vec<Pack>
     multis: Vec<Multi>
+    /// Grows with each `scan`, which stands at the start of each question. A mapped file is compared with its size on the disk
+    /// once in each generation, not once for each object.
+    gen: u64
     /// Leave the multi-pack-index alone: it has led to a wrong object.
     plain: bool
     /// Object folders: the repository's own, then its alternates.
@@ -86,7 +92,7 @@ pub linear struct Store {
 }
 
 pub fn store(root: str, common: str) -> Store {
-    Store { root: root.clone(), common: common.clone(), packs: Vec.new_linear<Pack>(), multis: Vec.new_linear<Multi>(), plain: false, dirs: [], bases: cache(), ids: cache(),
+    Store { root: root.clone(), common: common.clone(), packs: Vec.new_linear<Pack>(), multis: Vec.new_linear<Multi>(), gen: 1, plain: false, dirs: [], bases: cache(), ids: cache(),
             made: Map.new(), swaps: Map.new(), scratch: std.compress.deflate.InflateScratch.new(), last: 0, spare: [] }
 }
 
@@ -94,13 +100,13 @@ pub fn store(root: str, common: str) -> Store {
 pub fn shut(move m: std.ReadMap) { try { m.close()? } catch { std.os.Errno { .. } => return } }
 
 fn close_pack(move p: Pack) {
-    let Pack { stem: _, idx, data, count: _, far: _ } = move p
+    let Pack { stem: _, idx, data, count: _, far: _, idx_gen: _, data_gen: _ } = move p
     shut(move idx)
     shut(move data)
 }
 
 fn close_multi(move m: Multi) {
-    let Multi { map, far: _, at: _, path: _, packs: _ } = move m
+    let Multi { map, far: _, at: _, path: _, packs: _, checked_gen: _ } = move m
     shut(move map)
 }
 
@@ -115,7 +121,7 @@ fn close_multis(mut s: Store) {
 
 pub fn close(move s: Store) {
     close_all(mut s)
-    let Store { root: _, common: _, packs, multis, plain: _, dirs: _, bases: _, ids: _, made: _, swaps: _, scratch: _, last: _, spare: _ } = move s
+    let Store { root: _, common: _, packs, multis, gen: _, plain: _, dirs: _, bases: _, ids: _, made: _, swaps: _, scratch: _, last: _, spare: _ } = move s
     packs.drain_with { move p => close_pack(move p) }
     multis.drain_with { move m => close_multi(move m) }
 }
@@ -213,6 +219,7 @@ fn folders(root: str, common: str) -> Vec<str> needs { std.sys.Fs } fails { bgit
 /// Point the store at what the repository has now. Says whether the packs are others than before. What is cached stays
 /// valid, because it is kept by content; only the delta bases go with their packs.
 pub fn Store.scan(mut s: Store) -> bool needs { std.sys.Fs } fails { bgit.GitError } {
+    s.gen += 1
     let root = s.root.clone()
     let common = s.common.clone()
     let dirs = folders(root, common)?
@@ -226,7 +233,7 @@ pub fn Store.scan(mut s: Store) -> bool needs { std.sys.Fs } fails { bgit.GitErr
     close_all(mut s)
     s.bases = cache()
     s.last = 0
-    for stem in want { s.packs.push_linear(Pack { stem: stem.clone(), idx: std.ReadMap.empty(), data: std.ReadMap.empty(), count: 0, far: false }) }
+    for stem in want { s.packs.push_linear(Pack { stem: stem.clone(), idx: std.ReadMap.empty(), data: std.ReadMap.empty(), count: 0, far: false, idx_gen: 0, data_gen: 0 }) }
     if !s.plain { for d in s.dirs.clone() { multi(mut s, "$d/pack/")? } }
     true
 }
@@ -243,7 +250,7 @@ fn multi(mut s: Store, lead: str) needs { std.sys.Fs } fails { bgit.GitError } {
     let byname: Map<str, u64> = Map.new()
     for i in 0..s.packs.len_linear() { byname.insert(s.packs.view_linear()[i].stem.clone(), i) }
     let packs: Vec<u64> = [byname.lookup("$lead$n") ?? NONE for n in list]
-    s.multis.push_linear(Multi { map: move map, far, at: l, path, packs })
+    s.multis.push_linear(Multi { map: move map, far, at: l, path, packs, checked_gen: s.gen })
 }
 
 fn stem_of(packs: Vec<Pack>, i: u64) -> view str from { packs } { packs.view_linear()[i].stem }
@@ -261,16 +268,16 @@ fn whole(path: str, len: u64) needs { std.sys.Fs } fails { bgit.GitError } {
 
 /// Have the index of pack `i` at hand; false when the pack is gone.
 fn indexed(mut s: Store, i: u64) -> bool needs { std.sys.Fs } fails { bgit.GitError } {
+    let known = index_of(s.packs, i).len()
+    if known > 0 && (!s.packs.view_linear()[i].far || s.packs.view_linear()[i].idx_gen == s.gen) { return true }
     let path = "${stem_of(s.packs, i)}.idx"
-    if index_of(s.packs, i).len() > 0 {
-        if s.packs.view_linear()[i].far { whole(path, index_of(s.packs, i).len())? }
-        return true
-    }
+    if known > 0 { whole(path, known)?; s.packs[i].idx_gen = s.gen; return true }
     let .Some(got) = load(path)? else { return false }
     let (map, far) = move got
     let n = try { index_count(map.view_of())? } catch { e => { shut(move map); fail e } }
     s.packs[i].count = n
     s.packs[i].far = far
+    s.packs[i].idx_gen = s.gen
     let old = std.mem.replace(mut s.packs[i].idx, move map)
     shut(move old)
     true
@@ -278,8 +285,10 @@ fn indexed(mut s: Store, i: u64) -> bool needs { std.sys.Fs } fails { bgit.GitEr
 
 /// Have the content of pack `i` at hand; false when the pack is gone.
 fn opened(mut s: Store, i: u64) -> bool needs { std.sys.Fs } fails { bgit.GitError } {
+    let known = data_of(s.packs, i).len()
+    if known > 0 && s.packs.view_linear()[i].data_gen == s.gen { return true }
     let path = "${stem_of(s.packs, i)}.pack"
-    if data_of(s.packs, i).len() > 0 { whole(path, data_of(s.packs, i).len())?; return true }
+    if known > 0 { whole(path, known)?; s.packs[i].data_gen = s.gen; return true }
     let .Some(map) = bgit.disk.map(path)? else { return false }
     let fits = try {
         let count = pack_header(map.view_of())?
@@ -289,6 +298,7 @@ fn opened(mut s: Store, i: u64) -> bool needs { std.sys.Fs } fails { bgit.GitErr
         x.len() == 0 || (count == count_of(s.packs, i) && bgit.util.same(x[x.len() - 40..x.len() - 20], d[d.len() - 20..]))
     } catch { e => { shut(move map); fail e } }
     if !fits { shut(move map); fail bad("a pack does not fit its index") }
+    s.packs[i].data_gen = s.gen
     let old = std.mem.replace(mut s.packs[i].data, move map)
     shut(move old)
     true
@@ -314,7 +324,10 @@ fn multi_find(multis: Vec<Multi>, k: u64, o: bgit.util.Oid) -> Option<(u64, u64)
 /// Pack number and offset of an id.
 fn locate(mut s: Store, o: bgit.util.Oid) -> Option<(u64, u64)> needs { std.sys.Fs } fails { bgit.GitError } {
     for k in 0..s.multis.len_linear() {
-        if s.multis.view_linear()[k].far { let len = s.multis.view_linear()[k].map.len(); let path = s.multis.view_linear()[k].path.clone(); whole(path, len)? }
+        if s.multis.view_linear()[k].far && s.multis.view_linear()[k].checked_gen != s.gen {
+            whole(s.multis.view_linear()[k].path, s.multis.view_linear()[k].map.len())?
+            s.multis[k].checked_gen = s.gen
+        }
         if multi_find(s.multis, k, o) is .Some(at) { return .Some(at) }
     }
     let n = s.packs.len_linear()
@@ -533,12 +546,16 @@ pub fn Store.read(mut s: Store, name: bgit.util.Oid, mut out: Vec<u8>) -> u8 nee
 /// Read and verify the actual object. A commit must not rely on an in-memory merge, a replacement or a virtual empty blob.
 pub fn Store.stored(mut s: Store, o: bgit.util.Oid, mut out: Vec<u8>) -> u8 needs { std.sys.Fs } fails { bgit.GitError } {
     if s.dirs.len() == 0 { let _ = s.scan()? }
-    for _ in 0u64..64 {
+    let again = false
+    for _ in 0u64..66 {
         let got: Option<u8> = try { Option.Some(proven(mut s, o, mut out)?) } catch { bgit.GitError { code, message } => {
-            if s.multis.len_linear() == 0 { fail bgit.GitError { code, message } }
+            if again && s.multis.len_linear() == 0 { fail bgit.GitError { code, message } }
             .None
         } }
         let .Some(kind) = got else {
+            // The sizes were compared when the question began. A file may have been cut since then: compare them again before
+            // anything is said of the content.
+            if !again { again = true; s.gen += 1; continue }
             // The multi-pack-index may be what is broken: ask the pack indexes.
             s.plain = true
             s.bases = cache()

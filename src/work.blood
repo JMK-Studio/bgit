@@ -14,14 +14,18 @@ pub struct Tree {
     common: str
     settings: str
     /// What the caller may see of a file; comparisons alone show nothing and pass it.
-    guard: Option<bsafe.fence.FencePolicy>
+    guard: Option<bsafe.fence.CompiledFence>
     buf: std.bytes.Bytes
+    /// What `ahead` found in this checkout a moment ago; the next look at the whole index takes it.
+    pub seen: Option<Ahead>
     /// Whether a file that is untracked in a submodule makes the submodule differ: for `git status`, not for `git diff`.
     pub news: bool
+    /// Whether submodules count at all: `git status --ignore-submodules=all` leaves them out.
+    pub modules: bool
 }
 
 /// Open the checkout at `top`. Attribute files that only the index has are taken from there.
-pub fn tree(top: str, common: str, settings: str, move conf: bgit.config.Conf, guard: Option<bsafe.fence.FencePolicy>, ix: bgit.index.Index, mut s: bgit.odb.Store) -> Tree needs { std.sys.Fs } fails { bgit.GitError } {
+pub fn tree(top: str, common: str, settings: str, move conf: bgit.config.Conf, guard: Option<bsafe.fence.CompiledFence>, ix: bgit.index.Index, mut s: bgit.odb.Store) -> Tree needs { std.sys.Fs } fails { bgit.GitError } {
     conf.follow()?
     let attrs = bgit.attr.attrs(top, common, settings, conf.icase)?
     for i in 0..ix.rows.len() {
@@ -31,7 +35,7 @@ pub fn tree(top: str, common: str, settings: str, move conf: bgit.config.Conf, g
         s.want(ix.rows[i].ent.oid, bgit.odb.BLOB, mut b)?
         attrs.staged.insert(path.to_owned(), move b)
     }
-    Tree { top: top.clone(), conf: move conf, attrs: move attrs, common: common.clone(), settings: settings.clone(), guard: guard.clone(), buf: std.bytes.Bytes.new(), news: false }
+    Tree { top: top.clone(), conf: move conf, attrs: move attrs, common: common.clone(), settings: settings.clone(), guard: guard.clone(), buf: std.bytes.Bytes.new(), seen: .None, news: false, modules: true }
 }
 
 /// Of an entry whose file is not as the index has it.
@@ -71,7 +75,7 @@ fn unread(e: bsafe.pinned.PinnedError) -> bgit.GitError {
 
 /// Why the content of `path` must not be shown, by its name.
 pub fn Tree.barred(t: Tree, path: str) -> Option<str> {
-    if t.guard is .Some(policy) { if bsafe.fence.check_path(policy, path) is .Deny { reason } { return .Some(reason.clone()) } }
+    if t.guard is .Some(fence) { if fence.check_path(path) is .Deny { reason } { return .Some(reason.clone()) } }
     .None
 }
 
@@ -91,10 +95,10 @@ pub fn Tree.take(mut t: Tree, mut s: bgit.odb.Store, old: bgit.util.Oid, path: s
         return st
     }
     let loose = bsafe.fence.FencePolicy { allow_exact_paths: [path.clone()], reject_hardlinks: false }
-    let policy: bsafe.fence.FencePolicy = if shown { if t.guard is .Some(g) { g.clone() } else { loose } } else { loose }
+    let policy: bsafe.fence.FencePolicy = if shown { if t.guard is .Some(g) { g.policy().to_owned() } else { loose } } else { loose }
     let st = if path.contains("\\") {
         // A legal name that bsafe does not open. The fence has judged the name above; the rules for the file hold here too.
-        let one = if shown { if t.guard is .Some(g) { g.reject_hardlinks } else { false } } else { false }
+        let one = if shown { if t.guard is .Some(g) { g.policy().reject_hardlinks } else { false } } else { false }
         let (b, now) = bgit.disk.checkout_read(t.top, path, FILE_MAX, if one { .One } else { .Any })?
         out = move b
         now
@@ -136,12 +140,12 @@ pub fn Tree.changed(mut t: Tree, mut s: bgit.odb.Store, ix: bgit.index.Index, d:
     differs(mut t, mut s, ix, d.row, d.mode)?
 }
 
-/// The folders on the way to an entry that are real folders, for one sorted pass over the index.
+/// The last folder that was looked at, for one sorted pass over the index, and whether every part of it is a real folder.
 struct Way { dir: str, good: bool }
 
-/// Whether every folder of `dir` is a real one (a link on the way means that git sees no file).
-fn walkable(top: str, mut w: Way, dir: str) -> bool needs { std.sys.Fs } fails { bgit.GitError } {
-    if dir == w.dir { return w.good }
+/// Whether every folder of `dir` is a real one (a link on the way means that git sees no file); none when one cannot be read.
+fn walkable(top: str, mut w: Way, dir: str) -> Option<bool> needs { std.sys.Fs } {
+    if dir == w.dir { return .Some(w.good) }
     let shared: u64 = 0
     let b: [u8] = dir
     // The part that the last folder had in common was checked with it.
@@ -158,13 +162,115 @@ fn walkable(top: str, mut w: Way, dir: str) -> bool needs { std.sys.Fs } fails {
         at = bgit.util.find(b, at + 1, '/')
         match bgit.disk.see("$top/${dir[..at]}") {
             .Gone => { good = false }
-            .Lost => fail bgit.io("a folder of the checkout cannot be read")
+            .Lost => return .None
             .Here(st) => { good = st.kind is .Dir }
         }
     }
     w.dir = dir.clone()
     w.good = good
-    good
+    .Some(good)
+}
+
+/// The settings that say when lstat data differ.
+@derive(Copy, Eq)
+struct Eyes { modes: bool, ctime: bool, minimal: bool }
+
+/// What one look at the file of an entry found. Entries that are as the index has them give nothing.
+@derive(Copy)
+enum Sight {
+    Unlike { d: Dirty },
+    /// The folder of a submodule is there; what is checked out in it has still to be asked.
+    Module { row: u64 },
+    /// The file may have changed in the second in which the index was written: only its content can tell.
+    Racy { row: u64, mode: u32 },
+    NoFolder,
+    NoFile,
+    Device,
+}
+
+/// lstat the files of `rows`, which are in the order of the index, and compare what it says (ie_match_stat). Nothing is opened,
+/// so that many threads can look at parts of one index. After a failure the rest is left out.
+fn glance(top: str, eyes: Eyes, ix: bgit.index.Index, rows: [u64]) -> Vec<Sight> needs { std.sys.Fs } {
+    let out: Vec<Sight> = []
+    let way = Way { dir: "", good: true }
+    let zero = bgit.util.zero()
+    let abs = std.bytes.Bytes.with_capacity(top.len() + 128)
+    abs.push_str(top)
+    abs.push_byte('/')
+    let lead = abs.len()
+    for i in rows {
+        let path = ix.path(i)
+        let r = ix.rows[i]
+        if r.skip { continue }
+        let gone = Sight.Unlike(Dirty { row: i, gone: true, mode: 0, sure: true, commit: zero, soiled: false })
+        // Most entries lie in the folder of the one before: that costs a comparison and no copy.
+        if bgit.util.dir(path) != way.dir && walkable(top, mut way, bgit.util.dir(path).to_owned()) is .None { out.push(.NoFolder); return out }
+        if !way.good { out.push(gone); continue }
+        abs.truncate(lead)
+        abs.push_str(path)
+        let st = match bgit.disk.see(bgit.util.text(abs)) {
+            .Gone => { out.push(gone); continue }
+            .Lost => { out.push(.NoFile); return out }
+            .Here(x) => x
+        }
+        if r.ent.mode == bgit.tree.GITLINK {
+            out.push(if st.kind is .Dir { .Module(i) } else { .Unlike(Dirty { row: i, gone: false, mode: mode_of(st, 0, eyes.modes), sure: true, commit: zero, soiled: false }) })
+            continue
+        }
+        if st.kind is .Dir { out.push(gone); continue }
+        if st.kind is .Other { out.push(.Device); return out }
+        let mode = mode_of(st, r.ent.mode, eyes.modes)
+        // Git keeps the low 32 bits of the size, and 0 for a file that was written in the same second as the index.
+        let size = r.size != (st.len & 4294967295).to_u32()
+        let sure = mode != r.ent.mode || (size && r.size != 0)
+        let moved = !eyes.minimal && ((eyes.ctime && r.ctime != secs(st.changed)) || r.inode != (st.inode & 4294967295).to_u32())
+        let touched = r.intent || r.mtime != secs(st.modified) || moved || size || (r.size == 0 && !empty(r.ent.oid))
+        if sure || touched { out.push(.Unlike(Dirty { row: i, gone: false, mode, sure, commit: zero, soiled: false })); continue }
+        if ix.written != 0 && ix.written <= r.mtime.to_i64() { out.push(.Racy { row: i, mode }) }
+    }
+    out
+}
+
+/// An index of this many entries is worth more than one thread.
+const MANY: u64 = 1024
+/// `Ahead` counts for this long: the question has to follow at once.
+const FRESH_NS: u64 = 1000000000
+
+/// What `ahead` found, and of which index.
+pub struct Ahead { ix: Option<bgit.disk.Sig>, eyes: Eyes, sights: Vec<Sight>, at: u64 }
+
+fn eyes(c: bgit.config.Conf) -> Eyes { Eyes { modes: c.modes, ctime: c.ctime, minimal: c.minimal } }
+
+/// Where to cut `n` sorted entries into at most `parts` runs. A cut moves on to the next folder when that is near, because the
+/// way to a folder is looked at once in each run.
+fn cuts(ix: bgit.index.Index, n: u64, parts: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let size = std.num.max(n / std.num.max(parts, 1), 1)
+    let from: u64 = 0
+    while from < n {
+        let to = std.num.min(from + size, n)
+        let far = std.num.min(to + size / 2, n)
+        let i = to
+        while i < far && bgit.util.dir(ix.path(i)) == bgit.util.dir(ix.path(i - 1)) { i += 1 }
+        if i < far { to = i }
+        out.push((from, to))
+        from = to
+    }
+    out
+}
+
+/// Look at every file of a large index from many threads at once, as Git does with core.preloadIndex. None for a small one.
+pub fn ahead(top: str, conf: bgit.config.Conf, ix: bgit.index.Index) -> Option<Ahead> needs { std.sys.Fs, std.tasks.Tasks } {
+    let n = ix.rows.len()
+    let width = std.tasks.Tasks.width()
+    if n < MANY || width < 2 { return .None }
+    let e = eyes(conf)
+    // More runs than threads: one folder can be slower than the others.
+    let runs = cuts(ix, n, std.num.min(width * 4, n / 128))
+    let got = std.tasks.par_map(runs, { run => glance(top, e, ix, [i for i in run.0..run.1]) })
+    let sights: Vec<Sight> = []
+    for part in move got { sights.append_move(move part) }
+    .Some(Ahead { ix: ix.version(), eyes: e, sights, at: std.perf.now_ns() })
 }
 
 /// `examine` for every entry in `spec`.
@@ -173,50 +279,38 @@ pub fn Tree.scan(mut t: Tree, mut s: bgit.odb.Store, ix: bgit.index.Index, spec:
 /// Of the entries `rows`, given in the order of the index: every one whose file is gone, or whose lstat data differ
 /// (ie_match_stat).
 pub fn Tree.examine(mut t: Tree, mut s: bgit.odb.Store, ix: bgit.index.Index, rows: Vec<u64>) -> Vec<Dirty> needs { std.sys.Fs } fails { bgit.GitError } {
+    let sights: Option<Vec<Sight>> = .None
+    if std.mem.replace(mut t.seen, .None) is .Some(a) {
+        if rows.len() == ix.rows.len() && a.ix == ix.version() && a.eyes == eyes(t.conf) && std.perf.now_ns() - a.at < FRESH_NS { sights = .Some(a.sights) }
+    }
     let out: Vec<Dirty> = []
-    let way = Way { dir: "", good: true }
-    let zero = bgit.util.zero()
-    let abs = std.bytes.Bytes.new()
-    abs.push_str(t.top)
-    abs.push_byte('/')
-    let lead = abs.len()
-    for i in rows {
-        let path = ix.path(i)
-        let r = ix.rows[i]
-        if r.skip { continue }
-        let gone = Dirty { row: i, gone: true, mode: 0, sure: true, commit: zero, soiled: false }
-        let folder = bgit.util.dir(path).to_owned()
-        if !walkable(t.top, mut way, folder)? { out.push(gone); continue }
-        abs.truncate(lead)
-        abs.push_str(path)
-        let here = bgit.util.text(abs)
-        let st = match bgit.disk.see(here) {
-            .Gone => { out.push(gone); continue }
-            .Lost => fail bgit.io("a file of the checkout cannot be read")
-            .Here(x) => x
+    for x in sights ?? glance(t.top, eyes(t.conf), ix, rows) {
+        match x {
+            .Unlike(d) => if t.modules || ix.rows[d.row].ent.mode != bgit.tree.GITLINK { out.push(d) }
+            .Module(row) => {
+                if !t.modules { continue }
+                let (commit, soiled) = bgit.submodule("${t.top}/${ix.path(row)}", t.settings, t.news)?
+                // One that nobody has checked out is as the index has it.
+                if commit.is_zero() || (commit == ix.rows[row].ent.oid && !soiled) { continue }
+                if mutes(t)? { fail bgit.unsupported("an ignore setting for submodules (submodule.<name>.ignore or diff.ignoreSubmodules) is in use") }
+                out.push(Dirty { row, gone: false, mode: bgit.tree.GITLINK, sure: true, commit, soiled })
+            }
+            .Racy { row, mode } => if differs(mut t, mut s, ix, row, mode)? { out.push(Dirty { row, gone: false, mode, sure: true, commit: bgit.util.zero(), soiled: false }) }
+            .NoFolder => fail bgit.io("a folder of the checkout cannot be read")
+            .NoFile => fail bgit.io("a file of the checkout cannot be read")
+            // A FIFO or a device in the place of a file: Git cannot read it either.
+            .Device => fail bgit.refused("a tracked path is no regular file")
         }
-        if r.ent.mode == bgit.tree.GITLINK {
-            if !(st.kind is .Dir) { out.push(Dirty { row: i, gone: false, mode: mode_of(st, 0, t.conf.modes), sure: true, commit: zero, soiled: false }); continue }
-            let (commit, soiled) = bgit.submodule(here, t.settings, t.news)?
-            // One that nobody has checked out is as the index has it.
-            if commit.is_zero() || (commit == r.ent.oid && !soiled) { continue }
-            out.push(Dirty { row: i, gone: false, mode: bgit.tree.GITLINK, sure: true, commit, soiled })
-            continue
-        }
-        if st.kind is .Dir { out.push(gone); continue }
-        // A FIFO or a device in the place of a file: Git cannot read it either.
-        if st.kind is .Other { fail bgit.refused("a tracked path is no regular file") }
-        let mode = mode_of(st, r.ent.mode, t.conf.modes)
-        // Git keeps the low 32 bits of the size, and 0 for a file that was written in the same second as the index.
-        let size = r.size != (st.len & 4294967295).to_u32()
-        let sure = mode != r.ent.mode || (size && r.size != 0)
-        let moved = !t.conf.minimal && ((t.conf.ctime && r.ctime != secs(st.changed)) || r.inode != (st.inode & 4294967295).to_u32())
-        let touched = r.intent || r.mtime != secs(st.modified) || moved || size || (r.size == 0 && !empty(r.ent.oid))
-        if sure || touched { out.push(Dirty { row: i, gone: false, mode, sure, commit: zero, soiled: false }); continue }
-        // Racily clean: the file may have changed after the index was written, within one second.
-        if ix.written != 0 && ix.written <= r.mtime.to_i64() && differs(mut t, mut s, ix, i, mode)? { out.push(Dirty { row: i, gone: false, mode, sure: true, commit: zero, soiled: false }) }
     }
     out
+}
+
+/// Whether a setting may hide what is changed in a submodule. It can stand in the Git config and in `.gitmodules`.
+fn mutes(t: Tree) -> bool needs { std.sys.Fs } fails { bgit.GitError } {
+    let list = t.conf.entries.clone()
+    if !(bgit.disk.see("${t.top}/.gitmodules") is .Gone) { let (b, _) = bgit.disk.checkout_read(t.top, ".gitmodules", 1 << 22, .Any)?; bgit.config.parse(b, mut list)? }
+    for e in list { if (e.key == "diff.ignoresubmodules" || (e.key.starts_with("submodule.") && e.key.ends_with(".ignore"))) && e.value != "none" { return true } }
+    false
 }
 
 /// The blob of an empty file.

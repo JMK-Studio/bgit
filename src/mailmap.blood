@@ -1,0 +1,73 @@
+namespace bgit.mailmap
+
+// The `.mailmap` of a checkout: which name and address stand for the ones in a commit (mailmap.c). `git blame` always reads it.
+
+struct Line { name: Option<str>, email: Option<str>, old_name: Option<str>, old_email: str }
+
+pub struct Mailmap { lines: Vec<Line> }
+
+fn is_blank(c: u8) -> bool { bgit.util.is_space(c) }
+
+/// parse_name_and_email: `Name <address>` at the start of `b`, and where the rest starts.
+fn pair(b: [u8], empty: bool) -> Option<(Option<str>, str, u64)> {
+    let left = bgit.util.find(b, 0, '<')
+    if left >= b.len() { return .None }
+    let right = bgit.util.find(b, left + 1, '>')
+    if right >= b.len() || (!empty && right == left + 1) { return .None }
+    let name = bgit.util.text(bgit.util.trim(b[..left]))
+    .Some((if name.len() > 0 { .Some(name) } else { .None }, bgit.util.text(b[left + 1..right]), right + 1))
+}
+
+pub fn parse(b: [u8]) -> Mailmap {
+    let out = Mailmap { lines: [] }
+    let i: u64 = 0
+    while i < b.len() {
+        let end = bgit.util.find(b, i, '\n')
+        let line = b[i..end]
+        i = end + 1
+        if line.len() == 0 || line[0] == '#' { continue }
+        let .Some((name, email, next)) = pair(line, false) else { continue }
+        let second = pair(line[next..], true)
+        if second is .Some((old_name, old_email, _)) { out.lines.push(Line { name, email: .Some(email), old_name, old_email }) }
+        else { out.lines.push(Line { name, email: .None, old_name: .None, old_email: email }) }
+    }
+    out
+}
+
+/// The map of the checkout at `top`; empty when it has none.
+pub fn read(top: str) -> Mailmap needs { std.sys.Fs } fails { bgit.GitError } {
+    if bgit.disk.see("$top/.mailmap") is .Gone { return Mailmap { lines: [] } }
+    let (b, _) = bgit.disk.checkout_read(top, ".mailmap", 1 << 24, .Any)?
+    parse(b)
+}
+
+fn alike(a: str, b: str) -> bool { std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b) }
+
+/// The name and the address to show for the ones of a commit. A line that names the old name too comes before one that has only
+/// the address; of several lines like it the last one counts.
+pub fn Mailmap.of(m: Mailmap, name: str, email: str) -> (str, str) {
+    let new_name: Option<str> = .None
+    let new_email: Option<str> = .None
+    for exact in [true, false] {
+        let hit = false
+        for l in m.lines {
+            if !alike(l.old_email, email) { continue }
+            if exact { if l.old_name is .Some(o) { if !alike(o, name) { continue } } else { continue } } else if !(l.old_name is .None) { continue }
+            hit = true
+            // Two lines for one person add up, except that a line with an old name stands for itself.
+            if exact { new_name = l.name.clone(); new_email = l.email.clone(); continue }
+            if !(l.name is .None) { new_name = l.name.clone() }
+            if !(l.email is .None) { new_email = l.email.clone() }
+        }
+        if hit { break }
+    }
+    (new_name ?? name, new_email ?? email)
+}
+
+test "who stands for whom" {
+    let m = parse("# x\nProper <p@x>\n<new@x> <old@x>\nNick Name <nn@x> <n@x>\nJane <j@x> Bot <shared@x>\nbroken\nAll <all@x> <shared@x>\n")
+    for (name, email, want) in [("a", "P@x", "Proper P@x"), ("a", "old@x", "a new@x"), ("a", "n@x", "Nick Name nn@x"), ("bot", "shared@x", "Jane j@x"), ("b", "shared@x", "All all@x"), ("a", "z@x", "a z@x")] {
+        let (n, e) = m.of(name, email)
+        assert "$n $e" == want
+    }
+}

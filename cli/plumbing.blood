@@ -51,7 +51,7 @@ enum Value { Text { s: str }, Truth { v: bool }, Nothing }
 struct Answer { arg: str, value: Value }
 
 /// What `rev-parse` has read of its line so far.
-struct Parse { absolute: bool = false, answers: Vec<Answer>, warnings: Vec<str>, verify: bool, quiet: bool, abbrev: bool, symbolic: bool, digits: Option<Option<u64>>, revs: Vec<(str, bgit.Found)>, files: bool }
+struct Parse { absolute: bool = false, answers: Vec<Answer>, warnings: Vec<str>, verify: bool, quiet: bool, abbrev: bool, symbolic: bool, as_is: bool, digits: Option<Option<u64>>, revs: Vec<(str, bgit.Found)>, files: bool }
 
 fn Parse.say(mut p: Parse, arg: str, s: str) { p.answers.push(Answer { arg: arg.clone(), value: .Text(s.clone()) }) }
 
@@ -105,12 +105,12 @@ fn wary(r: bgit.Repo) -> bool needs { std.sys.Env, std.sys.Fs } fails { bgit.Git
     bgit.config.truth(bgit.config.Entry { key: "core.warnAmbiguousRefs", value: v, bare: false })?
 }
 
-/// core.abbrev: none for as many digits as the size of the repository asks for.
+/// core.abbrev: none for as many digits as the size of the repository asks for; more than 40 for whole ids.
 fn digits(r: bgit.Repo) -> Option<u64> needs { std.sys.Env, std.sys.Fs } fails { bgit.GitError } {
     parameters()?
     let v = std.text.ascii_lower_str(r.setting(user()?, "core.abbrev")? ?? "auto")
     if v == "auto" { return .None }
-    if v == "no" || v == "off" || v == "false" { return .Some(40) }
+    if v == "no" || v == "off" || v == "false" { return .Some(64) }
     let n = bgit.util.decimal(v) ?? 0
     if n < 4 { fail bgit.corrupt("the Git config has a bad core.abbrev") }
     .Some(n)
@@ -131,6 +131,7 @@ fn shown(mut r: bgit.Repo, mut p: Parse, word: str, f: bgit.Found) needs { std.s
         p.say(word, name)
         return
     }
+    if p.as_is { p.say(word, word); return }
     let .Some(asked) = p.digits else { p.say(word, f.oid.hex()); return }
     let least = if asked is .Some(n) { Option.Some(n) } else { digits(r)? }
     p.say(word, r.short_id(f.oid, least)?)
@@ -200,6 +201,21 @@ fn git_path(r: bgit.Repo, at: bgit.Where, here: str, up: str, path: str, absolut
     absolute_path(if value.starts_with("/") { value } else { "$here/$value" })
 }
 
+/// The checkout whose index has this one as a submodule.
+fn superproject(at: bgit.Where) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { bgit.GitError } {
+    if !at.inside { return .None }
+    let .Some(top) = at.top else { return .None }
+    if top == "/" { return .None }
+    let up: str = bgit.util.dir(top).to_owned()
+    if up == "" { up = "/" }
+    let place = bgit.repo.find(up) catch { bgit.GitError { code, message } => { if code == .NotFound { return .None }; fail bgit.GitError { code, message } } }
+    if place.top.len() == 0 || !bgit.util.inside(top, place.top) || fenced_off(up, place.top) { return .None }
+    let rel: str = top[(if place.top == "/" { 1 } else { place.top.len() + 1 })..].clone()
+    let r = bgit.open_at(move place, bgit.Options {})?
+    defer bgit.close(move r)
+    if r.has_module(rel)? { .Some(r.place.top.clone()) } else { .None }
+}
+
 /// One flag; what git dies of, when it does.
 fn flagged(r: bgit.Repo, a: Args, mut p: Parse, w: str) -> str needs { std.sys.Env, std.sys.Fs } fails { bgit.GitError } {
     match w {
@@ -207,8 +223,13 @@ fn flagged(r: bgit.Repo, a: Args, mut p: Parse, w: str) -> str needs { std.sys.E
         "--verify" => { p.verify = true },
         "--quiet" => { p.quiet = true },
         "--abbrev-ref" => { p.abbrev = true },
-        "--symbolic-full-name" => { p.symbolic = true },
+        // The last of the two counts, and --abbrev-ref before both.
+        "--symbolic-full-name" => { p.symbolic = true; p.as_is = false },
+        "--symbolic" => { p.as_is = true; p.symbolic = false },
+        // Once a single revision is asked for, git no longer prints flags back.
+        "--end-of-options" => { if !p.verify { p.say(w, w) } },
         _ => {
+            if w.starts_with(ECHO) { if !p.verify { p.say(w[2..].clone(), w[2..].clone()) }; return "" }
             if w.starts_with("--short") {
                 p.verify = true
                 let n: Option<u64> = if w.len() > 8 { .Some(std.num.clamp(bgit.util.decimal(w[8..]) ?? 0, 4, 40)) } else { .None }
@@ -228,6 +249,7 @@ fn flagged(r: bgit.Repo, a: Args, mut p: Parse, w: str) -> str needs { std.sys.E
                 "--show-prefix" => p.say(w, prefix),
                 "--show-cdup" => { if at.inside { p.say(w, up) } else { p.answers.push(Answer { arg: w.clone(), value: .Nothing }) } },
                 "--is-inside-git-dir" => p.answers.push(Answer { arg: w.clone(), value: .Truth(bgit.util.inside(here, at.gitdir)) }),
+                "--show-superproject-working-tree" => { if superproject(at)? is .Some(above) { p.say(w, above) } else { p.answers.push(Answer { arg: w.clone(), value: .Nothing }) } },
                 "--show-toplevel" => { let .Some(top) = at.top else { return NO_TOP }; p.say(w, top) },
                 "--git-dir" => p.say(w, if p.absolute { at.gitdir } else { at.git_dir }),
                 "--absolute-git-dir" => p.say(w, at.gitdir),
@@ -261,7 +283,7 @@ fn rev_parse(a: Args) -> Output needs { std.sys.Env, std.sys.Fs } fails { bgit.G
     lone()?
     let here = bgit.disk.followed(a.dir)
     if !bgit.disk.is_dir(here) { fail bgit.not_found("-C names no folder: ${a.dir}") }
-    let p = Parse { answers: [], warnings: [], verify: false, quiet: false, abbrev: false, symbolic: false, digits: .None, revs: [], files: false }
+    let p = Parse { answers: [], warnings: [], verify: false, quiet: false, abbrev: false, symbolic: false, as_is: false, digits: .None, revs: [], files: false }
     let place = bgit.repo.find(here) catch { bgit.GitError { code, message } => { if code == .NotFound { return told(a, p, NO_REPO, 128) }; fail bgit.GitError { code, message } } }
     if fenced_off(here, if place.top.len() > 0 { place.top } else { place.gitdir }) { return told(a, p, NO_REPO, 128) }
     let r = bgit.open_at(move place, bgit.Options {})?

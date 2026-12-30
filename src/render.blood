@@ -18,6 +18,21 @@ fn opt(mut w: bgit.json.Writer, k: str, v: Option<str>) { w.key(k); if v is .Som
 
 /// `git status --porcelain --branch`.
 pub fn status_text(s: bgit.Status, mut out: std.bytes.Bytes) {
+    status_head(s, mut out)
+    out.push_byte('\n')
+    for e in s.entries { out.push_str(e.code); out.push_byte(' '); status_path(mut out, e.path) }
+    for p in s.untracked { out.push_str("?? "); status_path(mut out, p) }
+}
+
+/// The same with -z: a NUL byte in the place of each line end, and paths as they are.
+pub fn status_nul(s: bgit.Status, mut out: std.bytes.Bytes) {
+    status_head(s, mut out)
+    out.push_byte(0)
+    for e in s.entries { out.push_str("${e.code} ${e.path}"); out.push_byte(0) }
+    for p in s.untracked { out.push_str("?? $p"); out.push_byte(0) }
+}
+
+fn status_head(s: bgit.Status, mut out: std.bytes.Bytes) {
     out.push_str("## ")
     if s.branch is .Some(name) {
         if s.head is .None { out.push_str("No commits yet on ") }
@@ -30,9 +45,6 @@ pub fn status_text(s: bgit.Status, mut out: std.bytes.Bytes) {
             else if u.behind > 0 { out.push_str(" [behind ${u.behind}]") }
         }
     } else { out.push_str("HEAD (no branch)") }
-    out.push_byte('\n')
-    for e in s.entries { out.push_str(e.code); out.push_byte(' '); status_path(mut out, e.path) }
-    for p in s.untracked { out.push_str("?? "); status_path(mut out, p) }
 }
 
 pub fn status_json(s: bgit.Status, mut w: bgit.json.Writer) {
@@ -263,6 +275,9 @@ test "text formats" {
                           entries: [bgit.StatusEntry { code: " M", path: "x y" }], untracked: ["é"] }
     status_text(s, mut out)
     assert bgit.util.text(out) == "## a...o/a [ahead 1, behind 2]\n M \"x y\"\n?? \"\\303\\251\"\n"
+    out.clear()
+    status_nul(s, mut out)
+    assert bgit.util.text(out) == "## a...o/a [ahead 1, behind 2]\0 M x y\0?? é\0"
     let w = bgit.json.writer()
     status_json(s, mut w)
     let v = std.json.Value.parse(bgit.util.text(w.b))?

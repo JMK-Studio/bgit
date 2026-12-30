@@ -55,19 +55,38 @@ pub fn readable(rev: str) fails { GitError } {
         if !path.starts_with("./") && !path.starts_with("../") { fail no }
         for part in path.split("/") { if part != ".." && part.contains("..") { fail no } }
     }
-    if name == "@{u}" || name == "@{upstream}" { return }
+    if marked(name) is .Some((at, end)) {
+        // `@{u}` alone, or behind the name of a branch; more revisions can follow.
+        let branch: str = name[..at].clone()
+        name = "$branch${name[end..]}"
+        if branch == "@" || branch.contains("~") || branch.contains("^") || (end < rev.len() && !" ~ ^ : ".contains(" ${rev[end..end + 1]} ")) { fail no }
+    }
     for part in ["..", "@{", "^@", "^!", "^-", "^{/", "*", "?", "[", "\\"] { if name.contains(part) { fail no } }
 }
 
-fn upstream_ref(mut r: Repo) -> str needs { std.sys.Fs } fails { GitError } {
+/// Where the first `@{u}` or `@{upstream}` of a revision stands. Git reads them in any case.
+fn marked(rev: str) -> Option<(u64, u64)> {
+    let low = std.text.ascii_lower_str(rev)
+    let at = low.find("@{") ?? return .None
+    for mark in ["@{u}", "@{upstream}"] { if low[at..].starts_with(mark) { return .Some((at, at + mark.len())) } }
+    .None
+}
+
+/// The ref that a branch follows; "" and HEAD stand for the current branch.
+fn upstream_ref(mut r: Repo, name: str) -> str needs { std.sys.Fs } fails { GitError } {
+    r.conf = bgit.config.load(r.place.gitdir, r.place.common)?
+    if name != "" && name != "HEAD" { return upstream_of(mut r, name, r.refs.get("refs/heads/$name")? is .Some(_))? }
     let head = r.refs.head()?
     let .Some(full) = head.branch else { fail not_found("HEAD does not point to a branch") }
     if !full.starts_with("refs/heads/") { fail not_found("HEAD does not point to a branch") }
-    let branch: str = full[11..].clone()
-    r.conf = bgit.config.load(r.place.gitdir, r.place.common)?
+    upstream_of(mut r, full[11..].clone(), !(head.oid is .None))?
+}
+
+fn upstream_of(mut r: Repo, branch: str, born: bool) -> str fails { GitError } {
     if followed(r.conf, branch) is .Some(target) { return target }
-    let merges = r.conf.all("branch.$branch.merge")
-    if head.oid is .None && merges.len() == 0 { fail not_found("no such branch: '$branch'") }
+    // Without a remote, Git takes the branch for one that follows nothing.
+    let merges: Vec<str> = if r.conf.has("branch.$branch.remote") { r.conf.all("branch.$branch.merge") } else { [] }
+    if !born && merges.len() == 0 { fail not_found("no such branch: '$branch'") }
     if merges.len() > 0 { fail not_found("upstream branch '${merges[0]}' not stored as a remote-tracking branch") }
     fail not_found("no upstream configured for branch '$branch'")
 }
@@ -101,9 +120,8 @@ pub fn Repo.object(mut r: Repo, rev: str) -> Option<Found> needs { std.sys.Fs } 
 
 fn step(mut r: Repo, rev: str, commits: bool, mut doubtful: Option<str>) -> Option<bgit.util.Oid> needs { std.sys.Fs } fails { GitError } {
     let b: [u8] = rev
-    if rev == "@{u}" || rev == "@{upstream}" {
-        let target = upstream_ref(mut r)?
-        return r.refs.get(target)?
+    if marked(rev) is .Some((at, end)) {
+        if end == rev.len() { let target = upstream_ref(mut r, rev[..at].clone())?; return r.refs.get(target)? }
     }
     if rev.ends_with("}") {
         let at = std.text.rfind(rev, "^{") ?? return .None
@@ -175,8 +193,9 @@ fn peeled(mut r: Repo, o: bgit.util.Oid, kind: str) -> Option<bgit.util.Oid> nee
 
 /// The full names of the refs that a name can stand for, in Git's order: `--symbolic-full-name`. HEAD gives its branch.
 pub fn Repo.ref_names(mut r: Repo, name: str) -> Vec<str> needs { std.sys.Fs } fails { GitError } {
-    if name == "@{u}" || name == "@{upstream}" {
-        let target = upstream_ref(mut r)?
+    if marked(name) is .Some((at, end)) {
+        if end < name.len() { return [] }
+        let target = upstream_ref(mut r, name[..at].clone())?
         return if r.refs.get(target)? is .Some(_) { [target] } else { [] }
     }
     [n.clone() for (n, _) in r.refs.matches(name)?]
@@ -226,6 +245,6 @@ pub fn Repo.setting(r: Repo, user: bgit.ident.User, key: str) -> Option<str> nee
 test "how many digits" { for (n, want) in [(0u64, 7u64), (1, 7), (16383, 7), (16384, 8), (65535, 8), (65536, 9), (1000000, 10)] { assert digits_for(n) == want } }
 
 test "forms that bgit leaves to git" {
-    for bad in ["^HEAD", "a..b", "a...b", ":f", "main@{1}", "HEAD^@", "HEAD^!", "HEAD^-", "HEAD^{/x}", "a*", "a?", "a[", "a\\b", "-"] { assert try { readable(bad)?; false } catch { GitError { code, .. } => code == .BadArgs } }
-    for good in ["", "HEAD:f", "HEAD:d/a:b", "@{u}", "HEAD", "@", "@~2", "v1^{}", "HEAD^{tree}", "a b", "x^2~3", "~1"] { readable(good)? }
+    for bad in ["^HEAD", "a..b", "a...b", ":f", "main@{1}", "HEAD^@", "HEAD^!", "HEAD^-", "HEAD^{/x}", "a*", "a?", "a[", "a\\b", "-", "@@{u}", "a~1@{u}", "a@{u}b", "a@{u}@{1}", "a@{u}@{u}", "a@{push}"] { assert try { readable(bad)?; false } catch { GitError { code, .. } => code == .BadArgs } }
+    for good in ["", "HEAD:f", "HEAD:d/a:b", "@{u}", "a@{u}", "a/b@{UPSTREAM}~2", "a@{u}:f", "a@{u}^{tree}", "HEAD", "@", "@~2", "v1^{}", "HEAD^{tree}", "a b", "x^2~3", "~1"] { readable(good)? }
 }
