@@ -330,9 +330,62 @@ same --porcelain=v1; same -z; echo c >> a.txt; cd 'sub dir'; echo d >> 'b file';
 same --porcelain; same --porcelain=v1; same --porcelain -b; same --porcelain --branch --no-renames
 same -z; same -z -b; same --short; same -s -b; same -s -z; same --short --branch
 git config status.relativePaths false; same -s; git config status.relativePaths true; same --short
-git config color.status always; fallback -s; same --porcelain; git config --unset color.status
+git config color.status always; fallback -s; fallback -s -z; same --porcelain; git config --unset color.status
 same --short -- .; same --porcelain -- .
 cd ..; mkdir fresh; echo f > fresh/file; cd fresh; same -s; cd ..
+pty_run() {
+    if test "$(uname -s)" = Darwin; then
+        fifo="$HOME/pty.ctl"
+        rm -f "$fifo"; mkfifo "$fifo"
+        rc=0
+        ( read _ < "$fifo" ) | {
+            r=0
+            TERM=xterm-256color script -q /dev/null "$@" || r=$?
+            printf '\n' > "$fifo"
+            exit "$r"
+        } || rc=$?
+        rm -f "$fifo"
+        return "$rc"
+    else
+        TERM=xterm-256color script -q -e -c "$(printf '%q ' "$@")" /dev/null </dev/null
+    fi
+}
+pty_same() {
+    pty_run git status "$@" > "$HOME/want"
+    pty_run "$BGIT" status "$@" > "$HOME/got"
+    cmp "$HOME/want" "$HOME/got" || { echo "pty status $*" >&2; exit 1; }
+}
+pty_fallback() {
+    c=0; pty_run sh -c 'b=$1; shift; exec "$b" status "$@" 2>"$HOME/err"' _ "$BGIT" "$@" > "$HOME/got" || c=$?
+    test "$c" = 4 && test ! -s "$HOME/got" || { echo "expected empty pty fallback for status $* (code=$c)" >&2; exit 1; }
+}
+mkdir "$HOME/pty_repo"; cd "$HOME/pty_repo"
+git init -q -b main
+pty_same -s -b
+echo a > a.txt; git add a.txt; git commit -qm c1
+git init -q --bare "$HOME/pty_up.git"
+git remote add origin "$HOME/pty_up.git"
+git push -q -u origin main
+pty_same -s -b
+echo b > b.txt; git add b.txt; git commit -qm c2
+pty_same -s -b
+git branch behind-br origin/main; git checkout -q behind-br
+git push -q origin main; git branch --set-upstream-to=origin/main >/dev/null
+pty_same -s -b
+echo c > c.txt; git add c.txt; git commit -qm c3
+pty_same -s -b
+git update-ref -d refs/remotes/origin/main
+pty_same -s -b
+git checkout -q --detach
+echo mod >> a.txt; echo new > u.txt
+pty_same -s -b
+pty_same -s -z
+pty_same -s -z -b
+pty_same -z -b
+pty_same --porcelain -z -b
+git config color.status never; pty_same -s -b; pty_same -s -z -b; git config --unset color.status
+git config color.status.branch blue; pty_fallback -s -b; git config --unset color.status.branch
+cd "$HOME/formats"
 git mv renamed.txt renamed2.txt
 moves() {
     git status --porcelain > ../want; grep -q '^R  renamed.txt -> renamed2.txt$' ../want

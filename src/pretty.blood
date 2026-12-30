@@ -17,6 +17,19 @@ pub fn author_date(p: bgit.commit.Person) -> str {
     "${weekdays[local / 86400 % 7]} ${months[month - 1]} $day ${d[11..19]} ${d[..4]} $zone"
 }
 
+/// Render an annotated tag header and message as `git show` does. User `--format` omits `Date:`.
+pub fn tag(t: bgit.commit.Tag, include_date: bool, mut out: std.bytes.Bytes) {
+    out.push_str("tag ${t.name}\n")
+    if t.tagger is .Some(who) {
+        out.push_str("Tagger: ${who.name} <${who.email}>\n")
+        if include_date { out.push_str("Date:   ${author_date(who)}\n") }
+    }
+    if t.has_body {
+        out.push_byte('\n')
+        out.push_str(t.message)
+    }
+}
+
 /// Render placeholders in one pass so a percent sign in a commit message stays literal.
 pub fn pretty(oid: bgit.util.Oid, short: str, parents: Vec<bgit.util.Oid>, c: bgit.commit.Shown, format: Option<str>, mut out: std.bytes.Bytes) fails { bgit.GitError } {
     let .Some(fmt) = format else {
@@ -64,4 +77,15 @@ pub fn pretty(oid: bgit.util.Oid, short: str, parents: Vec<bgit.util.Oid>, c: bg
 test "Git medium dates use the local day across midnight" {
     let p = bgit.commit.Person { at: 86400, name: "", email: "", date: bgit.commit.iso(86400, -130) }
     assert author_date(p) == "Thu Jan 1 22:30:00 1970 -0130"
+}
+
+test "annotated tag headers match Git medium and custom formats" {
+    let a: str = "0123456789abcdef0123456789abcdef01234567"
+    let t = bgit.commit.tag(bgit.odb.EMPTY_TREE, "object $a\ntype commit\ntag v1.0\ntagger Tagger Two <t@e> 1700003600 -0500\n\nRelease v1.0\n")
+    let medium = std.bytes.Bytes.new()
+    tag(t, true, mut medium)
+    assert bgit.util.text(medium) == "tag v1.0\nTagger: Tagger Two <t@e>\nDate:   Tue Nov 14 18:13:20 2023 -0500\n\nRelease v1.0\n"
+    let custom = std.bytes.Bytes.new()
+    tag(t, false, mut custom)
+    assert bgit.util.text(custom) == "tag v1.0\nTagger: Tagger Two <t@e>\n\nRelease v1.0\n"
 }

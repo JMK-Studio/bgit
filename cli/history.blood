@@ -50,15 +50,23 @@ fn select_paths(mut r: bgit.Repo, mut a: Args) needs { std.sys.Fs } fails { bgit
     }
 }
 
-fn show_commit(mut r: bgit.Repo, s: bgit.Shown, a: Args, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { bgit.GitError } {
+fn show_commit(mut r: bgit.Repo, s: bgit.Shown, a: Args, open: bool, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { bgit.GitError } {
+    let medium = a.format is .None
+    for i in 0..s.tags.len() {
+        if i > 0 { out.push_byte('\n') }
+        bgit.render.tag(s.tags[i], medium, mut out)
+    }
     if a.paths.len() > 0 && r.changed_files(.Single { rev: s.oid.hex() }, a.paths)?.len() == 0 { return }
-    bgit.render.pretty(s.oid, r.short_id(s.oid, .None)?, s.parents, s.text, a.format, mut out)?
+    if s.tags.len() > 0 && medium { out.push_byte('\n') }
+    let head = std.bytes.Bytes.new()
+    bgit.render.pretty(s.oid, r.short_id(s.oid, .None)?, s.parents, s.text, a.format, mut head)?
+    out.push_bytes(head)
     if a.has("--no-patch") { return }
     let g = bgit.Range.Single { rev: s.oid.hex() }
     let body = std.bytes.Bytes.new()
     if a.has("--stat") || a.has("--numstat") {
         let d = r.diff_stat(g, a.paths)?
-        if a.has("--stat") { bgit.render.graph(d, mut body) } else { bgit.render.stat_text(d, mut body) }
+        if a.has("--stat") { if open { bgit.render.graph_open(d, true, mut body) } else { bgit.render.graph(d, mut body) } } else { bgit.render.stat_text(d, mut body) }
     } else if a.names || a.has("--name-status") {
         let list = r.changed_files(g, a.paths)?
         if a.names { bgit.render.names_text(list, mut body) } else { bgit.render.changed_text(list, mut body) }
@@ -66,7 +74,7 @@ fn show_commit(mut r: bgit.Repo, s: bgit.Shown, a: Args, mut out: std.bytes.Byte
         bgit.render.diff_text(r.patch_for(g, a.paths, !a.has("--full-index"))?, mut body)
     }
     if body.len() > 0 {
-        if out.len() > 0 { out.push_byte('\n') }
+        if head.len() > 0 { out.push_byte('\n') }
         out.push_bytes(body)
     }
 }

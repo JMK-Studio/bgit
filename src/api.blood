@@ -263,9 +263,31 @@ pub fn Repo.show_file(mut r: Repo, rev: str, path: str) -> File needs { std.sys.
 }
 
 pub struct Shown {
+    pub tags: Vec<bgit.commit.Tag> = []
     pub stats: Option<DiffStat> = .None
     pub files: Option<Vec<Changed>> = .None
     pub oid: bgit.util.Oid, pub tree: bgit.util.Oid, pub parents: Vec<bgit.util.Oid>, pub text: bgit.commit.Shown, pub diff: Diff }
+
+/// Resolve a revision for `show`, keeping any annotated tags peeled on the way to the commit.
+fn show_target(mut r: Repo, rev: str) -> (Vec<bgit.commit.Tag>, bgit.util.Oid, Vec<u8>) needs { std.sys.Fs } fails { GitError } {
+    let b: [u8] = rev
+    if b.len() == 0 || b.len() > 1024 || b[0] == '-' { fail bad_args("a revision is empty, too long or starts with a dash") }
+    for c in b { if c < 32 || c == 127 { fail bad_args("a revision holds a control character") } }
+    if rev.contains(":") { fail unsupported("a revision has a form that only git reads") }
+    let .Some(found) = r.object(rev)? else { fail not_found("$rev names no commit") }
+    begin(mut r)?
+    let tags: Vec<bgit.commit.Tag> = []
+    let cur = found.oid
+    let raw: Vec<u8> = []
+    for _ in 0u64..17 {
+        let kind = r.store.read(cur, mut raw)?
+        if kind == bgit.odb.COMMIT { return (tags, cur, raw) }
+        if kind != bgit.odb.TAG { fail not_found("$rev names no commit") }
+        tags.push(bgit.commit.tag(cur, raw))
+        cur = bgit.graph.tag_target(raw)?
+    }
+    fail unsupported("a tag has too many steps")
+}
 
 /// `git show rev`: the commit and its patch against the first parent.
 pub fn Repo.show(mut r: Repo, rev: str) -> Shown needs { std.sys.Fs } fails { GitError } {
@@ -274,18 +296,15 @@ pub fn Repo.show(mut r: Repo, rev: str) -> Shown needs { std.sys.Fs } fails { Gi
 
 /// Read metadata without touching blobs when no patch was requested.
 pub fn Repo.show_paths(mut r: Repo, rev: str, paths: Vec<str>, include_patch: bool) -> Shown needs { std.sys.Fs } fails { GitError } {
-    begin(mut r)?
-    let o = commit(mut r, rev)?
-    let b: Vec<u8> = []
-    r.store.want(o, bgit.odb.COMMIT, mut b)?
+    let (tags, o, b) = show_target(mut r, rev)?
     let c = bgit.graph.decode(b)?
     if !include_patch {
-        return Shown { oid: o, tree: c.tree, parents: c.parents.clone(), text: bgit.commit.shown(b), diff: Diff { patch: std.bytes.Bytes.new(), withheld: [] } }
+        return Shown { tags, oid: o, tree: c.tree, parents: c.parents.clone(), text: bgit.commit.shown(b), diff: Diff { patch: std.bytes.Bytes.new(), withheld: [] } }
     }
     let from = if c.parents.len() > 0 { r.graph.tree(mut r.store, c.parents[0])? } else { bgit.odb.EMPTY_TREE }
     let list = bgit.delta.between(mut r.store, from, c.tree, bgit.spec.from_paths(paths)?)?
     let t = view_of(mut r)?
-    Shown { oid: o, tree: c.tree, parents: c.parents.clone(), text: bgit.commit.shown(b), diff: patch(mut r, mut t, list, false)? }
+    Shown { tags, oid: o, tree: c.tree, parents: c.parents.clone(), text: bgit.commit.shown(b), diff: patch(mut r, mut t, list, false)? }
 }
 
 // ---- comparing ------------------------------------------------------------------------------------------------------------------

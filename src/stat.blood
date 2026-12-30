@@ -8,7 +8,10 @@ fn scaled(n: u64, width: u64, peak: u64) -> u64 {
 }
 
 /// A non-interactive Git diffstat has 80 columns, including both margins and the separator.
-pub fn graph(d: bgit.DiffStat, mut out: std.bytes.Bytes) {
+pub fn graph(d: bgit.DiffStat, mut out: std.bytes.Bytes) { graph_open(d, false, mut out) }
+
+/// Like `graph`, with `open` (`core.quotePath=false`) leaving non-ASCII bytes unquoted.
+pub fn graph_open(d: bgit.DiffStat, open: bool, mut out: std.bytes.Bytes) {
     if d.files.len() == 0 { return }
     let names: Vec<str> = []
     let longest: u64 = 0
@@ -16,7 +19,7 @@ pub fn graph(d: bgit.DiffStat, mut out: std.bytes.Bytes) {
     let binary = false
     for f in d.files {
         let quoted = std.bytes.Bytes.new()
-        bgit.util.push_quoted(mut quoted, f.path)
+        if open { bgit.util.push_quoted_open(mut quoted, f.path) } else { bgit.util.push_quoted(mut quoted, f.path) }
         let name = bgit.util.text(quoted)
         longest = std.num.max(longest, bgit.util.columns(name))
         peak = std.num.max(peak, f.added + f.deleted)
@@ -30,9 +33,21 @@ pub fn graph(d: bgit.DiffStat, mut out: std.bytes.Bytes) {
     for i in 0..d.files.len() {
         let f = d.files[i]
         let name = names[i].clone()
-        if bgit.util.columns(name) > width {
-            let start = name.len() - (width - 3)
-            while !name.is_char_boundary(start) { start += 1 }
+        let cols = bgit.util.columns(name)
+        if cols > width {
+            let limit = width - 3
+            let rem = cols
+            let start: u64 = 0
+            while rem > limit && start < name.len() {
+                let dec = std.text.decode_char(name, start)
+                rem -= bgit.util.char_columns(dec.c)
+                start += dec.len
+            }
+            while start < name.len() {
+                let dec = std.text.decode_char(name, start)
+                if bgit.util.char_columns(dec.c) != 0 { break }
+                start += dec.len
+            }
             let slash = name.find_from("/", start) ?? start
             name = "...${name[slash..]}"
         }
@@ -62,4 +77,30 @@ pub fn graph(d: bgit.DiffStat, mut out: std.bytes.Bytes) {
     if zero || d.insertions > 0 { out.push_str(", ${d.insertions} ${if d.insertions == 1 { "insertion" } else { "insertions" }}(+)") }
     if zero || d.deletions > 0 { out.push_str(", ${d.deletions} ${if d.deletions == 1 { "deletion" } else { "deletions" }}(-)") }
     out.push_byte('\n')
+}
+
+test "diffstat respects core.quotePath=false and multibyte columns" {
+    let d = bgit.DiffStat {
+        files: [
+            bgit.FileStat { path: "a\"b.txt", status: "A", added: 1, deleted: 0, binary: false, withheld: .None },
+            bgit.FileStat { path: "café.txt", status: "A", added: 1, deleted: 0, binary: false, withheld: .None },
+            bgit.FileStat { path: "dir/über/long_directory_name_for_truncation_testing_with_unicode_café_file_name.txt", status: "A", added: 1, deleted: 0, binary: false, withheld: .None },
+            bgit.FileStat { path: "日本語.txt", status: "A", added: 1, deleted: 0, binary: false, withheld: .None },
+        ],
+        insertions: 4,
+        deletions: 0,
+    }
+    let open = std.bytes.Bytes.new()
+    graph_open(d, true, mut open)
+    let want_open = std.text.join([
+        " \"a\\\"b.txt\"                                                               | 1 +",
+        " café.txt                                                                 | 1 +",
+        " ...directory_name_for_truncation_testing_with_unicode_café_file_name.txt | 1 +",
+        " 日本語.txt                                                               | 1 +",
+        " 4 files changed, 4 insertions(+)\n",
+    ], "\n")
+    assert bgit.util.text(open) == want_open
+    let quoted = std.bytes.Bytes.new()
+    graph(d, mut quoted)
+    assert bgit.util.text(quoted).contains("\"caf\\303\\251.txt\"")
 }

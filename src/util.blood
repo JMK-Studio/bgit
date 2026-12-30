@@ -200,15 +200,18 @@ fn odd_name(b: [u8]) -> bool {
     false
 }
 
+/// How many terminal columns one Unicode scalar value takes, matching Git's `utf8_width`.
+pub fn char_columns(ch: std.text.Char) -> u64 {
+    let c: u32 = ch
+    if (c >= 0x600 && c <= 0x605) || c == 0x6dd || c == 0x70f || c == 0x890 || c == 0x891 || c == 0x8e2 { return 0 }
+    if (c >= 0x1f1e6 && c <= 0x1f1ff) || c == 0x2028 || c == 0x2029 { 1 } else { std.text.char_width(ch) }
+}
+
 /// How many columns a text takes on a terminal, as Git counts them: letter by letter. Its table knows the two letters of a flag
 /// as narrow, and signs that stand before Arabic and Syriac numbers as nothing.
 pub fn columns(s: str) -> u64 {
     let n: u64 = 0
-    for ch in s.chars() {
-        let c: u32 = ch
-        if (c >= 0x600 && c <= 0x605) || c == 0x6dd || c == 0x70f || c == 0x890 || c == 0x891 || c == 0x8e2 { continue }
-        n += if (c >= 0x1f1e6 && c <= 0x1f1ff) || c == 0x2028 || c == 0x2029 { 1 } else { std.text.char_width(ch) }
-    }
+    for ch in s.chars() { n += char_columns(ch) }
     n
 }
 

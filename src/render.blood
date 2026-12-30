@@ -61,11 +61,17 @@ fn status_head(s: bgit.Status, color: bool, mut out: std.bytes.Bytes) {
         if s.upstream is .Some(u) {
             out.push_str("..."); colored(mut out, u.name, if color { 31 } else { 0 })
             if u.gone { out.push_str(" [gone]") }
-            else if u.ahead > 0 && u.behind > 0 { out.push_str(" [ahead ${u.ahead}, behind ${u.behind}]") }
-            else if u.ahead > 0 { out.push_str(" [ahead ${u.ahead}]") }
-            else if u.behind > 0 { out.push_str(" [behind ${u.behind}]") }
+            else if u.ahead > 0 && u.behind > 0 {
+                out.push_str(" [ahead "); colored(mut out, "${u.ahead}", if color { 32 } else { 0 })
+                out.push_str(", behind "); colored(mut out, "${u.behind}", if color { 31 } else { 0 })
+                out.push_byte(']')
+            } else if u.ahead > 0 {
+                out.push_str(" [ahead "); colored(mut out, "${u.ahead}", if color { 32 } else { 0 }); out.push_byte(']')
+            } else if u.behind > 0 {
+                out.push_str(" [behind "); colored(mut out, "${u.behind}", if color { 31 } else { 0 }); out.push_byte(']')
+            }
         }
-    } else { out.push_str("HEAD (no branch)") }
+    } else { colored(mut out, "HEAD (no branch)", if color { 31 } else { 0 }) }
 }
 
 pub fn status_json(s: bgit.Status, mut w: bgit.json.Writer) {
@@ -139,6 +145,11 @@ fn withheld_json(list: Vec<bgit.Withheld>, mut w: bgit.json.Writer) {
 }
 
 pub fn show_text(s: bgit.Shown, mut out: std.bytes.Bytes) {
+    for i in 0..s.tags.len() {
+        if i > 0 { out.push_byte('\n') }
+        tag(s.tags[i], true, mut out)
+    }
+    if s.tags.len() > 0 { out.push_byte('\n') }
     out.push_str("commit ${s.oid.hex()}\n")
     if s.parents.len() > 1 { out.push_str("Merge:"); for p in s.parents { out.push_str(" ${p.hex()}") }; out.push_byte('\n') }
     out.push_str("Author: ${s.text.author.name} <${s.text.author.email}>\nDate:   ${s.text.author.date}\n\n")
@@ -434,4 +445,30 @@ test "what init says" {
     let w = bgit.json.writer()
     init_json(bgit.Initialized { gitdir: "/b", top: "", bare: true, branch: .None, fresh: false }, true, 5, mut w)
     assert bgit.util.text(w.b) == "{\"git_dir\":\"/b\",\"top\":null,\"bare\":true,\"branch\":null,\"reinitialized\":true,\"branch_ignored\":true,\"elapsed_us\":5}"
+}
+
+test "colored status headers and NUL short status" {
+    let s = bgit.Status { branch: .Some("main"), head: .Some(bgit.odb.EMPTY_TREE), upstream: .Some(bgit.Upstream { name: "origin/main", gone: false, ahead: 3, behind: 0 }), entries: [], untracked: [] }
+    let out = std.bytes.Bytes.new()
+    status_lines(s, StatusFormat { branch: true, color: true }, mut out)
+    assert bgit.util.text(out) == "## \u{1b}[32mmain\u{1b}[m...\u{1b}[31morigin/main\u{1b}[m [ahead \u{1b}[32m3\u{1b}[m]\n"
+    out.clear()
+    s.upstream = .Some(bgit.Upstream { name: "origin/main", gone: false, ahead: 0, behind: 2 })
+    status_lines(s, StatusFormat { branch: true, color: true }, mut out)
+    assert bgit.util.text(out) == "## \u{1b}[32mmain\u{1b}[m...\u{1b}[31morigin/main\u{1b}[m [behind \u{1b}[31m2\u{1b}[m]\n"
+    out.clear()
+    s.upstream = .Some(bgit.Upstream { name: "origin/main", gone: false, ahead: 3, behind: 2 })
+    status_lines(s, StatusFormat { branch: true, color: true }, mut out)
+    assert bgit.util.text(out) == "## \u{1b}[32mmain\u{1b}[m...\u{1b}[31morigin/main\u{1b}[m [ahead \u{1b}[32m3\u{1b}[m, behind \u{1b}[31m2\u{1b}[m]\n"
+    out.clear()
+    s.upstream = .Some(bgit.Upstream { name: "origin/main", gone: true, ahead: 0, behind: 0 })
+    status_lines(s, StatusFormat { branch: true, color: true }, mut out)
+    assert bgit.util.text(out) == "## \u{1b}[32mmain\u{1b}[m...\u{1b}[31morigin/main\u{1b}[m [gone]\n"
+    out.clear()
+    s.branch = .None
+    s.upstream = .None
+    s.entries = [bgit.StatusEntry { code: " M", path: "a.txt" }]
+    s.untracked = ["u.txt"]
+    status_lines(s, StatusFormat { branch: true, color: true, nul: true }, mut out)
+    assert bgit.util.text(out) == "## \u{1b}[31mHEAD (no branch)\u{1b}[m\u{0} \u{1b}[31mM\u{1b}[m a.txt\u{0}\u{1b}[31m??\u{1b}[m u.txt\u{0}"
 }

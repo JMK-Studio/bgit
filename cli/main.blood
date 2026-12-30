@@ -48,6 +48,7 @@ fn status_style(r: bgit.Repo, a: Args) -> StatusStyle needs { std.sys.Env, std.s
     let short = a.has("--short") && !a.json
     let color: str = "auto"
     let own: Option<str> = .None
+    let custom_color = false
     let list = settled(r, "status", { k => tracking_key(k) || k.starts_with("status.") || k.starts_with("color.") || k == "diff.renames" || k == "core.quotepath" })?
     if status_branch(a) { check_tracking(list, r.conf.entries)? }
     for e in list {
@@ -58,18 +59,28 @@ fn status_style(r: bgit.Repo, a: Args) -> StatusStyle needs { std.sys.Env, std.s
         if e.key == "status.relativepaths" { style.relative = bgit.config.truth(e)? }
         if e.key == "status.aheadbehind" && !a.has("--null") && a.has("--branch") { fail bgit.unsupported("Git's status.aheadBehind may change the short branch line") }
         if e.key == "status.branch" { fail bgit.unsupported("Git's status.branch may change short status") }
+        if e.key.starts_with("color.status.") { custom_color = true }
         if e.key == "color.status" || e.key == "color.ui" {
             let v = std.text.ascii_lower_str(e.value)
             if e.key == "color.status" { own = .Some(v) } else { color = v }
         }
     }
     color = own ?? color
-    if short && !a.has("--null") {
+    if short {
         if color == "always" { fail bgit.unsupported("forced color needs git status") }
         let term = std.sys.Env.var("TERM") ?? "dumb"
         style.color = std.sys.Stdio.is_tty(1) && term != "dumb" && !" never no false off 0 ".contains(" $color ")
+        if style.color && custom_color { fail bgit.unsupported("custom color.status.* needs git status") }
     }
     style
+}
+
+fn open_stat(r: bgit.Repo, cmd: str) -> bool needs { std.sys.Env, std.sys.Fs } fails { bgit.GitError } {
+    let open = false
+    for e in settled(r, cmd, { k => k == "core.quotepath" })? {
+        if e.key == "core.quotepath" { open = !bgit.config.truth(e)? }
+    }
+    open
 }
 
 // Only ordinary index changes can pair. AA, AU and DD have different meanings.
@@ -125,7 +136,7 @@ fn answer(mut r: bgit.Repo, a: Args, style: StatusStyle) -> Output needs { std.s
                 }
             }
             let f = bgit.render.StatusFormat { branch: status_branch(a), nul: a.has("--null"), open: style.open, color: style.color }
-            if f.branch && f.nul { bgit.render.status_nul(s, mut out) }
+            if f.branch && f.nul && !f.color { bgit.render.status_nul(s, mut out) }
             else if f.branch && !f.open && !f.color { bgit.render.status_text(s, mut out) }
             else { bgit.render.status_lines(s, f, mut out) }
         }
@@ -169,7 +180,7 @@ fn answer(mut r: bgit.Repo, a: Args, style: StatusStyle) -> Output needs { std.s
                 if a.names || a.has("--name-status") { s.files = .Some(r.changed_files(single, a.paths)?) }
                 bgit.render.show_json(s, mut w)
             }
-            else { show_commit(mut r, s, a, mut out)? }
+            else { show_commit(mut r, s, a, style.open, mut out)? }
         }
     } else if cmd == "diff" && a.has("--check") {
         let issues = r.diff_check(range(a)?, a.paths)?
@@ -182,7 +193,9 @@ fn answer(mut r: bgit.Repo, a: Args, style: StatusStyle) -> Output needs { std.s
         if a.json { bgit.render.diff_json(d, mut w) } else { bgit.render.diff_text(d, mut out) }
     } else if cmd == "diff-stat" {
         let d = r.diff_stat(range(a)?, a.paths)?
-        if a.json { bgit.render.stat_json(d, mut w) } else if a.has("--stat") { bgit.render.graph(d, mut out) } else { bgit.render.stat_text(d, mut out) }
+        if a.json { bgit.render.stat_json(d, mut w) }
+        else if a.has("--stat") { if style.open { bgit.render.graph_open(d, true, mut out) } else { bgit.render.graph(d, mut out) } }
+        else { bgit.render.stat_text(d, mut out) }
     } else if cmd == "changed-files" {
         let list = r.changed_files(range(a)?, a.paths)?
         if a.json { bgit.render.changed_json(list, mut w) }
@@ -232,7 +245,11 @@ fn opened(a: Args, settings: str) -> bgit.Repo needs { std.sys.Fs } fails { bgit
 pub fn ask(a: Args, settings: str) -> Output needs { std.sys.Fs } fails { bgit.GitError } {
     let r = opened(a, settings)?
     defer bgit.close(move r)
-    answer(mut r, a, StatusStyle {})?
+    let style = StatusStyle {}
+    if !a.json && a.has("--stat") && (a.words[0] == "diff-stat" || a.words[0] == "show") {
+        for e in r.conf.entries { if e.key == "core.quotepath" { style.open = !bgit.config.truth(e)? } }
+    }
+    answer(mut r, a, style)?
 }
 
 /// Apply CLI path and display rules. Empty history and diff filters are successful.
@@ -255,7 +272,9 @@ fn checked(input: Args, settings: str) -> Output needs { std.sys.Env, std.sys.Fs
     }
     // The whole checkout is about to be compared.
     if a.paths.len() == 0 && (a.words[0] == "status" || (!a.cached && a.words.len() < 3 && !a.words[a.words.len() - 1].contains("..") && " diff diff-stat changed-files ".contains(" ${a.words[0]} "))) { r.look_ahead()? }
-    let style = if a.words[0] == "status" { status_style(r, a)? } else { StatusStyle {} }
+    let style = if a.words[0] == "status" { status_style(r, a)? }
+        else if !a.json && a.has("--stat") && (a.words[0] == "diff-stat" || a.words[0] == "show") { StatusStyle { open: open_stat(r, a.words[0])? } }
+        else { StatusStyle {} }
     style.cli = true
     answer(mut r, a, style)?
 }

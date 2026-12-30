@@ -13,6 +13,14 @@ pub struct Person {
 
 pub struct Shown { pub author: Person, pub committer: Person, pub subject: str, pub message: str }
 
+pub struct Tag {
+    pub oid: bgit.util.Oid
+    pub name: str
+    pub tagger: Option<Person>
+    pub has_body: bool
+    pub message: str
+}
+
 fn two(mut out: std.bytes.Bytes, n: u64) { if n < 10 { out.push_byte('0') }; out.push_u64(n) }
 
 /// ISO 8601 as `%aI` writes it: the time in the person's own zone, which is given as Git writes it (+0130 is 130).
@@ -117,6 +125,29 @@ pub fn shown(b: [u8]) -> Shown {
     Shown { author: person(b[author.0..author.1], encoding), committer: person(b[committer.0..committer.1], encoding), subject: bgit.util.text(out), message }
 }
 
+/// What an annotated tag object says: its name, optional tagger and raw message body.
+pub fn tag(oid: bgit.util.Oid, b: [u8]) -> Tag {
+    let end = bgit.util.find(b, 0, 0)
+    let name: str = ""
+    let tagger: (u64, u64) = (0, 0)
+    let has_tagger = false
+    let encoding: str = ""
+    let has_body = false
+    let i: u64 = 0
+    while i < end {
+        let nl = std.num.min(bgit.util.find(b, i, '\n'), end)
+        if nl == i { has_body = true; i += 1; break }
+        if name.len() == 0 && bgit.util.at(b, i, "tag ") { name = bgit.util.text(b[i + 4..nl]) }
+        if !has_tagger && bgit.util.at(b, i, "tagger ") { tagger = (i + 7, nl); has_tagger = true }
+        if bgit.util.at(b, i, "encoding ") { encoding = std.text.ascii_lower_str(bgit.util.text(b[i + 9..nl])).clone() }
+        i = nl + 1
+    }
+    if i > end { i = end }
+    let message = if has_body { text(b[i..end], encoding) } else { "" }
+    let who: Option<Person> = if has_tagger { .Some(person(b[tagger.0..tagger.1], encoding)) } else { .None }
+    Tag { oid, name, tagger: who, has_body, message }
+}
+
 test "what a commit shows" {
     let a: str = "0123456789abcdef0123456789abcdef01234567"
     let head: str = "tree $a\nauthor Åsa B  <a@b> 1700000000 +0130\ncommitter C <c@d> 1700000001 +0000\n"
@@ -127,4 +158,17 @@ test "what a commit shows" {
     assert iso(0, 0) == "1970-01-01T00:00:00Z" && iso(951782400, -500) == "2000-02-28T19:00:00-05:00" && iso(4102444799, 0) == "2099-12-31T23:59:59Z"
     assert shown(b"tree x\nauthor J\xf6rg <j> 1 +0000\nencoding ISO-8859-1\n\n\xfcber\n").author.name == "Jörg"
     for odd in ["", "tree $a", "tree $a\n\nx", "author a <b> x +0000\n\n", "author <b> 1 +0000\n\n", "author a> 1\n", "author a <b> 1 z\n\n"] { let _ = shown(odd) }
+}
+
+test "what an annotated tag shows" {
+    let a: str = "0123456789abcdef0123456789abcdef01234567"
+    let t = tag(bgit.odb.EMPTY_TREE, "object $a\ntype commit\ntag v1.0\ntagger Tagger Two <t@e> 1700003600 -0500\n\nRelease v1.0\n")
+    assert t.name == "v1.0" && t.has_body && t.message == "Release v1.0\n"
+    assert t.tagger is .Some(w) && w.name == "Tagger Two" && w.email == "t@e" && w.date == "2023-11-14T18:13:20-05:00"
+    let empty = tag(bgit.odb.EMPTY_TREE, "object $a\ntype commit\ntag vempty\ntagger T <t@e> 1700003600 -0500\n\n")
+    assert empty.has_body && empty.message == ""
+    let nobody = tag(bgit.odb.EMPTY_TREE, "object $a\ntype commit\ntag nobody\ntagger T <t@e> 1700003600 -0500\n")
+    assert !nobody.has_body && nobody.message == ""
+    let notagger = tag(bgit.odb.EMPTY_TREE, "object $a\ntype commit\ntag rawtag\n\nRaw\n")
+    assert notagger.tagger is .None && notagger.has_body && notagger.message == "Raw\n"
 }

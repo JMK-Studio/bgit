@@ -181,6 +181,51 @@ same log HEAD:d/a
 same -C d diff HEAD~3:./a HEAD:./a
 git checkout -q --detach
 same branch --show-current
+git checkout -q main
+mkdir -p 'dir/über' '日本語ディレクトリ/さらに深い日本語ディレクトリ'
+printf 'one\n' > 'café.txt'
+printf 'two\n' > '日本語.txt'
+printf 'three\n' > 'sp ace é.txt'
+printf 'four\n' > 'a"b.txt'
+printf 'five\n' > 'dir/über/long_directory_name_for_truncation_testing_with_unicode_café_file_name.txt'
+printf 'six\nseven\neight\n' > '日本語ディレクトリ/さらに深い日本語ディレクトリ/とても長いファイル名テスト用データ.txt'
+git add 'café.txt' '日本語.txt' 'sp ace é.txt' 'a"b.txt' 'dir/über' '日本語ディレクトリ'
+same diff --cached --stat
+(export GIT_CONFIG_PARAMETERS="'core.quotepath'='false'"; same diff --cached --stat)
+git config core.quotePath false
+same diff --cached --stat
+git commit -qm 'unicode stat'
+same show --stat
+git config core.quotePath true
+same show --stat
+git config --unset core.quotePath
+git tag -a v1.0 -m 'Release v1.0'
+git tag -a v1.1 -m 'Line one' -m 'Line two' -m '  indented'
+git tag -a v1.2 -m ''
+git tag -a v2.0 v1.0 -m 'Outer tag'
+git update-ref refs/tags/alias_v1 "$(git rev-parse v1.0)"
+git tag lw 'v1.0^{commit}'
+tag_oid=$(git rev-parse v1.0)
+tag_short=$(git rev-parse --short v1.0)
+commit_oid=$(git rev-parse HEAD)
+notag=$(printf 'object %s\ntype commit\ntag rawtag\n\nRaw message\n' "$commit_oid" | git hash-object --literally -t tag -w --stdin)
+nonl=$(printf 'object %s\ntype commit\ntag nonl\ntagger Tagger <t@example.com> 1700003600 -0500\n\nNo newline msg' "$commit_oid" | git hash-object --literally -t tag -w --stdin)
+nobody=$(printf 'object %s\ntype commit\ntag nobody\ntagger Tagger <t@example.com> 1700003600 -0500\n' "$commit_oid" | git hash-object --literally -t tag -w --stdin)
+for ref in v1.0 v1.1 v1.2 v2.0 alias_v1 lw "$tag_oid" "$tag_short" 'v1.0^{}' 'v1.0^{commit}' 'v1.0~0' "$notag" "$nonl" "$nobody"; do
+    same show "$ref"
+    same show -s "$ref"
+    same show --format=%s -s "$ref"
+done
+same show --stat v1.0
+(export GIT_CONFIG_PARAMETERS="'core.quotepath'='false'"; same show --stat v1.0)
+same show --format=%s v1.0
+same show --format=%s --stat v1.0
+same show --format= --name-only v1.0
+same show --format= v1.0
+same show v1.0 -- 'café.txt'
+same show v1.0 -- nosuch
+same show v2.0 -- nosuch
+same show --format=%s v1.0 -- nosuch
 "$BGIT" commit --help | grep -q -- --expected-tree
 "$BGIT" remote nonsense 2>../err && exit 1
 grep -q 'Try: bgit remote --help' ../err
