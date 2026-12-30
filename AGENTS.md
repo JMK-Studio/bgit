@@ -64,7 +64,8 @@ The public API and every difference from Git stand in [README.md](README.md). Ch
   `diff-stat` and `--name-only` to `changed-files`. Check 24 covers these, `log --oneline`, status formats and error hints.
 - Bare status keeps the branch. With porcelain v1, short or NUL output, show it only with `-b` or `--branch`. Short text
   uses the current folder unless `status.relativePaths=false`. Check 30 requires an empty exit 4 for possible staged
-  renames unless `--no-renames` is explicit. Check 29 covers external upstream settings and check 32 covers configured
+  renames unless `--no-renames` is explicit. Check 29 covers external upstream settings and the empty exit 4 for
+  `-s -b` with `status.aheadBehind` set. Keep porcelain and NUL output byte-for-byte equal to Git. Check 32 covers configured
   mailmaps and a bare repository with an unborn HEAD.
 - Check 11 always covers seed 253 round 16. Use corrected dates for merge bases only if all layers have GDA2.
   Compare each candidate with the remaining bases by reachability. Keep the date slack for ahead and behind counts.

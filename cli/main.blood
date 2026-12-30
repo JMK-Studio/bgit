@@ -51,6 +51,7 @@ fn status_style(r: bgit.Repo, a: Args) -> StatusStyle needs { std.sys.Env, std.s
         if !a.has("--no-renames") && (e.key == "status.renames" || e.key == "diff.renames") && std.text.ascii_lower_str(e.value).starts_with("cop") { fail bgit.unsupported("Git may detect staged copies") }
         if !short { continue }
         if e.key == "status.relativepaths" { style.relative = bgit.config.truth(e)? }
+        if e.key == "status.aheadbehind" && !a.has("--null") && a.has("--branch") { fail bgit.unsupported("Git's status.aheadBehind may change the short branch line") }
         if e.key == "color.status" || e.key == "color.ui" || e.key == "status.branch" { fail bgit.unsupported("Git's ${e.key} may change short status") }
     }
     style

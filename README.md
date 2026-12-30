@@ -59,7 +59,9 @@ Use `diff --name-only` for paths alone. Its JSON keeps the status fields of `cha
 Bare `bgit status` includes the branch. With `--porcelain`, `--porcelain=v1`, `--short`, `-s` or `-z`, add `-b` or `--branch`
 for the `##` line. Porcelain and NUL output use paths from the repository root. Short text uses paths from the current folder
 unless `status.relativePaths=false`. For short output on a terminal or with `color.status`, `color.ui` or `status.branch`,
-bgit exits 4 so Git can apply its display rules. Short text also leaves changed submodules to Git. Explicit formats
+bgit exits 4 so Git can apply its display rules. When `status.aheadBehind` is set, `-s -b` also exits 4 with empty stdout.
+For example, Git can show `[different]` instead of a count. This setting has no effect on `--porcelain -b` or `-s -z -b`.
+Short text also leaves changed submodules to Git. Explicit formats
 leave path selections from subfolders to Git. JSON keeps branch information and root-relative paths.
 With both staged deletions and additions, bgit exits 4 before printing text so Git can detect renames.
 Use `--no-renames` to see separate deletions and additions. Configured copy detection also needs Git unless

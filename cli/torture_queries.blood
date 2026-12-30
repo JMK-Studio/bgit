@@ -243,6 +243,19 @@ check() {
     test "$("$BGIT" for-each-ref '--format=%(refname:short)' refs/heads)" = main
 }
 check; git config --local remote.globo.fetch '+refs/heads/*:refs/remotes/globo/*'; git config --global --unset remote.globo.fetch
+git commit -qm ahead --allow-empty
+for scope in --local --global; do
+    git config "$scope" status.aheadBehind false
+    fallback status -s -b
+    fallback status --short --branch
+    for flags in '-s' '--porcelain -b' '-s -z -b'; do
+        git status $flags > ../expected
+        "$BGIT" status $flags > ../out
+        cmp ../expected ../out
+    done
+    git config "$scope" --unset status.aheadBehind
+done
+git update-ref refs/remotes/globo/main HEAD
 git config --local --unset branch.main.remote; git config --global branch.main.remote globo; check
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=branch.main.remote GIT_CONFIG_VALUE_0=globo; check"#, [])?
     let _ = bgit.cli.lab.sh(l, REFS, [])?
