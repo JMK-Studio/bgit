@@ -22,6 +22,8 @@ blood build --release -o ./bgit
 ./bgit torture-check --all
 ```
 
+For a release build, [verify the compiled CLI against Git](docs/release-checks.md).
+
 ## Commands
 
 Every command takes `-C <dir>`, `--json`, `--no-fence` and `--help`. Each relative `-C` starts in the preceding directory. An absolute directory resets the base. An empty value leaves it unchanged.
